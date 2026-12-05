@@ -1,6 +1,6 @@
 [package]
 name = "s21_hijack"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.89"
 description = "DiGiCo S21/S31 snapshot manager daemon"
@@ -110,6 +110,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    # Network-interface picker (ui::net_interfaces): GetAdaptersAddresses.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
 ] }
 
 # Embed the app icon + version-info resource into s21_hijack.exe (see build.rs).

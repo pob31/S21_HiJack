@@ -22,10 +22,33 @@ impl NetInterface {
     }
 }
 
-/// Enumerate all active IPv4 network interfaces.
+/// Enumerate all active IPv4 network interfaces, sorted by name.
 /// Filters out loopback (127.x.x.x) and link-local (169.254.x.x).
-#[cfg(unix)]
+///
+/// The Setup tab calls this every frame, so the OS query is cached for one
+/// second: cheap enough per frame, fresh enough to pick up a hub that was
+/// just plugged in.
 pub fn list_interfaces() -> Vec<NetInterface> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CACHE: Mutex<Option<(Instant, Vec<NetInterface>)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(1);
+
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = cache.as_ref() {
+        if at.elapsed() < TTL {
+            return list.clone();
+        }
+    }
+    let mut list = enumerate_interfaces();
+    list.sort_by(|a, b| a.name.cmp(&b.name).then(a.ip.cmp(&b.ip)));
+    *cache = Some((Instant::now(), list.clone()));
+    list
+}
+
+#[cfg(unix)]
+fn enumerate_interfaces() -> Vec<NetInterface> {
     let mut result = Vec::new();
 
     unsafe {
@@ -57,38 +80,95 @@ pub fn list_interfaces() -> Vec<NetInterface> {
         libc::freeifaddrs(ifaddrs);
     }
 
-    // Sort by interface name
-    result.sort_by(|a, b| a.name.cmp(&b.name));
     result
 }
 
-/// Windows fallback: discover the primary outbound IPv4 by opening a UDP
-/// socket and "connecting" it to a public address (no packets are sent).
-/// This is a simplified implementation — it returns a single entry rather
-/// than enumerating every adapter the way `getifaddrs` does on Unix, but it
-/// is enough to keep the dev build running. If finer control is needed on
-/// Windows, swap in `GetAdaptersAddresses` via `windows-sys`.
+/// Windows: every adapter that is up, with each of its IPv4 unicast
+/// addresses, named by its friendly name ("Ethernet 3", "Wi-Fi").
 #[cfg(windows)]
-pub fn list_interfaces() -> Vec<NetInterface> {
-    let mut result = Vec::new();
+fn enumerate_interfaces() -> Vec<NetInterface> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        // 8.8.8.8 is just a routing hint — no traffic is sent.
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = socket.local_addr() {
-                if let std::net::IpAddr::V4(ip) = local.ip() {
-                    if !ip.is_loopback() && !ip.is_link_local() {
-                        result.push(NetInterface {
-                            name: "primary".to_string(),
-                            ip,
-                        });
+    let mut result = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    // u64 elements keep the buffer aligned for the structs written into it.
+    // 16 KB is Microsoft's recommended first try; retry with the size the
+    // call asks for if adapters were added in between.
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64>;
+    let mut attempts = 0;
+    loop {
+        buf = vec![0u64; (size as usize).div_ceil(8)];
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+        if ret == NO_ERROR {
+            break;
+        }
+        attempts += 1;
+        if ret != ERROR_BUFFER_OVERFLOW || attempts >= 3 {
+            warn!(error = ret, "GetAdaptersAddresses failed");
+            return result;
+        }
+    }
+
+    unsafe {
+        let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !adapter.is_null() {
+            let a = &*adapter;
+            if a.OperStatus == IfOperStatusUp && a.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+                let name = wide_to_string(a.FriendlyName);
+                let mut unicast = a.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let u = &*unicast;
+                    let sa = u.Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                        if !ip.is_loopback() && !ip.is_link_local() {
+                            result.push(NetInterface {
+                                name: name.clone(),
+                                ip,
+                            });
+                        }
                     }
+                    unicast = u.Next;
                 }
             }
+            adapter = a.Next;
         }
     }
 
     result
+}
+
+/// A NUL-terminated UTF-16 string from the OS, as a Rust `String`.
+#[cfg(windows)]
+unsafe fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: the caller passes a valid NUL-terminated UTF-16 string.
+    unsafe {
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
 }
 
 /// Find the interface name for a given IP address.
@@ -233,4 +313,24 @@ fn set_interface_binding(_socket: &socket2::Socket, interface_name: &str) -> std
         "Interface binding not supported on this platform"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prints what the OS reports (run with `--nocapture`); asserts only that
+    /// loopback and link-local never make it into the list.
+    #[test]
+    fn list_interfaces_excludes_loopback_and_link_local() {
+        let list = list_interfaces();
+        for i in &list {
+            println!("{}", i.label());
+            assert!(
+                !i.ip.is_loopback() && !i.ip.is_link_local(),
+                "{}",
+                i.label()
+            );
+        }
+    }
 }
