@@ -2876,9 +2876,19 @@ pub(crate) fn start_connection(
                     // await (avoids the palette<->state ABBA deadlock; see
                     // palette_tracker.rs).
                     let palettes = follow_palette_mgr.read().await.palettes.clone();
-                    let scope = snapshot.scope.clone();
+                    // Recall through the CUE path so per-category pre-wait /
+                    // fade timing (and the cue's scope override) apply — the
+                    // plain `recall` is instant, so a desk GO used to jump
+                    // every timed fader. The desk already loaded its own
+                    // memory (don't re-fire the row), and external triggers
+                    // stay off on follow, as before.
+                    let Some(mut cue) = hit.cue else {
+                        continue;
+                    };
+                    cue.console_snapshot = None;
+                    cue.triggers.clear();
                     let result = follow_engine
-                        .recall(&snapshot, &scope, &palettes, false)
+                        .recall_cue(&cue, Some(&snapshot), &palettes, false)
                         .await;
                     info!(
                         sent = result.parameters_sent,
@@ -3943,6 +3953,9 @@ pub(crate) fn spawn_update_check(
 /// coalescing window.
 struct FollowRowMatch {
     matched_cue_id: Option<uuid::Uuid>,
+    /// The matched cue itself, so the follow recall honours its scope
+    /// override and the effective scope's pre-wait / fade timing.
+    cue: Option<crate::model::snapshot::Cue>,
     snapshot: Option<crate::model::snapshot::Snapshot>,
     already_current: bool,
     is_next: bool,
@@ -3956,10 +3969,12 @@ async fn classify_follow_row(cue_mgr: &Arc<RwLock<CueManager>>, row: i32) -> Fol
     let current = mgr.current_cue().map(|c| c.id);
     let next = mgr.next_cue().map(|c| c.id);
     let mut hit_id = None;
+    let mut hit_cue = None;
     let mut hit_snap = None;
     for cue in &mgr.cue_list.cues {
         if cue.console_snapshot == Some(row) {
             hit_id = Some(cue.id);
+            hit_cue = Some(cue.clone());
             hit_snap = cue
                 .snapshot_id
                 .and_then(|id| mgr.snapshots.get(&id).cloned());
@@ -3968,6 +3983,7 @@ async fn classify_follow_row(cue_mgr: &Arc<RwLock<CueManager>>, row: i32) -> Fol
     }
     FollowRowMatch {
         matched_cue_id: hit_id,
+        cue: hit_cue,
         snapshot: hit_snap,
         already_current: hit_id.is_some() && hit_id == current,
         is_next: hit_id.is_some() && hit_id == next,
