@@ -99,6 +99,11 @@ pub struct AppPreferences {
     pub ui_mode: Option<UiMode>,
     #[serde(default)]
     pub show_diagnostics: bool,
+    /// Scope editor auto-select ("Auto-preselect modified" / "Select
+    /// modified"): leave out parameters the console's own recall (Session
+    /// Scope minus Safes) already restores. Advanced Settings → Snapshots.
+    #[serde(default)]
+    pub exclude_console_scope_from_auto_select: bool,
     /// Inter-message pacing (μs) shared between snapshot recall and
     /// macro OSC sends. 0 = no pacing. Migrated from the per-show
     /// `ConnectionSettings::send_pace_us` field on first load if
@@ -172,6 +177,7 @@ impl Default for AppPreferences {
         Self {
             ui_mode: None,
             show_diagnostics: false,
+            exclude_console_scope_from_auto_select: false,
             send_pace_us: 0,
             ui_scale: default_ui_scale(),
             color_theme: ColorTheme::default(),
@@ -304,6 +310,7 @@ mod tests {
         let prefs = AppPreferences {
             ui_mode: None,
             show_diagnostics: true,
+            exclude_console_scope_from_auto_select: true,
             send_pace_us: 1500,
             ui_scale: 1.25,
             color_theme: ColorTheme::Light,
@@ -336,6 +343,10 @@ mod tests {
         assert_eq!(prefs.sidecar_midi, back.sidecar_midi);
         assert_eq!(prefs.send_pace_us, back.send_pace_us);
         assert_eq!(prefs.show_diagnostics, back.show_diagnostics);
+        assert_eq!(
+            prefs.exclude_console_scope_from_auto_select,
+            back.exclude_console_scope_from_auto_select
+        );
         assert_eq!(prefs.ui_scale, back.ui_scale);
         assert_eq!(prefs.color_theme, back.color_theme);
         assert_eq!(prefs.help_language, back.help_language);

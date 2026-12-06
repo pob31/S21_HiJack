@@ -1431,6 +1431,9 @@ impl HiJackApp {
                         let prefs = AppPreferences {
                             ui_mode: Some(self.setup.ui_mode),
                             show_diagnostics: self.setup.show_diagnostics,
+                            exclude_console_scope_from_auto_select: self
+                                .setup
+                                .exclude_console_scope_from_auto_select,
                             send_pace_us: pace_to_save,
                             ui_scale: self.setup.ui_scale,
                             color_theme: self.setup.color_theme,
@@ -3066,6 +3069,18 @@ impl eframe::App for HiJackApp {
             } else if self.connected.load(Ordering::Relaxed) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_close = true;
+            }
+        }
+
+        // Mirror the Advanced Settings "leave console scope out of
+        // auto-selection" preference into the editor. On a change, invalidate
+        // the cached dirty generation so auto-preselect re-filters right away.
+        {
+            let ed = &mut self.snapshots.scope_editor;
+            let want = self.setup.exclude_console_scope_from_auto_select;
+            if ed.exclude_console_recalled != want {
+                ed.exclude_console_recalled = want;
+                ed.last_dirty_generation = u64::MAX;
             }
         }
 

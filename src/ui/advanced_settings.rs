@@ -9,6 +9,8 @@
 //!   `MacroEngine` from the same `Arc<AtomicU64>` so the slider here
 //!   immediately affects both.
 //! - **Show diagnostic tabs** — toggle for the OSC Log + Inspector tabs.
+//! - **Snapshots** — leave console-recalled params out of the scope
+//!   editor's modified-parameter auto-selection.
 //! - **Display scale** — manual UI size multiplier.
 //! - **Appearance** — colour theme and help-bubble language.
 
@@ -127,6 +129,31 @@ pub fn draw_advanced_settings_window(
                     .checkbox(&mut setup.show_diagnostics, "Show diagnostic tabs")
                     .on_hover_text(help(HelpKey::AdvancedDiagnostics));
                 if diag_resp.changed() {
+                    save_app_preferences(setup);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // ── Snapshots ──
+                ui.label(
+                    egui::RichText::new("Snapshots")
+                        .strong()
+                        .color(theme::label_color()),
+                );
+                let excl_resp = ui
+                    .checkbox(
+                        &mut setup.exclude_console_scope_from_auto_select,
+                        "Leave console scope out of auto-selection",
+                    )
+                    .on_hover_text(
+                        "When on, the scope editor's \"Auto-preselect modified\" and \
+                         \"Select modified\" skip parameters the console's own recall \
+                         restores (Session Scope, minus Safes), shown in blue in the \
+                         scope editor. The console's memory already brings those back.",
+                    );
+                if excl_resp.changed() {
                     save_app_preferences(setup);
                 }
 

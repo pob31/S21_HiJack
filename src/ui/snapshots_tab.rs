@@ -2388,6 +2388,9 @@ fn capture_snapshot(
     snap_state.status_message =
         Some(format!("Capturing '{}'...", snap_state.new_snapshot_name).into());
     snap_state.new_snapshot_name.clear();
+    // The pre-waits/fades now belong to the new snapshot; drop them from the
+    // working scope so the NEXT capture doesn't silently inherit them.
+    snap_state.scope_editor.reset_timings();
 }
 
 fn recapture_snapshot(
@@ -2454,6 +2457,8 @@ fn recapture_snapshot(
     });
 
     snap_state.status_message = Some("Re-capturing (scope + data)...".into());
+    // Timings are stored on the snapshot now — see `capture_snapshot`.
+    snap_state.scope_editor.reset_timings();
 }
 
 /// Recall the currently-selected snapshot, optionally bypassing the scope.

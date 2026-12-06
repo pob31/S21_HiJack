@@ -143,6 +143,9 @@ pub struct SetupTabState {
     /// Whether the diagnostic tabs (OSC Log, Inspector) are visible.
     /// Operator preference — not persisted per-show.
     pub show_diagnostics: bool,
+    /// Scope editor auto-select skips params the console's own recall
+    /// restores (Advanced Settings → Snapshots). Persisted in app prefs.
+    pub exclude_console_scope_from_auto_select: bool,
     /// Which console family this machine talks to. Seeded from preferences,
     /// overwritten by a loaded show's `console_config.family`, and pushed into
     /// `ConsoleState.config` so family-dependent gating reacts immediately.
@@ -260,6 +263,7 @@ impl SetupTabState {
             web_allow_cidrs: Vec::new(),
             ui_mode: prefs.ui_mode.unwrap_or_default(),
             show_diagnostics: prefs.show_diagnostics,
+            exclude_console_scope_from_auto_select: prefs.exclude_console_scope_from_auto_select,
             console_family: prefs.console_family.unwrap_or_default(),
             show_first_run_popup: prefs.ui_mode.is_none(),
             show_coverage_popup: false,
@@ -4067,6 +4071,7 @@ pub(crate) fn save_app_preferences(setup: &SetupTabState) {
     let prefs = AppPreferences {
         ui_mode: Some(setup.ui_mode),
         show_diagnostics: setup.show_diagnostics,
+        exclude_console_scope_from_auto_select: setup.exclude_console_scope_from_auto_select,
         send_pace_us: setup.send_pace_us,
         ui_scale: setup.ui_scale,
         color_theme: setup.color_theme,

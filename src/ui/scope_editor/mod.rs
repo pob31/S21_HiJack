@@ -392,6 +392,32 @@ pub fn draw_scope_window(
                     );
                     ui.add_space(8.0);
 
+                    // Clear every pre-wait (Pre-wait mode) or every fade (Fade
+                    // mode) in the working scope at once.
+                    let (clear_label, clear_hover) = match state.edit_mode {
+                        ScopeEditMode::PreWait => (
+                            "Clear all pre-waits",
+                            "Set every pre-wait in this scope to 0 s (fades kept)",
+                        ),
+                        _ => (
+                            "Clear all fades",
+                            "Set every fade time in this scope to 0 s (pre-waits kept)",
+                        ),
+                    };
+                    let any_timing = state.has_any_timing(state.edit_mode);
+                    if theme::row_action_button(
+                        ui,
+                        clear_label,
+                        theme::btn_neutral(),
+                        140.0,
+                        any_timing,
+                        clear_hover,
+                    ) {
+                        state.clear_all_timing(state.edit_mode);
+                        state.timing_value_draft = fmt_first_timing(state, &timing_order);
+                    }
+                    ui.add_space(8.0);
+
                     if sel == 0 {
                         ui.label(
                             egui::RichText::new(
@@ -422,22 +448,32 @@ pub fn draw_scope_window(
                              Alt+Up/Down ±1 s, or drag a selected cell.",
                         );
 
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let esc_in_box =
-                            resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        // Escape may already have taken focus away inside the
+                        // TextEdit this frame, so test the key, not focus.
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        // Focus left the box this frame by any means other than
+                        // Escape (Enter, Tab, a click elsewhere). Decided after
+                        // the buttons below are drawn, because a mouse press on
+                        // a button takes focus a frame BEFORE its click lands:
+                        // reverting here (the old behaviour) threw the typed
+                        // value away, so OK — the toolbar's or the window's —
+                        // then applied the OLD value and the edit was lost.
+                        if resp.changed() {
+                            state.timing_draft_edited = true;
+                        }
+                        let blurred = resp.lost_focus() && !esc && state.timing_draft_edited;
 
-                        if esc_in_box {
+                        if esc && (resp.has_focus() || resp.lost_focus()) {
                             // Cancel the edit: revert the box, keep the selection.
                             state.timing_value_draft = fmt_first_timing(state, &timing_order);
+                            state.timing_draft_edited = false;
                             resp.surrender_focus();
-                        } else if enter {
-                            apply_timing_draft(state);
-                        } else if !resp.has_focus() && !resp.changed() {
+                        } else if !blurred && !resp.has_focus() && !resp.changed() {
                             // Keep the box showing the first selected cell's
                             // value as the selection changes, without clobbering
                             // what the operator is currently typing.
                             state.timing_value_draft = fmt_first_timing(state, &timing_order);
+                            state.timing_draft_edited = false;
                         }
 
                         ui.add_space(8.0);
@@ -451,25 +487,45 @@ pub fn draw_scope_window(
                         ) {
                             apply_timing_draft(state);
                         }
-                        if theme::row_action_button(
-                            ui,
-                            "Cancel",
-                            theme::btn_neutral(),
-                            70.0,
-                            true,
-                            "Revert the entered value",
-                        ) {
+                        let cancel_resp = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
+                                ui.add(theme::action_button(
+                                    "Cancel",
+                                    theme::btn_neutral(),
+                                    egui::Vec2::new(70.0, theme::ROW_H),
+                                ))
+                                .on_hover_text("Revert the entered value")
+                            })
+                            .inner;
+                        if cancel_resp.clicked() {
                             state.timing_value_draft = fmt_first_timing(state, &timing_order);
+                            state.timing_draft_edited = false;
                         }
-                        if theme::row_action_button(
-                            ui,
-                            "Clear selection",
-                            theme::ACCENT_RED,
-                            120.0,
-                            true,
-                            "Deselect all cells",
-                        ) {
+                        let clear_resp = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
+                                ui.add(theme::action_button(
+                                    "Clear selection",
+                                    theme::ACCENT_RED,
+                                    egui::Vec2::new(120.0, theme::ROW_H),
+                                ))
+                                .on_hover_text("Deselect all cells")
+                            })
+                            .inner;
+                        if clear_resp.clicked() {
                             state.clear_timing_selection();
+                        }
+
+                        // Commit on blur — unless the press that took focus is
+                        // on Cancel / Clear selection, which discard the entry.
+                        if blurred {
+                            if cancel_resp.hovered() || clear_resp.hovered() {
+                                state.timing_value_draft = fmt_first_timing(state, &timing_order);
+                                state.timing_draft_edited = false;
+                            } else {
+                                apply_timing_draft(state);
+                            }
                         }
                     }
                 }
@@ -477,7 +533,7 @@ pub fn draw_scope_window(
 
             // Esc with a timing selection active but no text field focused
             // clears the selection (Esc inside the numeric box cancels the edit
-            // instead — handled above via `esc_in_box`).
+            // instead — handled in the toolbar above).
             if state.edit_mode != ScopeEditMode::Scope
                 && !state.timing_selection.is_empty()
                 && ui.ctx().memory(|m| m.focused().is_none())
@@ -890,5 +946,6 @@ fn apply_timing_draft(state: &mut ScopeEditorState) {
     if let Some(secs) = ScopeEditorState::parse_timing_secs(&state.timing_value_draft) {
         state.apply_timing_value_to_selection(state.edit_mode, secs);
         state.timing_value_draft = format!("{secs:.1}");
+        state.timing_draft_edited = false;
     }
 }

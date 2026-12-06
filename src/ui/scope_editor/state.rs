@@ -128,6 +128,10 @@ pub struct ScopeEditorState {
     /// Draft text for the numeric entry box (seconds). Synced to the
     /// first-selected cell's value when the box is not being edited.
     pub timing_value_draft: String,
+    /// True once the operator has typed into the numeric box since it was
+    /// last synced/applied — only an edited draft is committed on blur, so
+    /// merely clicking into the box and out never rewrites the selection.
+    pub timing_draft_edited: bool,
     /// Which aspect of the scope is being edited.
     pub edit_mode: ScopeEditMode,
     /// Which channel-type groups are expanded in the window.
@@ -149,6 +153,11 @@ pub struct ScopeEditorState {
     /// Phase C: cached generation of the dirty tracker, so the editor knows
     /// when the dirty set has changed and it should refresh.
     pub last_dirty_generation: u64,
+    /// When true, the modified-parameter auto-selection (`apply_dirty_set` /
+    /// `merge_dirty_set`) skips params the console's own recall restores
+    /// (`console_recall.is_console_recalled`). Mirrored every frame from the
+    /// Advanced Settings preference by the app.
+    pub exclude_console_recalled: bool,
     /// Console recall scope & safe config (visual reference).
     pub console_recall: ConsoleRecallConfig,
     /// Popup state for the recall scope/safe editor.
@@ -173,6 +182,7 @@ impl Default for ScopeEditorState {
             timing_selection: HashSet::new(),
             timing_anchor: None,
             timing_value_draft: String::new(),
+            timing_draft_edited: false,
             edit_mode: ScopeEditMode::Scope,
             expanded_groups: HashSet::new(),
             expanded_sections: HashSet::new(),
@@ -181,6 +191,7 @@ impl Default for ScopeEditorState {
             timing_backup: None,
             auto_preselect_modified: false,
             last_dirty_generation: 0,
+            exclude_console_recalled: false,
             console_recall: ConsoleRecallConfig::default(),
             recall_popup: RecallScopePopupState::default(),
             selected_template_id: None,
@@ -222,8 +233,13 @@ impl ScopeEditorState {
             }
         }
 
-        self.backup = Some(channel_paths.clone());
-        self.timing_backup = Some(channel_timings.clone());
+        // Back up the working scope as it was BEFORE the seed replaced it, so
+        // Cancel truly discards the session. Backing up the seed instead made
+        // a mere open-then-Cancel with a snapshot selected silently adopt
+        // that snapshot's scope and timings as the working scope — which then
+        // leaked into the next capture.
+        self.backup = Some(std::mem::take(&mut self.channel_paths));
+        self.timing_backup = Some(std::mem::take(&mut self.channel_timings));
         self.channel_paths = channel_paths;
         self.channel_timings = channel_timings;
         self.edit_mode = ScopeEditMode::Scope;
@@ -327,6 +343,43 @@ impl ScopeEditorState {
         self.channel_paths.clear();
     }
 
+    /// Zero every pre-wait (`PreWait`) or every fade (`Fade`) in the working
+    /// scope, dropping entries left at 0/0. `Scope` mode is a no-op.
+    pub fn clear_all_timing(&mut self, mode: ScopeEditMode) {
+        for t in self.channel_timings.values_mut() {
+            match mode {
+                ScopeEditMode::PreWait => t.pre_wait_secs = 0.0,
+                ScopeEditMode::Fade => t.fade_time_secs = 0.0,
+                ScopeEditMode::Scope => return,
+            }
+        }
+        self.channel_timings
+            .retain(|_, t| t.pre_wait_secs != 0.0 || t.fade_time_secs != 0.0);
+    }
+
+    /// True if any working-scope cell has a non-zero value for `mode`'s field.
+    pub fn has_any_timing(&self, mode: ScopeEditMode) -> bool {
+        self.channel_timings.values().any(|t| match mode {
+            ScopeEditMode::PreWait => t.pre_wait_secs != 0.0,
+            ScopeEditMode::Fade => t.fade_time_secs != 0.0,
+            ScopeEditMode::Scope => false,
+        })
+    }
+
+    /// Drop every pre-wait and fade from the working scope. Called after a
+    /// capture / re-capture has stored them on the snapshot, so the timings
+    /// belong to that snapshot and don't silently carry into the next one.
+    /// The parameter selection (the reusable part of the scope) is kept.
+    pub fn reset_timings(&mut self) {
+        self.channel_timings.clear();
+    }
+
+    /// Whether the auto-selection should take `(ch, path)` — false when the
+    /// console-scope exclusion is on and the console's recall restores it.
+    fn auto_select_keeps(&self, ch: &ChannelId, path: &ParameterPath) -> bool {
+        !(self.exclude_console_recalled && self.console_recall.is_console_recalled(ch, path))
+    }
+
     /// Phase C: replace the editor's selections with the dirty tracker's
     /// contents. Called by the scope window when the user clicks "Select
     /// modified" (one-shot) or while "Auto-preselect modified" is enabled
@@ -334,10 +387,14 @@ impl ScopeEditorState {
     pub fn apply_dirty_set(&mut self, dirty: &HashMap<ChannelId, HashSet<ParameterPath>>) {
         self.channel_paths.clear();
         for (ch, paths) in dirty {
-            if paths.is_empty() {
-                continue;
+            let kept: HashSet<ParameterPath> = paths
+                .iter()
+                .filter(|p| self.auto_select_keeps(ch, p))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                self.channel_paths.insert(ch.clone(), kept);
             }
-            self.channel_paths.insert(ch.clone(), paths.clone());
         }
     }
 
@@ -347,13 +404,18 @@ impl ScopeEditorState {
     /// already picked manually".
     pub fn merge_dirty_set(&mut self, dirty: &HashMap<ChannelId, HashSet<ParameterPath>>) {
         for (ch, paths) in dirty {
-            if paths.is_empty() {
+            let kept: Vec<ParameterPath> = paths
+                .iter()
+                .filter(|p| self.auto_select_keeps(ch, p))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
                 continue;
             }
-            let entry = self.channel_paths.entry(ch.clone()).or_default();
-            for p in paths {
-                entry.insert(p.clone());
-            }
+            self.channel_paths
+                .entry(ch.clone())
+                .or_default()
+                .extend(kept);
         }
     }
 
@@ -390,6 +452,7 @@ impl ScopeEditorState {
         self.timing_selection.clear();
         self.timing_anchor = None;
         self.timing_value_draft.clear();
+        self.timing_draft_edited = false;
     }
 
     /// Set the edit mode. Switching to a different mode clears the timing
@@ -1458,6 +1521,88 @@ mod tests {
         // Switching to Fade clears it.
         s.set_edit_mode(ScopeEditMode::Fade);
         assert_eq!(s.timing_selection_count(), 0);
+    }
+
+    #[test]
+    fn cancel_restores_pre_open_working_scope_not_the_seed() {
+        let mut s = ScopeEditorState::default();
+        // Working scope before opening: Input 2 fader, no timings.
+        s.toggle_cell(&ChannelId::Input(2), &ParameterPath::Fader);
+        // Seed (e.g. the selected snapshot's scope) carries a 3 s fade.
+        let mut cs = ChannelScope::new(ChannelId::Input(1), HashSet::from([ParameterPath::Fader]));
+        cs.category_timings.insert(
+            TimingCategory::Fader,
+            CategoryTiming {
+                pre_wait_secs: 0.0,
+                fade_time_secs: 3.0,
+            },
+        );
+        let seed = ScopeTemplate::new("Snap".into(), vec![cs]);
+        s.open(&seed, 8, 8, 10);
+        assert!(s.is_cell_selected(&ChannelId::Input(1), &ParameterPath::Fader));
+        s.cancel();
+        // Cancel drops the seed entirely — its timings must not leak.
+        assert!(s.is_cell_selected(&ChannelId::Input(2), &ParameterPath::Fader));
+        assert!(!s.is_cell_selected(&ChannelId::Input(1), &ParameterPath::Fader));
+        assert!(s.channel_timings.is_empty());
+    }
+
+    #[test]
+    fn clear_all_timing_zeroes_only_the_mode_field() {
+        let mut s = ScopeEditorState::default();
+        s.channel_timings.insert(
+            (ChannelId::Input(1), TimingCategory::Fader),
+            CategoryTiming {
+                pre_wait_secs: 1.0,
+                fade_time_secs: 2.0,
+            },
+        );
+        s.channel_timings.insert(
+            (ChannelId::Input(2), TimingCategory::Eq),
+            CategoryTiming {
+                pre_wait_secs: 1.5,
+                fade_time_secs: 0.0,
+            },
+        );
+        assert!(s.has_any_timing(ScopeEditMode::PreWait));
+        s.clear_all_timing(ScopeEditMode::PreWait);
+        assert!(!s.has_any_timing(ScopeEditMode::PreWait));
+        // Input 1 keeps its fade; Input 2 had only a pre-wait → entry dropped.
+        let t = &s.channel_timings[&(ChannelId::Input(1), TimingCategory::Fader)];
+        assert_eq!((t.pre_wait_secs, t.fade_time_secs), (0.0, 2.0));
+        assert_eq!(s.channel_timings.len(), 1);
+        s.clear_all_timing(ScopeEditMode::Fade);
+        assert!(s.channel_timings.is_empty());
+    }
+
+    #[test]
+    fn auto_select_skips_console_recalled_params_when_excluded() {
+        use crate::model::recall_scope::RecallBlock;
+        let mut s = ScopeEditorState::default();
+        let block = RecallBlock::from_parameter_path(&ParameterPath::Fader)
+            .expect("fader maps to a console recall block");
+        s.console_recall.session_scope.active_blocks.insert(block);
+        let dirty = dirty_map(&[(
+            ChannelId::Input(1),
+            &[ParameterPath::Fader, ParameterPath::EqEnabled],
+        )]);
+
+        // Off: everything modified is selected.
+        s.apply_dirty_set(&dirty);
+        assert!(s.is_cell_selected(&ChannelId::Input(1), &ParameterPath::Fader));
+
+        // On: the console-recalled fader is left out (EQ stays unless it is
+        // in the console's scope too).
+        s.exclude_console_recalled = true;
+        s.apply_dirty_set(&dirty);
+        assert!(!s.is_cell_selected(&ChannelId::Input(1), &ParameterPath::Fader));
+        let eq_recalled = s
+            .console_recall
+            .is_console_recalled(&ChannelId::Input(1), &ParameterPath::EqEnabled);
+        assert_eq!(
+            s.is_cell_selected(&ChannelId::Input(1), &ParameterPath::EqEnabled),
+            !eq_recalled
+        );
     }
 
     #[test]
