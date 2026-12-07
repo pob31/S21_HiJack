@@ -1208,7 +1208,8 @@ fn meta(key: HelpKey) -> HelpMeta {
         ),
         SnapshotRecapture => (
             "snapshot.recapture",
-            "Overwrite the selected snapshot with the current console state.",
+            "Overwrite the selected snapshot with the current console state and scope. \
+             If 'Apply scope' differs from the snapshot's, the snapshot is converted to it.",
         ),
         SnapshotUndo => (
             "snapshot.undo",

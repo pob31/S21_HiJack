@@ -306,7 +306,7 @@
   "snapshot.re_recall": "Re-recall this snapshot now to confirm nothing drifted",
   "snapshot.recall": "Recall the selected snapshot to the console.",
   "snapshot.recall_no_scope_req": "Only available for snapshots captured with 'Apply scope on recall' — ApplyOnSave snapshots already filtered at capture time, so there is nothing outside the saved scope to recall.",
-  "snapshot.recapture": "Overwrite the selected snapshot with the current console state.",
+  "snapshot.recapture": "Overwrite the selected snapshot with the current console state and scope. If 'Apply scope' differs from the snapshot's, the snapshot is converted to it.",
   "snapshot.scope_override": "Recall this cue with a different scope than the snapshot's own.",
   "snapshot.scope_override_template": "Scope template to apply when recalling this cue.",
   "snapshot.undo": "Undo the last snapshot recall, restoring the previous values.",

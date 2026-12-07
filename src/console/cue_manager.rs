@@ -384,6 +384,30 @@ impl CueManager {
         }
     }
 
+    /// Switch a snapshot between `ApplyOnSave` and `ApplyOnRecall`. Only
+    /// meaningful together with fresh data captured under the new kind (see
+    /// re-capture): an `ApplyOnSave` snapshot holds only its scoped
+    /// parameters, so flipping the flag alone would not give it the full
+    /// desk state. Returns `false` when no snapshot with that id exists.
+    pub fn set_snapshot_kind(
+        &mut self,
+        id: Uuid,
+        kind: crate::model::snapshot::SnapshotKind,
+    ) -> bool {
+        if let Some(snapshot) = self.snapshots.get_mut(&id) {
+            if snapshot.kind != kind {
+                snapshot.kind = kind;
+                snapshot.modified_at = chrono::Utc::now();
+                info!(name = %snapshot.name, %id, ?kind, "Changed snapshot kind");
+                self.bump_model_gen();
+            }
+            true
+        } else {
+            warn!(%id, "Snapshot not found for kind change");
+            false
+        }
+    }
+
     /// Cues that recall `snapshot_id` with a `scope_override` set.
     ///
     /// Those cues use the override, not the snapshot's own scope, at recall
@@ -774,6 +798,32 @@ mod tests {
 
         // Unknown id is a no-op that reports failure.
         assert!(!mgr.update_snapshot_scope(Uuid::new_v4(), ScopeTemplate::new("X".into(), vec![])));
+    }
+
+    #[test]
+    fn set_snapshot_kind_switches_both_ways() {
+        use crate::model::snapshot::SnapshotKind;
+
+        let mut mgr = CueManager::new(CueList::default());
+        let snap = make_snapshot("Verse 1");
+        let id = snap.id;
+        let name = snap.name.clone();
+        mgr.add_snapshot(snap);
+
+        assert!(mgr.set_snapshot_kind(id, SnapshotKind::ApplyOnRecall));
+        let s = mgr.get_snapshot(&id).unwrap();
+        assert_eq!(s.kind, SnapshotKind::ApplyOnRecall);
+        assert_eq!(s.id, id);
+        assert_eq!(s.name, name);
+
+        assert!(mgr.set_snapshot_kind(id, SnapshotKind::ApplyOnSave));
+        assert_eq!(
+            mgr.get_snapshot(&id).unwrap().kind,
+            SnapshotKind::ApplyOnSave
+        );
+
+        // Unknown id is a no-op that reports failure.
+        assert!(!mgr.set_snapshot_kind(Uuid::new_v4(), SnapshotKind::ApplyOnRecall));
     }
 
     #[test]

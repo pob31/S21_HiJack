@@ -241,7 +241,7 @@
   "snapshot.re_recall": "Diesen Snapshot jetzt erneut abrufen, um zu bestätigen, dass nichts verstellt wurde",
   "snapshot.recall": "Den ausgewählten Snapshot an die Konsole abrufen.",
   "snapshot.recall_no_scope_req": "Nur verfügbar für Snapshots, die mit 'Apply scope on recall' aufgenommen wurden — ApplyOnSave-Snapshots wurden bereits bei der Aufnahme gefiltert, daher gibt es nichts außerhalb des gespeicherten Scopes abzurufen.",
-  "snapshot.recapture": "Den ausgewählten Snapshot mit dem aktuellen Konsolenzustand überschreiben.",
+  "snapshot.recapture": "Den ausgewählten Snapshot mit dem aktuellen Konsolenzustand und Scope überschreiben. Weicht „Scope anwenden“ vom Snapshot ab, wird der Snapshot entsprechend umgewandelt.",
   "snapshot.scope_override": "Diesen Cue mit einem anderen Scope als dem des Snapshots abrufen.",
   "snapshot.scope_override_template": "Scope-Vorlage, die beim Abruf dieses Cues angewendet wird.",
   "snapshot.undo": "Den letzten Snapshot-Abruf rückgängig machen und die vorherigen Werte wiederherstellen.",

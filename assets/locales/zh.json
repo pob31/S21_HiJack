@@ -241,7 +241,7 @@
   "snapshot.re_recall": "立即重新调用此快照，以确认没有任何参数漂移",
   "snapshot.recall": "将所选快照调用到调音台。",
   "snapshot.recall_no_scope_req": "仅适用于以「调用时应用 scope」捕获的快照——ApplyOnSave 快照在捕获时已经过滤，因此没有任何超出已保存 scope 的内容可供调用。",
-  "snapshot.recapture": "用调音台的当前状态覆盖所选快照。",
+  "snapshot.recapture": "用调音台的当前状态和范围覆盖所选快照。如果“应用范围”与快照的设置不同，快照将转换为该方式。",
   "snapshot.scope_override": "用不同于快照自身的 scope 来调用此 cue。",
   "snapshot.scope_override_template": "调用此 cue 时应用的 scope 模板。",
   "snapshot.undo": "撤销上一次快照调用，恢复先前的值。",

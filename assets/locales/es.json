@@ -241,7 +241,7 @@
   "snapshot.re_recall": "Vuelve a recuperar este snapshot ahora para confirmar que nada se ha desviado",
   "snapshot.recall": "Recupera el snapshot seleccionado en la consola.",
   "snapshot.recall_no_scope_req": "Solo disponible para snapshots capturados con 'Apply scope on recall' — los snapshots ApplyOnSave ya se filtraron en el momento de la captura, por lo que no hay nada fuera del scope guardado que recuperar.",
-  "snapshot.recapture": "Sobrescribe el snapshot seleccionado con el estado actual de la consola.",
+  "snapshot.recapture": "Sobrescribe el snapshot seleccionado con el estado y el scope actuales de la consola. Si «Aplicar scope» difiere del del snapshot, el snapshot se convierte a ese modo.",
   "snapshot.scope_override": "Recupera este cue con un scope distinto al del propio snapshot.",
   "snapshot.scope_override_template": "Plantilla de scope a aplicar al recuperar este cue.",
   "snapshot.undo": "Deshace la última recuperación de snapshot, restaurando los valores anteriores.",

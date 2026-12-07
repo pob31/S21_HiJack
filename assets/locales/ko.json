@@ -241,7 +241,7 @@
   "snapshot.re_recall": "지금 이 스냅샷을 다시 호출하여 변동이 없는지 확인합니다",
   "snapshot.recall": "선택한 스냅샷을 콘솔로 호출합니다.",
   "snapshot.recall_no_scope_req": "'호출 시 스코프 적용'으로 캡처된 스냅샷에서만 사용할 수 있습니다 — ApplyOnSave 스냅샷은 캡처 시점에 이미 필터링되었으므로 저장된 스코프 밖에 호출할 것이 없습니다.",
-  "snapshot.recapture": "선택한 스냅샷을 현재 콘솔 상태로 덮어씁니다.",
+  "snapshot.recapture": "선택한 스냅샷을 현재 콘솔 상태와 스코프로 덮어씁니다. '스코프 적용'이 스냅샷의 설정과 다르면 스냅샷이 해당 방식으로 변환됩니다.",
   "snapshot.scope_override": "이 큐를 스냅샷 자체와 다른 스코프로 호출합니다.",
   "snapshot.scope_override_template": "이 큐를 호출할 때 적용할 스코프 템플릿.",
   "snapshot.undo": "마지막 스냅샷 호출을 실행 취소하여 이전 값을 복원합니다.",

@@ -381,6 +381,10 @@ pub fn draw_snapshots_tab(
                                 if let Ok(mgr) = cue_manager.try_read() {
                                     if let Some(s) = mgr.snapshots.get(&id) {
                                         snap_state.new_snapshot_name = s.name.clone();
+                                        // Seed the "Apply scope" radio too, so
+                                        // Re-capture keeps the kind unless the
+                                        // operator changes it on purpose.
+                                        snap_state.pending_kind = s.kind;
                                     }
                                     snap_state.name_field_snapshot = Some(id);
                                 }
@@ -468,6 +472,17 @@ pub fn draw_snapshots_tab(
                             selected_info.map(|(kind, _)| kind);
                         let override_cue_count: usize =
                             selected_info.map(|(_, n)| n).unwrap_or(0);
+                        // Re-capture converts the snapshot when the "Apply
+                        // scope" radio differs from its stored kind.
+                        let kind_change: Option<(SnapshotKind, SnapshotKind)> = selected_kind
+                            .filter(|k| *k != snap_state.pending_kind)
+                            .map(|k| (k, snap_state.pending_kind));
+                        // Converting to On save with nothing in scope would
+                        // store an empty snapshot — block it.
+                        let recapture_blocked = matches!(
+                            kind_change,
+                            Some((_, SnapshotKind::ApplyOnSave))
+                        ) && snap_state.scope_editor.selection_count() == 0;
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let has_selection = snap_state.selected_snapshot_id.is_some();
@@ -527,7 +542,7 @@ pub fn draw_snapshots_tab(
                                 "Re-capture",
                                 theme::ACCENT_BLUE,
                                 85.0,
-                                has_selection && is_connected,
+                                has_selection && is_connected && !recapture_blocked,
                                 theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
                             ) {
                                 recapture_snapshot(snap_state, console_state, cue_manager, dirty_tracker, runtime, ui_tx);
@@ -556,6 +571,29 @@ pub fn draw_snapshots_tab(
                                 }
                             }
                         });
+
+                        // Say what Re-capture will do to the snapshot's kind.
+                        if let Some((_, to)) = kind_change {
+                            let msg = match (to, recapture_blocked) {
+                                (SnapshotKind::ApplyOnSave, true) => {
+                                    "Select scope parameters to convert this snapshot to 'On save'."
+                                }
+                                (SnapshotKind::ApplyOnSave, false) => {
+                                    "⚠ Re-capture will convert this snapshot to 'On save': \
+                                     parameters outside the scope are discarded"
+                                }
+                                (SnapshotKind::ApplyOnRecall, _) => {
+                                    "Re-capture will convert this snapshot to 'On recall' \
+                                     (captures the whole console state)"
+                                }
+                            };
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .color(theme::ACCENT_AMBER)
+                                    .small(),
+                            );
+                        }
 
                         // Warn when cues recall this snapshot with a scope
                         // override — editing the snapshot's scope won't change
@@ -2408,6 +2446,10 @@ fn recapture_snapshot(
     // Recapture applies the current WORKING scope (from the scope editor) — both
     // the scope AND fresh console data. So the workflow is: edit the scope, then
     // recapture to "save" the new scope and re-grab the desk state under it.
+    // It also applies the "Apply scope" radio, so a snapshot can be converted
+    // between On save and On recall (the radio is seeded from the snapshot's
+    // own kind on selection, so an untouched radio keeps the kind as is).
+    let kind = snap_state.pending_kind;
     let working_scope = snap_state.scope_editor.to_scope_template(
         cue_manager
             .try_read()
@@ -2422,8 +2464,7 @@ fn recapture_snapshot(
     let tx = ui_tx.clone();
 
     runtime.spawn(async move {
-        // Honour the snapshot's ApplyOnSave / ApplyOnRecall kind on capture.
-        let (name, kind) = {
+        let (name, old_kind) = {
             let mgr = cue_mgr.read().await;
             let Some(existing) = mgr.snapshots.get(&snap_id) else {
                 return;
@@ -2444,6 +2485,9 @@ fn recapture_snapshot(
             let mut mgr = cue_mgr.write().await;
             mgr.update_snapshot(snap_id, data);
             mgr.update_snapshot_scope(snap_id, working_scope);
+            if kind != old_kind {
+                mgr.set_snapshot_kind(snap_id, kind);
+            }
         }
 
         // Phase C: re-capture also re-anchors the dirty baseline.

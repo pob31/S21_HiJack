@@ -241,7 +241,7 @@
   "snapshot.re_recall": "Richiama di nuovo questo snapshot ora per confermare che nulla è andato alla deriva",
   "snapshot.recall": "Richiama lo snapshot selezionato sulla console.",
   "snapshot.recall_no_scope_req": "Disponibile solo per gli snapshot catturati con 'Apply scope on recall' — gli snapshot ApplyOnSave sono già filtrati al momento della cattura, quindi non c'è nulla al di fuori dello scope salvato da richiamare.",
-  "snapshot.recapture": "Sovrascrivi lo snapshot selezionato con lo stato attuale della console.",
+  "snapshot.recapture": "Sovrascrivi lo snapshot selezionato con lo stato e lo scope attuali della console. Se «Applica scope» è diverso da quello dello snapshot, lo snapshot viene convertito in quella modalità.",
   "snapshot.scope_override": "Richiama questo cue con uno scope diverso da quello dello snapshot.",
   "snapshot.scope_override_template": "Template di scope da applicare al richiamo di questo cue.",
   "snapshot.undo": "Annulla l'ultimo richiamo di snapshot, ripristinando i valori precedenti.",
