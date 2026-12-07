@@ -3947,6 +3947,7 @@ impl eframe::App for HiJackApp {
                 self.cue_manager.try_read().ok().and_then(|m| {
                     m.get_snapshot(&id)
                         .map(|s| super::scope_editor::ScopeApplyTarget {
+                            id,
                             name: s.name.clone(),
                             kind: s.kind,
                             override_cue_count: m.cues_with_scope_override_for(id).len(),

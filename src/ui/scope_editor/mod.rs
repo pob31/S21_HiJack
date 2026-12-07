@@ -50,8 +50,8 @@ use crate::ui::help::{HelpKey, help};
 use crate::ui::recall_scope_popup::{RecallPopupKind, draw_recall_popup};
 use crate::ui::theme;
 use channel_grid::{
-    CHANNEL_HEADER_HEIGHT, GroupRenderData, MATRIX_INNER_MARGIN, draw_channel_group_block,
-    draw_channel_header_row, timing_keys_in_order,
+    CHANNEL_HEADER_HEIGHT, CellInfoSource, GroupRenderData, MATRIX_INNER_MARGIN,
+    draw_channel_group_block, draw_channel_header_row, timing_keys_in_order,
 };
 
 // ── Window-rendering entrypoint ─────────────────────────────────────
@@ -76,6 +76,8 @@ pub struct ScopeWindowOutcome {
 /// currently-selected snapshot. Assembled by the caller (app.rs) from one
 /// `cue_manager` read per frame so the editor closure never holds the guard.
 pub struct ScopeApplyTarget {
+    /// The snapshot's id — the grid's hover bubbles read its stored values.
+    pub id: Uuid,
     pub name: String,
     pub kind: SnapshotKind,
     /// How many cues recall this snapshot with a `scope_override` (which masks
@@ -706,6 +708,11 @@ pub fn draw_scope_window(
             // (Horizontal scrolling for channels lives inside each group's body,
             // with the parameter-name column frozen.)
             let mut group_rects: Vec<(ChannelGroup, egui::Rect)> = Vec::new();
+            let cell_info = CellInfoSource {
+                console: console_state,
+                cue_manager,
+                snapshot_id: apply_target.map(|t| t.id),
+            };
             let scroll_out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height(available.max(100.0))
@@ -714,7 +721,7 @@ pub fn draw_scope_window(
                         if data.channels.is_empty() {
                             continue;
                         }
-                        if let Some(rect) = draw_channel_group_block(ui, state, data) {
+                        if let Some(rect) = draw_channel_group_block(ui, state, data, &cell_info) {
                             group_rects.push((data.group, rect));
                         }
                         ui.add_space(8.0);

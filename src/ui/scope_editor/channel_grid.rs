@@ -11,18 +11,140 @@
 //! (x) and label column (y) follow it (one frame behind, invisible at 50 Hz).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui;
+use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use super::state::{
     ChannelGroup, ScopeEditMode, ScopeEditorState, cell_available, group_paths_by_section,
 };
+use crate::console::cue_manager::CueManager;
+use crate::console::sidecar_display::format_value;
 use crate::model::channel::ChannelId;
 use crate::model::config::ConsoleConfig;
-use crate::model::parameter::{ParameterPath, ParameterSection, TimingCategory};
+use crate::model::parameter::{
+    ParameterAddress, ParameterPath, ParameterSection, ParameterValue, TimingCategory,
+};
 use crate::model::snapshot::CategoryTiming;
+use crate::model::state::ConsoleState;
 use crate::ui::help::{HelpKey, help};
 use crate::ui::theme;
+
+/// Where a cell's hover bubble reads its values: the live desk mirror and the
+/// selected snapshot (the editor's apply target). The snapshot is looked up
+/// only while a cell is hovered, so the grid holds no `cue_manager` guard and
+/// copies no snapshot data per frame.
+pub(super) struct CellInfoSource<'a> {
+    pub console: &'a ConsoleState,
+    pub cue_manager: &'a Arc<RwLock<CueManager>>,
+    pub snapshot_id: Option<Uuid>,
+}
+
+/// What the selected snapshot holds for one cell.
+enum Stored {
+    /// No snapshot is selected (or it couldn't be read this frame).
+    NoSnapshot,
+    /// The snapshot has no value for this cell.
+    Missing,
+    Value(String),
+}
+
+impl CellInfoSource<'_> {
+    /// The selected snapshot's stored value for `addr`, formatted.
+    fn stored_param(&self, addr: &ParameterAddress) -> Stored {
+        let Some(id) = self.snapshot_id else {
+            return Stored::NoSnapshot;
+        };
+        let Ok(mgr) = self.cue_manager.try_read() else {
+            return Stored::NoSnapshot;
+        };
+        match mgr.get_snapshot(&id) {
+            None => Stored::NoSnapshot,
+            Some(s) => match s.data.values.get(addr) {
+                Some(v) => Stored::Value(fmt_param_value(&addr.parameter, v)),
+                None => Stored::Missing,
+            },
+        }
+    }
+
+    /// The selected snapshot's stored pre-wait or fade for one timing cell.
+    fn stored_timing(&self, ch: &ChannelId, cat: TimingCategory, mode: ScopeEditMode) -> Stored {
+        let Some(id) = self.snapshot_id else {
+            return Stored::NoSnapshot;
+        };
+        let Ok(mgr) = self.cue_manager.try_read() else {
+            return Stored::NoSnapshot;
+        };
+        match mgr.get_snapshot(&id) {
+            None => Stored::NoSnapshot,
+            Some(s) => Stored::Value(fmt_secs(timing_value(&s.scope.timing_for(ch, cat), mode))),
+        }
+    }
+}
+
+/// A parameter value as an operator reads it: dB / Hz / L-C-R for floats
+/// (same rules as the sidecar display), on/off for switches.
+fn fmt_param_value(path: &ParameterPath, v: &ParameterValue) -> String {
+    match v {
+        ParameterValue::Float(f) => {
+            let s = format_value(path, *f);
+            if s.is_empty() { f.to_string() } else { s }
+        }
+        ParameterValue::Bool(b) => if *b { "on" } else { "off" }.into(),
+        ParameterValue::Int(i) => i.to_string(),
+        ParameterValue::String(s) => format!("\"{s}\""),
+    }
+}
+
+fn fmt_secs(secs: f32) -> String {
+    format!("{secs:.1} s")
+}
+
+fn timing_value(t: &CategoryTiming, mode: ScopeEditMode) -> f32 {
+    match mode {
+        ScopeEditMode::PreWait => t.pre_wait_secs,
+        ScopeEditMode::Fade => t.fade_time_secs,
+        ScopeEditMode::Scope => 0.0,
+    }
+}
+
+/// "Input 12 — Kick", or just "Input 12" when the desk has no name for it.
+fn channel_title(ch: &ChannelId, names: &HashMap<ChannelId, String>) -> String {
+    match names.get(ch).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{ch} — {name}"),
+        None => ch.to_string(),
+    }
+}
+
+/// Hover text for one cell: channel, what the cell is, the stored value, and
+/// the current value when it differs from the stored one (always when there
+/// is nothing stored to compare with).
+fn cell_tooltip(channel: &str, what: &str, stored: Stored, current: Option<String>) -> String {
+    let mut out = format!("{channel}\n{what}");
+    let stored_text = match &stored {
+        Stored::NoSnapshot => None,
+        Stored::Missing => {
+            out.push_str("\nStored: — (not in snapshot)");
+            None
+        }
+        Stored::Value(v) => {
+            out.push_str(&format!("\nStored: {v}"));
+            Some(v.as_str())
+        }
+    };
+    match (current.as_deref(), stored_text) {
+        (Some(cur), Some(st)) if cur == st => {}
+        (Some(cur), _) => out.push_str(&format!("\nCurrent: {cur}")),
+        (None, Some(_)) => out.push_str("\nCurrent: — (no value from the desk)"),
+        (None, None) => {}
+    }
+    if matches!(stored, Stored::NoSnapshot) {
+        out.push_str("\n(no snapshot selected)");
+    }
+    out
+}
 
 /// Per-group data assembled once per frame, before drawing. Constructed by
 /// [`super::draw_scope_window`] and consumed by the matrix renderer here.
@@ -49,6 +171,7 @@ pub(super) fn draw_channel_group_block(
     ui: &mut egui::Ui,
     state: &mut ScopeEditorState,
     data: &GroupRenderData,
+    info: &CellInfoSource,
 ) -> Option<egui::Rect> {
     // Group header row: triangle + label + tristate cell + count.
     let group_expanded = state.expanded_groups.contains(&data.group);
@@ -124,7 +247,7 @@ pub(super) fn draw_channel_group_block(
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(6, 6))
             .show(ui, |ui| {
-                draw_group_matrix(ui, state, data);
+                draw_group_matrix(ui, state, data, info);
             });
         Some(inner.response.rect)
     } else {
@@ -231,7 +354,12 @@ pub(super) fn timing_keys_in_order(
 }
 
 /// Draw the matrix for one expanded channel-type group as a frozen-pane table.
-fn draw_group_matrix(ui: &mut egui::Ui, state: &mut ScopeEditorState, data: &GroupRenderData) {
+fn draw_group_matrix(
+    ui: &mut egui::Ui,
+    state: &mut ScopeEditorState,
+    data: &GroupRenderData,
+    info: &CellInfoSource,
+) {
     if data.paths.is_empty() {
         ui.label(
             egui::RichText::new("(no parameters)")
@@ -285,7 +413,7 @@ fn draw_group_matrix(ui: &mut egui::Ui, state: &mut ScopeEditorState, data: &Gro
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    draw_body_grid(ui, state, data, &rows);
+                    draw_body_grid(ui, state, data, &rows, info);
                 });
             });
 
@@ -452,6 +580,7 @@ fn draw_body_grid(
     state: &mut ScopeEditorState,
     data: &GroupRenderData,
     rows: &[MatrixRow],
+    info: &CellInfoSource,
 ) {
     // Distinct timing categories in display order — the row axis for
     // shift-click rectangle selection. Deduped so the InputGain + Delay →
@@ -521,6 +650,11 @@ fn draw_body_grid(
                                 cell_recalled,
                                 "",
                             );
+                            let resp = resp.on_hover_text(format!(
+                                "{}\n{}",
+                                channel_title(ch, &data.channel_names),
+                                section_display_name(section),
+                            ));
                             if resp.clicked() && any_available {
                                 state.toggle_section_column(paths, ch, &data.available);
                             }
@@ -571,6 +705,19 @@ fn draw_body_grid(
 
                         let (rect, resp) =
                             ui.allocate_exact_size(CELL_SIZE, egui::Sense::click_and_drag());
+                        let mode = state.edit_mode;
+                        let resp = resp.on_hover_ui(|ui| {
+                            let what = match mode {
+                                ScopeEditMode::Fade => format!("{} fade", cat.label()),
+                                _ => format!("{} pre-wait", cat.label()),
+                            };
+                            ui.label(cell_tooltip(
+                                &channel_title(ch, &data.channel_names),
+                                &what,
+                                info.stored_timing(ch, *cat, mode),
+                                Some(fmt_secs(val)),
+                            ));
+                        });
 
                         // Background.
                         let bg = if val != 0.0 {
@@ -644,6 +791,27 @@ fn draw_body_grid(
                         let avail = cell_available(&data.available, ch, path);
                         let sel = state.is_cell_selected(ch, path);
                         let cell_dirty = data.dirty.get(ch).is_some_and(|s| s.contains(path));
+                        // Hover bubble: channel, parameter, stored value and
+                        // (when it differs) the live desk value. Built only
+                        // while hovered.
+                        let value_bubble = |ui: &mut egui::Ui, extra: Option<&str>| {
+                            let addr = ParameterAddress {
+                                channel: ch.clone(),
+                                parameter: path.clone(),
+                            };
+                            let current = info.console.get(&addr).map(|v| fmt_param_value(path, v));
+                            let mut text = cell_tooltip(
+                                &channel_title(ch, &data.channel_names),
+                                &path.label_with_config(&data.config),
+                                info.stored_param(&addr),
+                                current,
+                            );
+                            if let Some(extra) = extra {
+                                text.push_str("\n\n");
+                                text.push_str(extra);
+                            }
+                            ui.label(text);
+                        };
                         if state.edit_mode == ScopeEditMode::Scope {
                             let conflict = state.console_recall.is_console_recalled(ch, path);
                             let resp = matrix_cell_ex(
@@ -654,15 +822,19 @@ fn draw_body_grid(
                             }
                             if !avail {
                                 let _ = resp.on_hover_text(help(HelpKey::ScopeNoLiveParam));
-                            } else if conflict {
-                                let _ = resp.on_hover_text(help(HelpKey::ScopeConsoleConflict));
+                            } else {
+                                let extra = conflict.then(|| help(HelpKey::ScopeConsoleConflict));
+                                let _ = resp.on_hover_ui(|ui| value_bubble(ui, extra.as_deref()));
                             }
                         } else {
                             // In timing modes, path cells are dimmed/read-only.
-                            matrix_cell(
+                            let resp = matrix_cell(
                                 ui, CELL_SIZE, sel, sel, false, // not available = greyed
                                 false, "",
                             );
+                            if avail {
+                                let _ = resp.on_hover_ui(|ui| value_bubble(ui, None));
+                            }
                         }
                         ui.add_space(CELL_SPACING);
                     }
@@ -946,6 +1118,72 @@ fn matrix_cell_ex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_tooltip_hides_current_when_unchanged() {
+        let t = cell_tooltip(
+            "Input 1 — Kick",
+            "Fader",
+            Stored::Value("-5.0dB".into()),
+            Some("-5.0dB".into()),
+        );
+        assert_eq!(t, "Input 1 — Kick\nFader\nStored: -5.0dB");
+    }
+
+    #[test]
+    fn cell_tooltip_shows_current_when_changed() {
+        let t = cell_tooltip(
+            "Input 1",
+            "Fader",
+            Stored::Value("-5.0dB".into()),
+            Some("-3.0dB".into()),
+        );
+        assert_eq!(t, "Input 1\nFader\nStored: -5.0dB\nCurrent: -3.0dB");
+    }
+
+    #[test]
+    fn cell_tooltip_without_stored_value() {
+        let t = cell_tooltip("Input 1", "Mute", Stored::Missing, Some("on".into()));
+        assert_eq!(t, "Input 1\nMute\nStored: — (not in snapshot)\nCurrent: on");
+
+        let t = cell_tooltip("Input 1", "Mute", Stored::NoSnapshot, Some("on".into()));
+        assert_eq!(t, "Input 1\nMute\nCurrent: on\n(no snapshot selected)");
+
+        let t = cell_tooltip("Input 1", "Mute", Stored::Value("off".into()), None);
+        assert_eq!(
+            t,
+            "Input 1\nMute\nStored: off\nCurrent: — (no value from the desk)"
+        );
+    }
+
+    #[test]
+    fn channel_title_uses_desk_name_when_present() {
+        let mut names = HashMap::new();
+        names.insert(ChannelId::Input(3), "Snare".to_string());
+        names.insert(ChannelId::Input(4), "  ".to_string());
+        assert_eq!(
+            channel_title(&ChannelId::Input(3), &names),
+            "Input 3 — Snare"
+        );
+        assert_eq!(channel_title(&ChannelId::Input(4), &names), "Input 4");
+        assert_eq!(channel_title(&ChannelId::Aux(1), &names), "Aux 1");
+    }
+
+    #[test]
+    fn fmt_param_value_reads_like_the_desk() {
+        assert_eq!(
+            fmt_param_value(&ParameterPath::Mute, &ParameterValue::Bool(true)),
+            "on"
+        );
+        assert_eq!(
+            fmt_param_value(&ParameterPath::Pan, &ParameterValue::Float(0.0)),
+            "C"
+        );
+        assert_eq!(
+            fmt_param_value(&ParameterPath::Fader, &ParameterValue::Float(-150.0)),
+            "-inf"
+        );
+    }
 
     fn render_data(group: ChannelGroup) -> GroupRenderData {
         GroupRenderData {
