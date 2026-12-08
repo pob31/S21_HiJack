@@ -1601,7 +1601,15 @@ pub fn draw_snapshots_tab(
                                     } else {
                                         theme::bg_panel()
                                     };
-                                    let border = if is_current {
+                                    // The fired cue's red outline used to hide
+                                    // the blue "being edited" one; when it is
+                                    // both, the rim turns amber instead.
+                                    let border = if is_current && selected {
+                                        // Same 1px as the others: a frame's
+                                        // stroke adds to its size, so a wider
+                                        // rim would shift the row.
+                                        egui::Stroke::new(1.0, theme::ACCENT_AMBER)
+                                    } else if is_current {
                                         egui::Stroke::new(1.0, theme::cue_current_border())
                                     } else if selected {
                                         egui::Stroke::new(1.0, theme::ACCENT_BLUE)
