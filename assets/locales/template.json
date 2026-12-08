@@ -310,6 +310,7 @@
   "snapshot.scope_override": "Recall this cue with a different scope than the snapshot's own.",
   "snapshot.scope_override_template": "Scope template to apply when recalling this cue.",
   "snapshot.select_recalled": "Select each snapshot as it is recalled (by a cue, the Recall button or the console), so it is ready to re-capture without hunting for it in the list.",
+  "snapshot.sort": "Sort the snapshot list by name, last change or creation time. Click the active one again to reverse the order.",
   "snapshot.undo": "Undo the last snapshot recall, restoring the previous values.",
   "streamdeck.add_step": "Add the chosen macro as a step on the selected button.",
   "streamdeck.button_macro": "Macro to add as the next step for the selected button.",

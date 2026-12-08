@@ -151,6 +151,7 @@ pub enum HelpKey {
     // ── Snapshots ──
     SnapshotAutoUpdate,
     SnapshotSelectRecalled,
+    SnapshotSort,
     SnapshotConsoleFollowReq,
     SnapshotRecallNoScopeReq,
     SnapshotBulkShift,
@@ -901,6 +902,11 @@ fn meta(key: HelpKey) -> HelpMeta {
             "Select each snapshot as it is recalled (by a cue, the Recall \
              button or the console), so it is ready to re-capture without \
              hunting for it in the list.",
+        ),
+        SnapshotSort => (
+            "snapshot.sort",
+            "Sort the snapshot list by name, last change or creation time. \
+             Click the active one again to reverse the order.",
         ),
         SnapshotConsoleFollowReq => (
             "snapshot.console_follow_req",
@@ -2099,6 +2105,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupAdvanced,
     HelpKey::SnapshotAutoUpdate,
     HelpKey::SnapshotSelectRecalled,
+    HelpKey::SnapshotSort,
     HelpKey::SnapshotConsoleFollowReq,
     HelpKey::SnapshotRecallNoScopeReq,
     HelpKey::SnapshotBulkShift,

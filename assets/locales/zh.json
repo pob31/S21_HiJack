@@ -245,6 +245,7 @@
   "snapshot.scope_override": "用不同于快照自身的 scope 来调用此 cue。",
   "snapshot.scope_override_template": "调用此 cue 时应用的 scope 模板。",
   "snapshot.select_recalled": "每当快照被调用时（通过 cue、Recall 按钮或调音台）自动选中它，无需在列表中查找即可重新捕获。",
+  "snapshot.sort": "按名称、最后修改时间或创建时间对快照列表排序。再次点击当前排序项可反转顺序。",
   "snapshot.undo": "撤销上一次快照调用，恢复先前的值。",
   "streamdeck.add_step": "将所选宏作为一个步骤添加到所选按钮上。",
   "streamdeck.button_macro": "作为所选按钮下一步骤添加的宏。",

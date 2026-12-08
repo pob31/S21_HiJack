@@ -28,6 +28,7 @@ use crate::osc::godot_cue_builder::{self, GoDotCue};
 use crate::osc::godot_reply::GoDotAck;
 use crate::osc::qlab_client::QLabClient;
 use crate::osc::qlab_cue_builder::{build_snapshot_cues, build_snapshot_load_cue};
+use crate::persistence::preferences::{SnapshotSort, SnapshotSortKey};
 use crate::persistence::show_file::CueingSystem;
 
 /// Space (px) left below the snapshot list so the status line under the card
@@ -77,8 +78,11 @@ pub struct SnapshotsTabState {
     /// The cue manager's `recall_seq` last acted on by "Select recalled".
     seen_recall_seq: u64,
     /// Scroll the snapshot list to the selected row on its next draw (set
-    /// when "Select recalled" picks a snapshot).
+    /// when "Select recalled" picks a snapshot, or the sort order changes).
     scroll_to_selected_snapshot: bool,
+    /// Snapshot list order (the sort arrows above the list). Seeded from and
+    /// synced back to app prefs by the app.
+    pub snapshot_sort: SnapshotSort,
 
     // Scope
     pub scope_editor: ScopeEditorState,
@@ -141,6 +145,7 @@ impl Default for SnapshotsTabState {
             select_recalled: false,
             seen_recall_seq: 0,
             scroll_to_selected_snapshot: false,
+            snapshot_sort: SnapshotSort::default(),
             scope_editor: ScopeEditorState::default(),
             selected_scope_template_id: None,
             scope_edit_open_retries: None,
@@ -830,7 +835,9 @@ pub fn draw_snapshots_tab(
                                 .on_hover_help_inline(HelpKey::SnapshotInfoScopeHint);
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
+                        draw_snapshot_sort_row(ui, snap_state);
+                        ui.add_space(2.0);
 
                         // Snapshot list — kept at the bottom of the card so
                         // adding or removing snapshots never shifts the
@@ -862,7 +869,11 @@ pub fn draw_snapshots_tab(
                                 let top = ui.min_rect().top();
                                 {
                                     let mut snapshots: Vec<_> = mgr.snapshots.values().collect();
-                                    snapshots.sort_by_key(|s| std::cmp::Reverse(s.modified_at));
+                                    sort_snapshots(&mut snapshots, snap_state.snapshot_sort);
+                                    // The time shown is the one the list is
+                                    // sorted by (creation or last change).
+                                    let show_created =
+                                        snap_state.snapshot_sort.key == SnapshotSortKey::Created;
 
                                     for snap in snapshots {
                                         let selected = snap_state.selected_snapshot_id == Some(snap.id);
@@ -879,7 +890,11 @@ pub fn draw_snapshots_tab(
                                         let meta = format!(
                                             "{} params  {}",
                                             snap.data.parameter_count(),
-                                            snap.modified_at.format("%H:%M:%S"),
+                                            fmt_snapshot_time(if show_created {
+                                                snap.created_at
+                                            } else {
+                                                snap.modified_at
+                                            }),
                                         );
                                         // Whole row in one fixed-height band:
                                         // meta + badge pinned right, name fills
@@ -1950,8 +1965,120 @@ fn sorted_snapshot_list(mgr: &CueManager) -> Vec<(Uuid, String)> {
         .values()
         .map(|s| (s.id, s.name.clone()))
         .collect();
-    out.sort_by_key(|a| a.1.to_lowercase());
+    out.sort_by(|a, b| natural_cmp(&a.1, &b.1));
     out
+}
+
+/// The sort row above the snapshot list: one button per key, the active one
+/// carrying its direction arrow. Clicking the active key flips the direction;
+/// clicking another picks it in its usual direction (names A→Z, times newest
+/// first). The list then scrolls to keep the selected snapshot in view.
+fn draw_snapshot_sort_row(ui: &mut egui::Ui, snap_state: &mut SnapshotsTabState) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Sort:").color(theme::label_weak()));
+        for (key, label) in [
+            (SnapshotSortKey::Name, "Name"),
+            (SnapshotSortKey::Modified, "Modified"),
+            (SnapshotSortKey::Created, "Created"),
+        ] {
+            let sort = snap_state.snapshot_sort;
+            let active = sort.key == key;
+            let text = if active {
+                format!("{label} {}", if sort.ascending { "▲" } else { "▼" })
+            } else {
+                label.to_string()
+            };
+            if ui
+                .selectable_label(active, text)
+                .on_hover_text(help(HelpKey::SnapshotSort))
+                .clicked()
+            {
+                snap_state.snapshot_sort = if active {
+                    SnapshotSort {
+                        key,
+                        ascending: !sort.ascending,
+                    }
+                } else {
+                    SnapshotSort {
+                        key,
+                        ascending: key.default_ascending(),
+                    }
+                };
+                snap_state.scroll_to_selected_snapshot = true;
+            }
+        }
+    });
+}
+
+/// Order the snapshot list. Ties (same name, same second) fall back to name
+/// and then id, so rows never swap places between frames.
+fn sort_snapshots(snapshots: &mut [&Snapshot], sort: SnapshotSort) {
+    snapshots.sort_by(|a, b| {
+        let primary = match sort.key {
+            SnapshotSortKey::Name => natural_cmp(&a.name, &b.name),
+            SnapshotSortKey::Modified => a.modified_at.cmp(&b.modified_at),
+            SnapshotSortKey::Created => a.created_at.cmp(&b.created_at),
+        };
+        let primary = if sort.ascending {
+            primary
+        } else {
+            primary.reverse()
+        };
+        primary
+            .then_with(|| natural_cmp(&a.name, &b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// Compare names the way an operator reads them: runs of digits by value
+/// ("9 Prelude" before "10 System", "Snap 2" before "Snap 10"), the rest
+/// case-insensitively. Equal by that measure, the plain strings decide, so
+/// the order is total.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(cx), Some(cy)) if cx.is_ascii_digit() && cy.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+                    let mut run = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        run.push(c);
+                        it.next();
+                    }
+                    run
+                };
+                let (ra, rb) = (take(&mut x), take(&mut y));
+                let (na, nb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
+                let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(cx), Some(cy)) => {
+                let ord = cx.to_lowercase().cmp(cy.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// A snapshot time for the list, in local time: just the time for today,
+/// with the date for older ones (a show file can span days).
+fn fmt_snapshot_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    let local = at.with_timezone(&chrono::Local);
+    if local.date_naive() == chrono::Local::now().date_naive() {
+        local.format("%H:%M:%S").to_string()
+    } else {
+        local.format("%d %b %H:%M").to_string()
+    }
 }
 
 // ─── External cue triggers (cue editor) ────────────────────────────────
@@ -3048,6 +3175,67 @@ mod tests {
         let id = snap.id;
         mgr.add_snapshot(snap);
         id
+    }
+
+    #[test]
+    fn natural_cmp_reads_numbers_by_value() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("9 Prelude Bach", "10 System de jeu"), Less);
+        assert_eq!(natural_cmp("Snap 2", "Snap 10"), Less);
+        assert_eq!(natural_cmp("snap 2", "Snap 3"), Less, "case-insensitive");
+        assert_eq!(natural_cmp("Cue 007", "Cue 7b"), Less);
+        assert_eq!(natural_cmp("Intro", "Intro 2"), Less);
+        assert_eq!(natural_cmp("abc", "abc"), Equal);
+        // Equal when read naturally, the raw strings still decide.
+        assert_ne!(natural_cmp("Cue 7", "Cue 07"), Equal);
+    }
+
+    #[test]
+    fn sort_snapshots_by_each_key_and_direction() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let make = |name: &str, created: i64, modified: i64| {
+            let mut s = Snapshot::new(
+                name.into(),
+                crate::model::snapshot::ScopeTemplate::new("scope".into(), vec![]),
+                crate::model::snapshot::SnapshotData::new(),
+                SnapshotKind::ApplyOnRecall,
+            );
+            s.created_at = at(created);
+            s.modified_at = at(modified);
+            s
+        };
+        // Created in name order; "10 b" re-captured last, "9 a" never.
+        let all = [
+            make("2 c", 100, 150),
+            make("9 a", 200, 200),
+            make("10 b", 300, 900),
+        ];
+        let order = |key, ascending| {
+            let mut v: Vec<&Snapshot> = all.iter().collect();
+            sort_snapshots(&mut v, SnapshotSort { key, ascending });
+            v.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+        };
+        use SnapshotSortKey::*;
+        assert_eq!(order(Name, true), ["2 c", "9 a", "10 b"]);
+        assert_eq!(order(Name, false), ["10 b", "9 a", "2 c"]);
+        assert_eq!(order(Modified, false), ["10 b", "9 a", "2 c"]);
+        assert_eq!(order(Modified, true), ["2 c", "9 a", "10 b"]);
+        assert_eq!(order(Created, true), ["2 c", "9 a", "10 b"]);
+        assert_eq!(order(Created, false), ["10 b", "9 a", "2 c"]);
+
+        // Same modification time: name breaks the tie, in either direction.
+        let tied = [make("B", 1, 5), make("A", 2, 5)];
+        for ascending in [true, false] {
+            let mut v: Vec<&Snapshot> = tied.iter().collect();
+            sort_snapshots(
+                &mut v,
+                SnapshotSort {
+                    key: Modified,
+                    ascending,
+                },
+            );
+            assert_eq!(v[0].name, "A");
+        }
     }
 
     #[test]

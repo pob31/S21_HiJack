@@ -530,6 +530,7 @@ impl HiJackApp {
         // see the Setup state); seed it from the saved preference.
         let mut snapshots = SnapshotsTabState::default();
         snapshots.select_recalled = setup.select_recalled_snapshot;
+        snapshots.snapshot_sort = setup.snapshot_sort;
 
         Self {
             state,
@@ -1440,6 +1441,7 @@ impl HiJackApp {
                                 .setup
                                 .exclude_console_scope_from_auto_select,
                             select_recalled_snapshot: self.setup.select_recalled_snapshot,
+                            snapshot_sort: self.setup.snapshot_sort,
                             send_pace_us: pace_to_save,
                             ui_scale: self.setup.ui_scale,
                             color_theme: self.setup.color_theme,
@@ -3078,10 +3080,14 @@ impl eframe::App for HiJackApp {
             }
         }
 
-        // The Snapshots tab's "Select recalled" box is the only thing that
-        // changes its copy; when it differs from Setup, persist the new value.
-        if self.snapshots.select_recalled != self.setup.select_recalled_snapshot {
+        // The Snapshots tab's "Select recalled" box and sort arrows are the
+        // only things that change its copies; when one differs from Setup,
+        // persist the new value.
+        if self.snapshots.select_recalled != self.setup.select_recalled_snapshot
+            || self.snapshots.snapshot_sort != self.setup.snapshot_sort
+        {
             self.setup.select_recalled_snapshot = self.snapshots.select_recalled;
+            self.setup.snapshot_sort = self.snapshots.snapshot_sort;
             super::setup_tab::save_app_preferences(&self.setup);
         }
 

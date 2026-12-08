@@ -150,6 +150,9 @@ pub struct SetupTabState {
     /// recalled). Persisted in app prefs; the Snapshots tab keeps a copy that
     /// the app syncs back here.
     pub select_recalled_snapshot: bool,
+    /// Snapshots tab list order. Persisted in app prefs; synced from the
+    /// Snapshots tab's copy by the app, like `select_recalled_snapshot`.
+    pub snapshot_sort: crate::persistence::preferences::SnapshotSort,
     /// Which console family this machine talks to. Seeded from preferences,
     /// overwritten by a loaded show's `console_config.family`, and pushed into
     /// `ConsoleState.config` so family-dependent gating reacts immediately.
@@ -269,6 +272,7 @@ impl SetupTabState {
             show_diagnostics: prefs.show_diagnostics,
             exclude_console_scope_from_auto_select: prefs.exclude_console_scope_from_auto_select,
             select_recalled_snapshot: prefs.select_recalled_snapshot,
+            snapshot_sort: prefs.snapshot_sort,
             console_family: prefs.console_family.unwrap_or_default(),
             show_first_run_popup: prefs.ui_mode.is_none(),
             show_coverage_popup: false,
@@ -4094,6 +4098,7 @@ pub(crate) fn save_app_preferences(setup: &SetupTabState) {
         show_diagnostics: setup.show_diagnostics,
         exclude_console_scope_from_auto_select: setup.exclude_console_scope_from_auto_select,
         select_recalled_snapshot: setup.select_recalled_snapshot,
+        snapshot_sort: setup.snapshot_sort,
         send_pace_us: setup.send_pace_us,
         ui_scale: setup.ui_scale,
         color_theme: setup.color_theme,

@@ -86,6 +86,42 @@ impl SidecarMidiSettings {
     }
 }
 
+/// What the Snapshots tab's snapshot list is sorted by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotSortKey {
+    /// Name, in natural order ("9 Prelude" before "10 System").
+    Name,
+    /// Last capture / re-capture / rename time.
+    #[default]
+    Modified,
+    /// First capture time.
+    Created,
+}
+
+impl SnapshotSortKey {
+    /// Direction a key starts in when picked: names A→Z, times newest first.
+    pub fn default_ascending(self) -> bool {
+        matches!(self, Self::Name)
+    }
+}
+
+/// Snapshot list order (Snapshots tab). Defaults to newest modification
+/// first, the order the list had before it could be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSort {
+    pub key: SnapshotSortKey,
+    pub ascending: bool,
+}
+
+impl Default for SnapshotSort {
+    fn default() -> Self {
+        Self {
+            key: SnapshotSortKey::Modified,
+            ascending: false,
+        }
+    }
+}
+
 /// Application-wide UI preferences. Lives outside any show file: tracks
 /// the operator's last-used display mode and whether the diagnostic tabs
 /// should be shown. Loaded once at startup and rewritten whenever the
@@ -108,6 +144,9 @@ pub struct AppPreferences {
     /// recalled, ready to re-capture. A way of working, so app-wide.
     #[serde(default)]
     pub select_recalled_snapshot: bool,
+    /// Snapshots tab list order (the sort arrows above the list).
+    #[serde(default)]
+    pub snapshot_sort: SnapshotSort,
     /// Inter-message pacing (μs) shared between snapshot recall and
     /// macro OSC sends. 0 = no pacing. Migrated from the per-show
     /// `ConnectionSettings::send_pace_us` field on first load if
@@ -183,6 +222,7 @@ impl Default for AppPreferences {
             show_diagnostics: false,
             exclude_console_scope_from_auto_select: false,
             select_recalled_snapshot: false,
+            snapshot_sort: SnapshotSort::default(),
             send_pace_us: 0,
             ui_scale: default_ui_scale(),
             color_theme: ColorTheme::default(),
@@ -317,6 +357,10 @@ mod tests {
             show_diagnostics: true,
             exclude_console_scope_from_auto_select: true,
             select_recalled_snapshot: true,
+            snapshot_sort: SnapshotSort {
+                key: SnapshotSortKey::Name,
+                ascending: true,
+            },
             send_pace_us: 1500,
             ui_scale: 1.25,
             color_theme: ColorTheme::Light,
@@ -357,6 +401,7 @@ mod tests {
             prefs.select_recalled_snapshot,
             back.select_recalled_snapshot
         );
+        assert_eq!(prefs.snapshot_sort, back.snapshot_sort);
         assert_eq!(prefs.ui_scale, back.ui_scale);
         assert_eq!(prefs.color_theme, back.color_theme);
         assert_eq!(prefs.help_language, back.help_language);

@@ -245,6 +245,7 @@
   "snapshot.scope_override": "Recupera este cue con un scope distinto al del propio snapshot.",
   "snapshot.scope_override_template": "Plantilla de scope a aplicar al recuperar este cue.",
   "snapshot.select_recalled": "Selecciona cada snapshot al recuperarlo (desde un cue, el botón Recall o la consola), para poder recapturarlo sin buscarlo en la lista.",
+  "snapshot.sort": "Ordena la lista de snapshots por nombre, última modificación u hora de creación. Vuelve a pulsar el criterio activo para invertir el orden.",
   "snapshot.undo": "Deshace la última recuperación de snapshot, restaurando los valores anteriores.",
   "streamdeck.add_step": "Añade la macro elegida como un paso en el botón seleccionado.",
   "streamdeck.button_macro": "Macro a añadir como siguiente paso del botón seleccionado.",

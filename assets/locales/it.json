@@ -245,6 +245,7 @@
   "snapshot.scope_override": "Richiama questo cue con uno scope diverso da quello dello snapshot.",
   "snapshot.scope_override_template": "Template di scope da applicare al richiamo di questo cue.",
   "snapshot.select_recalled": "Seleziona ogni snapshot quando viene richiamato (da un cue, dal pulsante Recall o dalla console), così è pronto per essere ricatturato senza cercarlo nella lista.",
+  "snapshot.sort": "Ordina l'elenco degli snapshot per nome, ultima modifica o ora di creazione. Fai di nuovo clic sul criterio attivo per invertire l'ordine.",
   "snapshot.undo": "Annulla l'ultimo richiamo di snapshot, ripristinando i valori precedenti.",
   "streamdeck.add_step": "Aggiungi la macro scelta come passo sul pulsante selezionato.",
   "streamdeck.button_macro": "Macro da aggiungere come passo successivo per il pulsante selezionato.",
