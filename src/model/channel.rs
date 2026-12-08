@@ -19,7 +19,14 @@ pub enum ChannelId {
     ControlGroup(u16), // 1–10
     GraphicEq(u16),    // 1–16
     MatrixInput(u16),  // 1–10
+    /// The master bus. An S21 has exactly one (`Master(1)`), on GP OSC
+    /// channel 120 (OSC field note 15); the number leaves room for a desk
+    /// with more. GP OSC only: its Pad-protocol address isn't known.
+    Master(u16),
 }
+
+/// GP OSC number of the master bus (OSC field note 15).
+const GP_MASTER: u8 = 120;
 
 /// GP OSC numbers 70–93 are one pool of 24 buses, split between auxes and
 /// groups by the desk's configuration (`ConsoleConfig::mix_output_types`).
@@ -55,6 +62,7 @@ impl ChannelId {
             ChannelId::ControlGroup(n) => within(*n, 10, 109), // CG 1 → 110
             // Matrix 1 → 100; long listed as 120 (OSC field note 14).
             ChannelId::Matrix(n) => within(*n, 8, 99),
+            ChannelId::Master(n) => (*n == 1).then_some(GP_MASTER),
             // GraphicEq and MatrixInput are not in the GP OSC number space
             ChannelId::GraphicEq(_) | ChannelId::MatrixInput(_) => None,
         }
@@ -107,6 +115,7 @@ impl ChannelId {
             }
             110..=119 => Some(ChannelId::ControlGroup((n - 109) as u16)),
             100..=107 => Some(ChannelId::Matrix((n - 99) as u16)),
+            GP_MASTER => Some(ChannelId::Master(1)),
             _ => None,
         }
     }
@@ -132,7 +141,18 @@ impl ChannelId {
             }
             ChannelId::GraphicEq(n) => format!("/Graphic_EQ/{n}"),
             ChannelId::MatrixInput(n) => format!("/Matrix_Inputs/{n}"),
+            // Not a real address: the master's place on the Pad protocol
+            // isn't known, and `from_ipad_path` doesn't read this back.
+            // Callers check `has_pad_address` first; a console sent this
+            // anyway ignores it, as it does any path it doesn't know.
+            ChannelId::Master(n) => format!("/Master_Outputs/{n}"),
         }
+    }
+
+    /// Whether this channel can be addressed over the Pad protocol. The
+    /// master can't yet: only its GP OSC number is known.
+    pub fn has_pad_address(&self) -> bool {
+        !matches!(self, ChannelId::Master(_))
     }
 
     /// [`Self::to_pad_path_prefix`] under the hardware-verified S21 quirks.
@@ -214,6 +234,7 @@ impl ChannelId {
             ChannelId::ControlGroup(n) => (1..=config.control_group_count).contains(n),
             ChannelId::GraphicEq(n) => (1..=config.graphic_eq_count).contains(n),
             ChannelId::MatrixInput(n) => (1..=config.matrix_input_count).contains(n),
+            ChannelId::Master(n) => (1..=config.master_output_count).contains(n),
         }
     }
 }
@@ -273,7 +294,7 @@ impl ChannelId {
         match self {
             ChannelId::Input(_) => INPUT_COLOR,
             ChannelId::Aux(_) => AUX_COLOR,
-            ChannelId::Group(_) => GROUP_COLOR,
+            ChannelId::Group(_) | ChannelId::Master(_) => GROUP_COLOR,
             ChannelId::Matrix(_) | ChannelId::GraphicEq(_) | ChannelId::MatrixInput(_) => {
                 MATRIX_COLOR
             }
@@ -290,7 +311,7 @@ impl ChannelId {
         match self {
             ChannelId::Input(_) => [0, 170, 255],
             ChannelId::Aux(_) => [255, 0, 255],
-            ChannelId::Group(_) => [255, 0, 0],
+            ChannelId::Group(_) | ChannelId::Master(_) => [255, 0, 0],
             ChannelId::Matrix(_) | ChannelId::GraphicEq(_) | ChannelId::MatrixInput(_) => {
                 [0, 255, 0]
             }
@@ -309,6 +330,9 @@ impl fmt::Display for ChannelId {
             ChannelId::ControlGroup(n) => write!(f, "CG {n}"),
             ChannelId::GraphicEq(n) => write!(f, "GEQ {n}"),
             ChannelId::MatrixInput(n) => write!(f, "MtxIn {n}"),
+            // A desk has one master; number any others.
+            ChannelId::Master(1) => write!(f, "Master"),
+            ChannelId::Master(n) => write!(f, "Master {n}"),
         }
     }
 }
@@ -346,12 +370,22 @@ mod tests {
             assert_eq!(osc as u16, 99 + n);
             assert_eq!(ChannelId::from_gp_osc_number(osc), Some(ch));
         }
-        // Matrix 7 is channel 106 on the desk; 120–127 is nothing.
+        // Matrix 7 is channel 106 on the desk; 108–109 and 121–127 are nothing.
         assert_eq!(
             ChannelId::from_gp_osc_number(106),
             Some(ChannelId::Matrix(7))
         );
-        assert_eq!(ChannelId::from_gp_osc_number(120), None);
+        assert_eq!(ChannelId::from_gp_osc_number(108), None);
+        assert_eq!(ChannelId::from_gp_osc_number(121), None);
+        // The master bus is channel 120 (OSC field note 15), and there is
+        // only one.
+        assert_eq!(ChannelId::Master(1).to_gp_osc_number(), Some(120));
+        assert_eq!(
+            ChannelId::from_gp_osc_number(120),
+            Some(ChannelId::Master(1))
+        );
+        assert_eq!(ChannelId::Master(2).to_gp_osc_number(), None);
+        assert_eq!(ChannelId::Master(0).to_gp_osc_number(), None);
         // Control Groups
         for n in 1..=10u16 {
             let ch = ChannelId::ControlGroup(n);
@@ -467,6 +501,7 @@ mod tests {
                 (0u16..30).prop_map(ChannelId::Group),
                 (0u16..15).prop_map(ChannelId::ControlGroup),
                 (0u16..12).prop_map(ChannelId::Matrix),
+                (0u16..3).prop_map(ChannelId::Master),
             ]
         }
 
@@ -548,6 +583,7 @@ mod tests {
             matrix_input_count: 10,
             control_group_count: 10,
             graphic_eq_count: 16,
+            master_output_count: 1,
             talkback_output_count: 0,
             mix_output_types: vec![],
             mix_output_modes: vec![],

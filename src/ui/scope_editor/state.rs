@@ -24,6 +24,7 @@ pub enum ChannelGroup {
     Inputs,
     Aux,
     Groups,
+    Master,
     Matrix,
     ControlGroups,
     GraphicEq,
@@ -36,6 +37,7 @@ impl ChannelGroup {
             ChannelGroup::Inputs => "Inputs",
             ChannelGroup::Aux => "Aux",
             ChannelGroup::Groups => "Groups",
+            ChannelGroup::Master => "Master",
             ChannelGroup::Matrix => "Matrix",
             ChannelGroup::ControlGroups => "Control Groups",
             ChannelGroup::GraphicEq => "Graphic EQ",
@@ -49,6 +51,7 @@ impl ChannelGroup {
             ChannelGroup::Inputs,
             ChannelGroup::Aux,
             ChannelGroup::Groups,
+            ChannelGroup::Master,
             ChannelGroup::Matrix,
             ChannelGroup::ControlGroups,
             ChannelGroup::GraphicEq,
@@ -65,6 +68,9 @@ impl ChannelGroup {
             ChannelGroup::Aux => (1..=config.aux_output_count).map(ChannelId::Aux).collect(),
             ChannelGroup::Groups => (1..=config.group_output_count)
                 .map(ChannelId::Group)
+                .collect(),
+            ChannelGroup::Master => (1..=config.addressable_master_count())
+                .map(ChannelId::Master)
                 .collect(),
             ChannelGroup::Matrix => (1..=config.matrix_output_count)
                 .map(ChannelId::Matrix)
@@ -89,6 +95,7 @@ impl ChannelGroup {
             ChannelGroup::Inputs => ChannelId::Input(1),
             ChannelGroup::Aux => ChannelId::Aux(1),
             ChannelGroup::Groups => ChannelId::Group(1),
+            ChannelGroup::Master => ChannelId::Master(1),
             ChannelGroup::Matrix => ChannelId::Matrix(1),
             ChannelGroup::ControlGroups => ChannelId::ControlGroup(1),
             ChannelGroup::GraphicEq => ChannelId::GraphicEq(1),

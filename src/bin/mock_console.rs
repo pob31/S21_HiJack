@@ -40,6 +40,12 @@ struct Args {
     /// Number of control groups
     #[arg(long, default_value_t = 10)]
     control_groups: u8,
+
+    /// GP OSC channel numbers the full dump leaves out, as a real S21+ was
+    /// seen to do with Control Group 1 (`--dump-skips 110`). They still
+    /// answer a query. Repeat the flag or separate numbers with commas.
+    #[arg(long, value_delimiter = ',')]
+    dump_skips: Vec<u8>,
 }
 
 struct MockConsole {
@@ -99,10 +105,29 @@ impl MockConsole {
         if let Some(rest) = path.strip_prefix("/channel/")
             && let Some((n, param)) = rest.split_once('/')
             && let Ok(n) = n.parse::<u8>()
-            && !args.is_empty()
         {
             let channel = self.channel_name(n);
-            info!(%channel, param, ?args, "Write from {src}");
+            if !args.is_empty() {
+                info!(%channel, param, ?args, "Write from {src}");
+                return;
+            }
+            // An address without a value is a query (the desk's OSC help
+            // screen): answer with the value, on the same address.
+            let value = match (self.channel_label(n), param) {
+                (Some(label), "name") => Some(OscType::String(label)),
+                (Some(_), "fader") => Some(OscType::Float(-150.0)),
+                (Some(_), "mute" | "solo") => Some(OscType::Int(0)),
+                _ => None,
+            };
+            match value {
+                Some(value) => {
+                    info!(%channel, param, "Query from {src}");
+                    self.send_osc(src, path, vec![value]).await;
+                }
+                None => {
+                    debug!(%channel, param, "Query from {src} for a value the mock doesn't hold")
+                }
+            }
             return;
         }
 
@@ -143,10 +168,17 @@ impl MockConsole {
 
     /// Name a GP OSC channel number under this mock's configuration.
     fn channel_name(&self, n: u8) -> String {
+        self.channel_label(n)
+            .unwrap_or_else(|| format!("unassigned GP channel {n}"))
+    }
+
+    /// The channel a GP OSC number addresses under this mock's
+    /// configuration, if any.
+    fn channel_label(&self, n: u8) -> Option<String> {
         let c = &self.config;
         let n16 = u16::from(n);
         let first_group = self.first_group_number() as u16;
-        match n16 {
+        Some(match n16 {
             1..=60 if n <= c.inputs => format!("Input {n}"),
             70..=93 if n16 < first_group => format!("Aux {}", n16 - 69),
             70..=93 if n16 < first_group + u16::from(c.groups) => {
@@ -154,52 +186,29 @@ impl MockConsole {
             }
             110..=119 if n16 - 109 <= u16::from(c.control_groups) => format!("CG {}", n16 - 109),
             100..=107 if n16 - 99 <= u16::from(c.matrices) => format!("Matrix {}", n16 - 99),
-            _ => format!("unassigned GP channel {n}"),
-        }
+            // The master bus (OSC field note 15).
+            120 => "Master".to_string(),
+            _ => return None,
+        })
     }
 
-    /// Dump full console state — fader, mute, solo, name for all channels.
+    /// Dump full console state — fader, mute, solo, name for all channels,
+    /// in GP OSC number order: inputs (1–N), the aux/group bus pool (70–93),
+    /// matrices (100–107), control groups (110–119), the master (120).
+    /// Numbers given to `--dump-skips` are left out.
     async fn send_full_state(&self, dest: SocketAddr) {
         let mut msg_count = 0u32;
-
-        // Input channels: OSC 1–N
-        for i in 1..=self.config.inputs {
-            let ch = i as i32;
-            self.send_channel_state(dest, ch, &format!("Input {i}"))
-                .await;
+        for n in 1..=120u8 {
+            let Some(label) = self.channel_label(n) else {
+                continue;
+            };
+            if self.config.dump_skips.contains(&n) {
+                info!(channel = %label, "Left out of the dump (--dump-skips)");
+                continue;
+            }
+            self.send_channel_state(dest, i32::from(n), &label).await;
             msg_count += 4;
         }
-
-        // Aux outputs: OSC 70–(70+N-1)
-        for i in 1..=self.config.auxes {
-            let ch = 69 + i as i32;
-            self.send_channel_state(dest, ch, &format!("Aux {i}")).await;
-            msg_count += 4;
-        }
-
-        // Group outputs: straight after the auxes in the shared bus pool
-        for i in 1..=self.config.groups {
-            let ch = self.first_group_number() - 1 + i as i32;
-            self.send_channel_state(dest, ch, &format!("Group {i}"))
-                .await;
-            msg_count += 4;
-        }
-
-        // Matrix outputs: OSC 100–(100+N-1), as an S21 numbers them
-        for i in 1..=self.config.matrices {
-            let ch = 99 + i as i32;
-            self.send_channel_state(dest, ch, &format!("Matrix {i}"))
-                .await;
-            msg_count += 4;
-        }
-
-        // Control groups: OSC 110–(110+N-1)
-        for i in 1..=self.config.control_groups {
-            let ch = 109 + i as i32;
-            self.send_channel_state(dest, ch, &format!("CG {i}")).await;
-            msg_count += 4;
-        }
-
         info!(msg_count, "Full state dump complete");
     }
 

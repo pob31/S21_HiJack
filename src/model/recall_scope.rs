@@ -328,6 +328,7 @@ mod channel_safes_serde {
             ChannelId::ControlGroup(n) => (4, *n),
             ChannelId::GraphicEq(n) => (5, *n),
             ChannelId::MatrixInput(n) => (6, *n),
+            ChannelId::Master(n) => (7, *n),
         }
     }
 

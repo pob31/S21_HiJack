@@ -64,6 +64,9 @@ Used consistently in the findings below:
 | 12 | An S21 volunteers aux/group counts that were never asked for | Confirmed on hardware (S21); unknown elsewhere | S21 |
 | 13 | An S21 reports its whole mix-bus pool as both the aux and the group count | Inferred from a capture | S21 |
 | 14 | GP OSC matrix outputs are channels 100–107, not the 120–127 our channel table said | Confirmed on hardware | S21 |
+| 15 | The GP OSC master bus is channel 120 | Stated by the operator from their desk | S21 |
+| 16 | A full dump can leave a channel out: Control Group 1 arrived with its mute alone | Observed in one session, cause unknown | S21 |
+| 17 | A GP OSC address sent without a value is a query | Documented (desk help screen); not confirmed on hardware | S21 |
 
 ---
 
@@ -547,6 +550,96 @@ matrices (snapshot recall, gangs, macros, the sidecar) went to 120–127, where 
 listens. If the base differs on another session layout or console, the same symptom comes
 back. Worth confirming Matrix 1 (100) and Matrix 8 (107) on the next hardware session, and
 whether the master bus has a number of its own.
+
+### 15. The GP OSC master bus is channel 120
+
+**Claim.** On the general-purpose OSC surface an S21 addresses its master bus as channel
+120, straight after the control groups (110–119). It is not one of the group buses in the
+70–93 pool.
+
+**Source and attribution.** Stated by the operator from their own S21+ (8 Dec 2026), in
+answer to the question finding 14 left open. That day's show file had been checked first:
+its full captures hold every input, aux, group, matrix and control group the desk reports,
+and nothing for the master, although `/console/channel/counts` says the desk has one.
+
+**Status.** Stated by the operator from their desk; how it was measured is not recorded.
+Which parameters the desk sends for channel 120 has not been recorded either.
+
+**Firmware / console.** S21+ (extended channel count), firmware not recorded. Session with
+10 auxes, 14 groups, 8 matrices, 10 CGs, 1 master.
+
+**Date.** 8 Dec 2026.
+
+**Code that relies on it.** `src/model/channel.rs` — `ChannelId::Master` and `GP_MASTER`
+(`Master(1)` ↔ 120, both ways). The master is treated as a group for which parameters apply
+to it (`ParameterPath::available_for_channel`, `ParameterSection::applicable_to`): an
+assumption, until what the desk sends for 120 is recorded. It is GP OSC only: its address on
+the iPad protocol isn't known, so `ipad_encode` sends nothing for it and
+`ConsoleConfig::addressable_master_count` is 0 on a console without the GP surface. The mock
+console answers on 120 too.
+
+**Consequence if wrong.** The master's messages would be lost inbound, as they all were
+before 8 Dec 2026, and its writes (snapshot recall, gangs, macros, the sidecar) would go to
+a channel that is not the master. A message on a number no channel has is logged once per
+connection ("GP OSC message not understood", `UnplacedReport` in
+`src/console/connection.rs`), so a wrong number shows up in the log.
+
+### 16. A full dump can leave a channel out: Control Group 1 arrived with its mute alone
+
+**Claim.** After `/console/resend`, an S21+ sent the name, fader, mute and solo of Control
+Groups 2–10 and nothing of the kind for Control Group 1 (channel 110). Live changes on 110
+do arrive: moving CG 1's fader sent its value.
+
+**Source and attribution.** Read by the project from the operator's show file of 8 Dec
+2026: its two full captures (12,253 values each) hold every value of 60 inputs, 10 auxes,
+14 groups, 8 matrices and CGs 2–10, and for CG 1 only its mute. The desk had been asked
+for a dump at least twice in that session. The operator then confirmed that moving CG 1's
+fader on the desk made its value appear.
+
+**Status.** Observed in one session, cause unknown. Whether the desk omits channel 110 from
+the dump or sends it in a form the app rejects is not settled: until 8 Dec 2026 a message
+the parser couldn't place was dropped without a log line. The mute that did arrive is more
+likely a live change (a desk snapshot recalling CG mutes) than part of the dump.
+
+**Firmware / console.** S21+ (extended channel count), firmware not recorded. Session with
+10 auxes, 14 groups, 8 matrices, 10 CGs, 1 master.
+
+**Date.** 8 Dec 2026.
+
+**Code that relies on it.** `src/console/dump_gaps.rs` — `missing_after_dump` compares each
+channel with the others of its type once a dump has ended, and
+`ask_for_dump_gaps` in `src/console/connection.rs` queries what is missing (finding 17).
+Nothing is specific to CG 1.
+
+**Consequence if wrong.** If dumps are in fact complete, nothing is missing and nothing is
+asked. If the gap is larger than seen here, the queries stop at `GAP_QUERY_LIMIT`.
+
+### 17. A GP OSC address sent without a value is a query
+
+**Claim.** An S21 answers a parameter's GP OSC address sent with no argument
+(`/channel/110/name`) with that parameter's current value, on the same address.
+
+**Source and attribution.** The desk's own OSC Command Help screen, photographed in
+`Documentation/GP_OSC_help.jpeg`: "In order to query a value from the console, send the OSC
+command without parameters." `/console/channel/counts` is known to work this way.
+
+**Status.** Documented. Not yet confirmed on hardware for a channel parameter: in particular
+whether the desk answers for a channel its dump left out (finding 16), and whether an
+argument-less message to a switch (mute, solo) is only ever a query.
+
+**Firmware / console.** S21, firmware not recorded (the photograph is undated).
+
+**Date.** Recorded 8 Dec 2026.
+
+**Code that relies on it.** `src/osc/encode.rs` — `encode_parameter_query`;
+`src/console/connection.rs` — `ask_for_dump_gaps` sends the queries, paced, and
+`report_dump_gaps` logs how many the desk answered.
+
+**Consequence if wrong.** If the desk doesn't answer, the values a dump left out stay
+unknown until that control is moved, as before, and the log says which ("The desk did not
+supply these values when asked"). If a desk treated an argument-less switch as a toggle,
+asking for a missing mute or solo would flip it: check the first time this runs on
+hardware.
 
 ---
 

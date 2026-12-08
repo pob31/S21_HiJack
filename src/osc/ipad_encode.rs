@@ -50,6 +50,10 @@ pub fn encode_ipad_query(channel: &ChannelId, parameter: &ParameterPath) -> Opti
 /// The full address for a parameter on this surface: surface prefix, then the
 /// channel prefix, then the parameter suffix.
 fn pad_path(channel: &ChannelId, parameter: &ParameterPath, wire: &PadWire) -> Option<String> {
+    // The master is known on GP OSC only: nothing is sent for it here.
+    if !channel.has_pad_address() {
+        return None;
+    }
     let chan = channel.to_pad_path_prefix(&wire.quirks);
     let suffix = parameter.to_pad_suffix(&wire.quirks)?;
     Some(format!("{}{chan}/{suffix}", wire.surface.path_prefix()))

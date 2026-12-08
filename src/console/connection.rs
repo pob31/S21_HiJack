@@ -168,6 +168,8 @@ async fn run_loop(
     // Becomes true the first time any inbound message arrives. Until then we
     // never show the optimistic green "Idle" state from the heartbeat below.
     let mut ever_confirmed = false;
+    // Channel messages the parser can't place, reported once per kind.
+    let mut unplaced = UnplacedReport::default();
 
     // A layout restored from the show file applies until discovery replaces it.
     publish_bus_layout(&sender, &daemon.state.read().await.config);
@@ -192,6 +194,9 @@ async fn run_loop(
                     continue;
                 }
                 let parsed = parse::parse_gp_osc(&msg.path, &msg.args);
+                if matches!(parsed, ParsedOscMessage::Unknown(_)) {
+                    unplaced.note(&msg, None);
+                }
                 process_message(&parsed, &daemon, &sender).await;
                 // The console answered — the link is real.
                 ever_confirmed = true;
@@ -224,6 +229,8 @@ async fn run_loop(
     // When the current dump began, so the completion logic can tell "the flood
     // hasn't started yet" (handshake delay) from "the flood finished".
     let mut dump_begin: Option<Instant> = Some(Instant::now());
+    // Values the last dump left out and the desk has been asked for.
+    let mut gap_check: Option<GapCheck> = None;
 
     let mut last_inbound_at = Instant::now();
     let mut last_ping_at: Option<Instant> = None;
@@ -265,6 +272,9 @@ async fn run_loop(
                     if s.config.mix_output_types.is_empty() { None } else { Some(s.config.mix_output_types.clone()) }
                 };
                 let parsed = parse::parse_gp_osc_with_config(&msg.path, &msg.args, mix_types.as_deref());
+                if matches!(parsed, ParsedOscMessage::Unknown(_)) {
+                    unplaced.note(&msg, mix_types.as_deref());
+                }
                 process_message(&parsed, &daemon, &sender).await;
 
                 // Advance the dump progress bar per inbound parameter — only
@@ -308,6 +318,7 @@ async fn run_loop(
                         if idle_for >= Duration::from_millis(1000) {
                             daemon.recall_progress.finish();
                             dump_begin = None;
+                            gap_check = ask_for_dump_gaps(&sender, &daemon, &cancel).await;
                         }
                     } else if let Some(t) = dump_begin
                         && now.duration_since(t) >= Duration::from_secs(12)
@@ -315,6 +326,12 @@ async fn run_loop(
                         daemon.recall_progress.finish();
                         dump_begin = None;
                     }
+                }
+
+                if gap_check.as_ref().is_some_and(|check| now >= check.due)
+                    && let Some(check) = gap_check.take()
+                {
+                    report_dump_gaps(&check, &daemon).await;
                 }
 
                 if idle_for >= IDLE_THRESHOLD {
@@ -398,6 +415,184 @@ fn publish_bus_layout(sender: &OscSender, config: &crate::model::config::Console
     }
 }
 
+/// Most values asked for one by one after a dump. A dump that left out more
+/// than this didn't skip a channel, it failed: the idle check's recovery
+/// resend is the answer to that, not hundreds of queries.
+const GAP_QUERY_LIMIT: usize = 400;
+/// Time between two queries, so a few hundred don't leave as one burst.
+const GAP_QUERY_PACE: Duration = Duration::from_millis(5);
+/// How long after the last query the answers are counted.
+const GAP_QUERY_SETTLE: Duration = Duration::from_secs(2);
+
+/// Queries sent for what a dump left out, and when to count the answers.
+struct GapCheck {
+    asked: Vec<crate::model::parameter::ParameterAddress>,
+    due: Instant,
+}
+
+/// Ask the desk, one address at a time, for the values the dump that just
+/// ended should have brought and didn't (see [`dump_gaps`]). The queries go
+/// out from a task of their own, paced, so the loop keeps reading the
+/// answers; they stop with the connection.
+///
+/// [`dump_gaps`]: crate::console::dump_gaps
+async fn ask_for_dump_gaps(
+    sender: &OscSender,
+    daemon: &DaemonState,
+    cancel: &CancellationToken,
+) -> Option<GapCheck> {
+    use crate::console::dump_gaps;
+
+    let mut missing = dump_gaps::missing_after_dump(&*daemon.state.read().await);
+    if missing.is_empty() {
+        info!("State dump complete: nothing missing");
+        return None;
+    }
+    let found = missing.len();
+    missing.truncate(GAP_QUERY_LIMIT);
+    let layout = sender.bus_layout().get();
+    let queries: Vec<String> = missing
+        .iter()
+        .filter_map(|addr| crate::osc::encode::encode_parameter_query(addr, layout.as_deref()))
+        .map(|(path, _)| path)
+        .collect();
+    info!(
+        missing = found,
+        asking = queries.len(),
+        "State dump left values out; asking the desk for them: {}",
+        dump_gaps::summarize(&missing)
+    );
+
+    let due = Instant::now() + GAP_QUERY_PACE * queries.len() as u32 + GAP_QUERY_SETTLE;
+    let sender = sender.clone();
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        for path in queries {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = time::sleep(GAP_QUERY_PACE) => {}
+            }
+            if let Err(e) = sender.send(&path, Vec::new()).await {
+                warn!(path = %path, error = %e, "Failed to send GP OSC query");
+            }
+        }
+    });
+    Some(GapCheck {
+        asked: missing,
+        due,
+    })
+}
+
+/// Log how many of the values asked for after a dump the desk supplied.
+async fn report_dump_gaps(check: &GapCheck, daemon: &DaemonState) {
+    let unanswered: Vec<_> = {
+        let state = daemon.state.read().await;
+        check
+            .asked
+            .iter()
+            .filter(|addr| state.get(addr).is_none())
+            .cloned()
+            .collect()
+    };
+    let answered = check.asked.len() - unanswered.len();
+    if unanswered.is_empty() {
+        info!(answered, "The desk supplied every value the dump left out");
+    } else {
+        warn!(
+            answered,
+            unanswered = unanswered.len(),
+            "The desk did not supply these values when asked: {}",
+            crate::console::dump_gaps::summarize(&unanswered)
+        );
+    }
+}
+
+/// Most distinct unknown-parameter reports per connection. Channel-number
+/// reports are bounded by the number space (0–255) instead.
+const UNPLACED_PARAMETER_REPORTS: usize = 64;
+
+/// Reports inbound `/channel/…` messages the parser could not place, once per
+/// kind and connection.
+///
+/// They only went to `trace`, so a desk that numbers a channel type
+/// differently from our table lost every such message without a word: the
+/// matrices sat on 100–107 for months while we listened on 120–127 (OSC field
+/// note 14). Logged at `info`, so a release build's log file has them.
+#[derive(Default)]
+struct UnplacedReport {
+    channels: std::collections::HashSet<String>,
+    parameters: std::collections::HashSet<String>,
+}
+
+impl UnplacedReport {
+    fn note(&mut self, msg: &ReceivedOscMessage, mix_output_types: Option<&[bool]>) {
+        let Some(unplaced) = Unplaced::of(&msg.path, mix_output_types) else {
+            return;
+        };
+        let reason = unplaced.to_string();
+        let first = match unplaced {
+            Unplaced::Channel(_) => self.channels.insert(reason.clone()),
+            Unplaced::Parameter(_) | Unplaced::Argument(_) => {
+                self.parameters.len() < UNPLACED_PARAMETER_REPORTS
+                    && self.parameters.insert(reason.clone())
+            }
+        };
+        if first {
+            info!(
+                path = %msg.path,
+                args = %crate::osc::client::format_osc_args(&msg.args),
+                %reason,
+                "GP OSC message not understood (reported once per kind)"
+            );
+        }
+    }
+}
+
+/// Why a `/channel/{n}/{parameter}` message was not understood.
+#[derive(Debug, PartialEq, Eq)]
+enum Unplaced<'a> {
+    /// No channel has this GP OSC number (under the current bus layout).
+    Channel(&'a str),
+    /// The channel is known, the parameter isn't.
+    Parameter(&'a str),
+    /// Both are known: the argument was missing or of the wrong type.
+    Argument(&'a str),
+}
+
+impl<'a> Unplaced<'a> {
+    /// Classify a path the parser returned as unknown; `None` for anything
+    /// that isn't a channel parameter.
+    fn of(path: &'a str, mix_output_types: Option<&[bool]>) -> Option<Self> {
+        use crate::model::channel::ChannelId;
+        use crate::model::parameter::ParameterPath;
+
+        let (number, suffix) = path.strip_prefix("/channel/")?.split_once('/')?;
+        let channel = number
+            .parse::<u8>()
+            .ok()
+            .and_then(|n| ChannelId::from_gp_osc_number_with_config(n, mix_output_types));
+        Some(match channel {
+            // One report for every non-numeric "number", so they stay bounded.
+            None if number.parse::<u8>().is_err() => Unplaced::Channel("not a number"),
+            None => Unplaced::Channel(number),
+            Some(_) if ParameterPath::from_gp_osc_suffix(suffix).is_none() => {
+                Unplaced::Parameter(suffix)
+            }
+            Some(_) => Unplaced::Argument(suffix),
+        })
+    }
+}
+
+impl std::fmt::Display for Unplaced<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unplaced::Channel(n) => write!(f, "no channel has GP OSC number {n}"),
+            Unplaced::Parameter(p) => write!(f, "unknown parameter '{p}'"),
+            Unplaced::Argument(p) => write!(f, "unexpected argument for '{p}'"),
+        }
+    }
+}
+
 /// Update the connection-health field on shared state.
 async fn set_health(state: &Arc<RwLock<ConsoleState>>, health: ConnectionHealth) {
     let mut s = state.write().await;
@@ -431,6 +626,7 @@ fn estimate_expected_param_count(config: &crate::model::config::ConsoleConfig) -
         + config.aux_output_count as usize * per(&ChannelId::Aux(1))
         + config.group_output_count as usize * per(&ChannelId::Group(1))
         + config.matrix_output_count as usize * per(&ChannelId::Matrix(1))
+        + config.addressable_master_count() as usize * per(&ChannelId::Master(1))
         + config.control_group_count as usize * per(&ChannelId::ControlGroup(1))
         + config.graphic_eq_count as usize * per(&ChannelId::GraphicEq(1))
         + config.matrix_input_count as usize * per(&ChannelId::MatrixInput(1))
@@ -580,6 +776,56 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplaced_messages_are_classified() {
+        // Nothing lives past the master (channel 120).
+        assert_eq!(
+            Unplaced::of("/channel/125/name", None),
+            Some(Unplaced::Channel("125"))
+        );
+        assert_eq!(
+            Unplaced::of("/channel/abc/name", None),
+            Some(Unplaced::Channel("not a number"))
+        );
+        // CG 1 is channel 110: only its parameter can be at fault.
+        assert_eq!(
+            Unplaced::of("/channel/110/colour", None),
+            Some(Unplaced::Parameter("colour"))
+        );
+        assert_eq!(
+            Unplaced::of("/channel/110/name", None),
+            Some(Unplaced::Argument("name"))
+        );
+        // A bus past the end of the layout has no channel.
+        let two_buses = [true, false];
+        assert_eq!(
+            Unplaced::of("/channel/72/fader", Some(&two_buses)),
+            Some(Unplaced::Channel("72"))
+        );
+        assert_eq!(Unplaced::of("/console/unheard_of", None), None);
+    }
+
+    #[test]
+    fn unplaced_messages_are_reported_once_per_kind() {
+        let msg = |path: &str| ReceivedOscMessage {
+            path: path.into(),
+            args: vec![],
+        };
+        let mut report = UnplacedReport::default();
+        report.note(&msg("/channel/125/name"), None);
+        report.note(&msg("/channel/125/fader"), None);
+        report.note(&msg("/channel/126/name"), None);
+        assert_eq!(report.channels.len(), 2);
+
+        for n in 0..(UNPLACED_PARAMETER_REPORTS + 10) {
+            report.note(&msg(&format!("/channel/1/odd{n}")), None);
+        }
+        assert_eq!(report.parameters.len(), UNPLACED_PARAMETER_REPORTS);
+        // Channel reports aren't crowded out by parameter ones.
+        report.note(&msg("/channel/127/name"), None);
+        assert_eq!(report.channels.len(), 3);
+    }
 
     #[test]
     fn dump_estimate_counts_only_gp_osc_paths_and_is_realistic() {

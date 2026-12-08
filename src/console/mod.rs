@@ -3,6 +3,7 @@ pub mod connection;
 pub mod console_tx;
 pub mod cue_manager;
 pub mod discovery;
+pub mod dump_gaps;
 pub mod fade_engine;
 pub mod gang_engine;
 pub mod gang_manager;

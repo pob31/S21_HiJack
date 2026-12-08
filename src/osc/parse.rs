@@ -402,6 +402,20 @@ mod tests {
         ));
     }
 
+    /// Control Group 1 is GP OSC channel 110, and has a name like any other.
+    #[test]
+    fn parse_control_group_name() {
+        let result = parse_gp_osc("/channel/110/name", &[OscType::String("VCA Drums".into())]);
+        match result {
+            ParsedOscMessage::ParameterUpdate(addr, val) => {
+                assert_eq!(addr.channel, ChannelId::ControlGroup(1));
+                assert_eq!(addr.parameter, ParameterPath::Name);
+                assert_eq!(val, ParameterValue::String("VCA Drums".into()));
+            }
+            other => panic!("expected a parameter update, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parse_name() {
         let result = parse_gp_osc("/channel/1/name", &[OscType::String("Kick".to_string())]);

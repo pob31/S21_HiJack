@@ -101,6 +101,7 @@ fn channel_name(channel: &ChannelId, state: &ConsoleState) -> String {
         ChannelId::ControlGroup(n) => format!("CG {n}"),
         ChannelId::GraphicEq(n) => format!("GEQ {n}"),
         ChannelId::MatrixInput(n) => format!("MtxIn {n}"),
+        ChannelId::Master(_) => channel.to_string(),
     }
 }
 

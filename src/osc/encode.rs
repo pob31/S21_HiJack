@@ -45,11 +45,18 @@ impl SystemCommand {
     }
 }
 
-/// Encode a parameter-query: a GP OSC path with no value triggers the console
-/// to reply with the current value of that single parameter.
-/// Returns None for iPad-only parameters.
-pub fn encode_parameter_query(addr: &ParameterAddress) -> Option<(String, Vec<OscType>)> {
-    let ch_num = addr.channel.to_gp_osc_number()?;
+/// Encode a parameter query: a GP OSC address sent without a value, which the
+/// console answers with that parameter's current value (its own OSC help
+/// screen says so: OSC field note 17). Numbered for the desk's bus split, as
+/// [`encode_parameter_with_config`] is. Returns None for iPad-only parameters
+/// and for channels without a GP number.
+pub fn encode_parameter_query(
+    addr: &ParameterAddress,
+    mix_output_types: Option<&[bool]>,
+) -> Option<(String, Vec<OscType>)> {
+    let ch_num = addr
+        .channel
+        .to_gp_osc_number_with_config(mix_output_types)?;
     let suffix = addr.parameter.to_gp_osc_suffix()?;
     Some((format!("/channel/{ch_num}/{suffix}"), Vec::new()))
 }
@@ -124,6 +131,33 @@ mod tests {
         assert_eq!(path, "/channel/70/mute");
         // GP OSC toggles are OSC booleans (T/F).
         assert_eq!(args, vec![OscType::Bool(true)]);
+    }
+
+    /// A query is the parameter's address and nothing else.
+    #[test]
+    fn a_query_is_the_address_without_a_value() {
+        let name = |channel| ParameterAddress {
+            channel,
+            parameter: ParameterPath::Name,
+        };
+        assert_eq!(
+            encode_parameter_query(&name(ChannelId::ControlGroup(1)), None),
+            Some(("/channel/110/name".to_string(), vec![]))
+        );
+        assert_eq!(
+            encode_parameter_query(&name(ChannelId::Master(1)), None),
+            Some(("/channel/120/name".to_string(), vec![]))
+        );
+        // Buses follow the desk's split: with 10 auxes, Group 1 is bus 80.
+        let ten_aux: Vec<bool> = (0..24).map(|i| i < 10).collect();
+        assert_eq!(
+            encode_parameter_query(&name(ChannelId::Group(1)), Some(&ten_aux)),
+            Some(("/channel/80/name".to_string(), vec![]))
+        );
+        assert_eq!(
+            encode_parameter_query(&name(ChannelId::GraphicEq(1)), None),
+            None
+        );
     }
 
     #[test]

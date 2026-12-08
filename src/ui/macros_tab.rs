@@ -208,15 +208,17 @@ pub enum ChannelTypeChoice {
     Group,
     Matrix,
     ControlGroup,
+    Master,
 }
 
 impl ChannelTypeChoice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Input,
         Self::Aux,
         Self::Group,
         Self::Matrix,
         Self::ControlGroup,
+        Self::Master,
     ];
 
     fn label(&self) -> &'static str {
@@ -226,6 +228,7 @@ impl ChannelTypeChoice {
             Self::Group => "Group",
             Self::Matrix => "Matrix",
             Self::ControlGroup => "CG",
+            Self::Master => "Master",
         }
     }
 
@@ -237,6 +240,8 @@ impl ChannelTypeChoice {
             Self::Group => ChannelId::Group(num),
             Self::Matrix => ChannelId::Matrix(num),
             Self::ControlGroup => ChannelId::ControlGroup(num),
+            // There is one master, whatever the number field says.
+            Self::Master => ChannelId::Master(1),
         }
     }
 
@@ -251,6 +256,7 @@ impl ChannelTypeChoice {
             ChannelId::Group(n) => (Self::Group, *n),
             ChannelId::Matrix(n) => (Self::Matrix, *n),
             ChannelId::ControlGroup(n) => (Self::ControlGroup, *n),
+            ChannelId::Master(n) => (Self::Master, *n),
             ChannelId::GraphicEq(n) | ChannelId::MatrixInput(n) => (Self::Input, *n),
         }
     }

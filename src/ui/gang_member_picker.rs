@@ -99,7 +99,8 @@ fn channel_number(ch: &ChannelId) -> u16 {
         | ChannelId::Matrix(n)
         | ChannelId::ControlGroup(n)
         | ChannelId::GraphicEq(n)
-        | ChannelId::MatrixInput(n) => *n,
+        | ChannelId::MatrixInput(n)
+        | ChannelId::Master(n) => *n,
     }
 }
 
@@ -332,6 +333,7 @@ mod tests {
         cfg.input_channel_count = 4;
         cfg.aux_output_count = 2;
         cfg.group_output_count = 0;
+        cfg.master_output_count = 0;
         cfg.matrix_output_count = 0;
         cfg.control_group_count = 0;
         cfg.graphic_eq_count = 0;

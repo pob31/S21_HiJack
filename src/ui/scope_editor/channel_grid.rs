@@ -877,6 +877,9 @@ fn channel_short_label(ch: &ChannelId) -> String {
         | ChannelId::ControlGroup(n)
         | ChannelId::GraphicEq(n)
         | ChannelId::MatrixInput(n) => n.to_string(),
+        // The one master has no number worth showing.
+        ChannelId::Master(1) => "M".into(),
+        ChannelId::Master(n) => format!("M{n}"),
     }
 }
 

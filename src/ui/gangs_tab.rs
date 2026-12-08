@@ -1058,6 +1058,7 @@ fn format_members(members: &[ChannelId]) -> String {
             ChannelId::ControlGroup(_) => "CG",
             ChannelId::GraphicEq(_) => "GEQ",
             ChannelId::MatrixInput(_) => "MtxIn",
+            ChannelId::Master(_) => "Master",
         };
         let numbers: Vec<u16> = members
             .iter()
@@ -1068,9 +1069,14 @@ fn format_members(members: &[ChannelId]) -> String {
                 | ChannelId::Matrix(n)
                 | ChannelId::ControlGroup(n)
                 | ChannelId::GraphicEq(n)
-                | ChannelId::MatrixInput(n) => *n,
+                | ChannelId::MatrixInput(n)
+                | ChannelId::Master(n) => *n,
             })
             .collect();
+        // A desk has one master: "Master", not "Master 1".
+        if matches!(members, [ChannelId::Master(1)]) {
+            return prefix.to_string();
+        }
         format!("{} {}", prefix, format_ranges(&numbers))
     } else {
         // Mixed: use prefix notation
@@ -1084,6 +1090,11 @@ fn format_members(members: &[ChannelId]) -> String {
                 ChannelId::ControlGroup(n) => ("CG", *n),
                 ChannelId::GraphicEq(n) => ("GEQ", *n),
                 ChannelId::MatrixInput(n) => ("MI", *n),
+                ChannelId::Master(1) => {
+                    parts.push("Master".into());
+                    continue;
+                }
+                ChannelId::Master(n) => ("Master", *n),
             };
             parts.push(format!("{prefix}{n}"));
         }

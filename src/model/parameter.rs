@@ -972,9 +972,11 @@ impl ParameterPath {
         // all Dyn1*, all Dyn2*, Inserts, CG membership) apply to
         // input/aux/grp/mtx but NOT CG/GraphicEq/MatrixInput. CG was already
         // returned above; GraphicEq/MatrixInput were handled above too.
+        // The master is assumed to carry what a group does: which
+        // parameters the desk sends for it hasn't been recorded.
         matches!(
             channel,
-            C::Input(_) | C::Aux(_) | C::Group(_) | C::Matrix(_)
+            C::Input(_) | C::Aux(_) | C::Group(_) | C::Matrix(_) | C::Master(_)
         )
     }
 
@@ -1272,7 +1274,8 @@ impl ParameterSection {
                 ParameterSection::Dyn2,
                 ParameterSection::Inserts,
             ],
-            ChannelId::Group(_) => vec![
+            // The master is treated as a group until a desk shows otherwise.
+            ChannelId::Group(_) | ChannelId::Master(_) => vec![
                 ParameterSection::FaderMutePan,
                 ParameterSection::Name,
                 ParameterSection::Trim,

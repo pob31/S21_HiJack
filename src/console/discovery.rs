@@ -7,8 +7,7 @@ use crate::model::config::{ChannelMode, ConsoleConfig, PlusMode};
 /// Wire form (operator-confirmed on real S21+, 2026-04-09):
 /// `/console/channel/counts <inputs> <aux> <groups> <control_groups> <matrices> <master>`
 ///
-/// Note: the `master` slot is acknowledged but not stored — the console always has
-/// exactly one master and the config has no field for it.
+/// The master is GP OSC channel 120 (OSC field note 15).
 pub fn apply_channel_counts(
     config: &mut ConsoleConfig,
     inputs: u16,
@@ -16,13 +15,14 @@ pub fn apply_channel_counts(
     groups: u16,
     control_groups: u16,
     matrices: u16,
-    _master: u16,
+    master: u16,
 ) {
     config.input_channel_count = inputs;
     config.aux_output_count = aux;
     config.group_output_count = groups;
     config.control_group_count = control_groups;
     config.matrix_output_count = matrices;
+    config.master_output_count = master;
     config.plus_mode = PlusMode::from_input_count(inputs);
     fit_bus_layout(config);
 }

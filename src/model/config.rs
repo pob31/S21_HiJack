@@ -93,6 +93,10 @@ pub struct ConsoleConfig {
     pub matrix_input_count: u16,  // 10
     pub control_group_count: u16, // 10
     pub graphic_eq_count: u16,    // 16
+    /// Master buses. An S21 has one and says so in `/console/channel/counts`;
+    /// shows saved before the master was modelled load with one too.
+    #[serde(default = "one_master")]
+    pub master_output_count: u16,
     pub talkback_output_count: u16,
 
     /// Per mix output: true = aux, false = group/bus
@@ -120,12 +124,30 @@ pub struct ConsoleConfig {
     pub pad_quirk_overrides: Option<PadQuirks>,
 }
 
+fn one_master() -> u16 {
+    1
+}
+
 impl ConsoleConfig {
     /// The console profile this show targets: family defaults with any
     /// operator quirk overrides applied. Cheap to build (all `Copy` data), so
     /// callers derive it on demand rather than caching a stale copy.
     pub fn profile(&self) -> ConsoleProfile {
         ConsoleProfile::for_family(self.family).with_overrides(self.pad_quirk_overrides)
+    }
+
+    /// Master buses this console can be reached on. The master is known on
+    /// GP OSC only (channel 120, OSC field note 15), so a console without
+    /// that surface has none as far as the app is concerned.
+    pub fn addressable_master_count(&self) -> u16 {
+        if self
+            .profile()
+            .has_surface(crate::model::family::ConsoleSurface::SSeriesGp)
+        {
+            self.master_output_count
+        } else {
+            0
+        }
     }
 
     /// Total number of mix output buses (aux + group). Each bus is reachable
@@ -214,6 +236,7 @@ impl Default for ConsoleConfig {
             matrix_input_count: 10,
             control_group_count: 10,
             graphic_eq_count: 16,
+            master_output_count: 1,
             talkback_output_count: 0,
             mix_output_types: Vec::new(),
             mix_output_modes: Vec::new(),
@@ -381,6 +404,8 @@ mod tests {
         assert_eq!(cfg.family, ConsoleFamily::SSeries);
         assert!(cfg.pad_quirk_overrides.is_none());
         assert_eq!(cfg.profile().pad_quirks, PadQuirks::S21);
+        // Nor a master count: an S21 has one.
+        assert_eq!(cfg.master_output_count, 1);
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub enum ChannelTypeFilter {
     Input,
     Aux,
     Group,
+    Master,
     Matrix,
     ControlGroup,
     GraphicEq,
@@ -37,6 +38,7 @@ impl ChannelTypeFilter {
             Self::Input => "Input",
             Self::Aux => "Aux",
             Self::Group => "Group",
+            Self::Master => "Master",
             Self::Matrix => "Matrix",
             Self::ControlGroup => "CG",
             Self::GraphicEq => "GEQ",
@@ -50,6 +52,7 @@ impl ChannelTypeFilter {
             (Self::Input, ChannelId::Input(_))
                 | (Self::Aux, ChannelId::Aux(_))
                 | (Self::Group, ChannelId::Group(_))
+                | (Self::Master, ChannelId::Master(_))
                 | (Self::Matrix, ChannelId::Matrix(_))
                 | (Self::ControlGroup, ChannelId::ControlGroup(_))
                 | (Self::GraphicEq, ChannelId::GraphicEq(_))
@@ -61,6 +64,7 @@ impl ChannelTypeFilter {
         Self::Input,
         Self::Aux,
         Self::Group,
+        Self::Master,
         Self::Matrix,
         Self::ControlGroup,
         Self::GraphicEq,

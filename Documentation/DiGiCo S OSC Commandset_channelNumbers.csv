@@ -4,5 +4,5 @@ OSC Channels	Console Channel	Number		Method			Value Type
 78-93	Group	1-16		/console/pong			None
 100-107	Matrix	1-8		/console/resend			None
 110-119	Control Group	1-10		/digico/snapshots/fire			INT
-				/digico/snapshots/fire/next			None
+120	Master	1		/digico/snapshots/fire/next			None
 				/digico/snapshots/fire/previous			None
