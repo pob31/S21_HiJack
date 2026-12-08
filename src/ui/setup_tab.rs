@@ -146,6 +146,10 @@ pub struct SetupTabState {
     /// Scope editor auto-select skips params the console's own recall
     /// restores (Advanced Settings → Snapshots). Persisted in app prefs.
     pub exclude_console_scope_from_auto_select: bool,
+    /// Snapshots tab "Select recalled" (select each snapshot as it is
+    /// recalled). Persisted in app prefs; the Snapshots tab keeps a copy that
+    /// the app syncs back here.
+    pub select_recalled_snapshot: bool,
     /// Which console family this machine talks to. Seeded from preferences,
     /// overwritten by a loaded show's `console_config.family`, and pushed into
     /// `ConsoleState.config` so family-dependent gating reacts immediately.
@@ -264,6 +268,7 @@ impl SetupTabState {
             ui_mode: prefs.ui_mode.unwrap_or_default(),
             show_diagnostics: prefs.show_diagnostics,
             exclude_console_scope_from_auto_select: prefs.exclude_console_scope_from_auto_select,
+            select_recalled_snapshot: prefs.select_recalled_snapshot,
             console_family: prefs.console_family.unwrap_or_default(),
             show_first_run_popup: prefs.ui_mode.is_none(),
             show_coverage_popup: false,
@@ -4088,6 +4093,7 @@ pub(crate) fn save_app_preferences(setup: &SetupTabState) {
         ui_mode: Some(setup.ui_mode),
         show_diagnostics: setup.show_diagnostics,
         exclude_console_scope_from_auto_select: setup.exclude_console_scope_from_auto_select,
+        select_recalled_snapshot: setup.select_recalled_snapshot,
         send_pace_us: setup.send_pace_us,
         ui_scale: setup.ui_scale,
         color_theme: setup.color_theme,

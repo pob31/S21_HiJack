@@ -25,6 +25,9 @@ pub struct CueManager {
     /// the auto-update-on-recall feature to know which snapshot to merge
     /// the dirty parameters into when the next recall fires.
     last_recalled_snapshot_id: Option<Uuid>,
+    /// Bumped on every successful recall, so a watcher can tell a fresh
+    /// recall of the same snapshot from no recall at all.
+    recall_seq: u64,
     /// Optional look-ahead recall cache handle. Every structural mutation
     /// (cues, snapshots, scope templates) bumps its model generation so
     /// pre-resolved recall data can't go stale. Playhead moves deliberately
@@ -43,6 +46,7 @@ impl CueManager {
             trigger_templates: HashMap::new(),
             current_cue_index: None,
             last_recalled_snapshot_id: None,
+            recall_seq: 0,
             model_gen: None,
         }
     }
@@ -101,6 +105,14 @@ impl CueManager {
     /// Record that this snapshot was just recalled successfully.
     pub fn set_last_recalled(&mut self, id: Uuid) {
         self.last_recalled_snapshot_id = Some(id);
+        self.recall_seq = self.recall_seq.wrapping_add(1);
+    }
+
+    /// Count of successful recalls so far (see [`Self::set_last_recalled`]).
+    /// The Snapshots tab's "Select recalled" watches it to select each newly
+    /// recalled snapshot, including a repeat recall of the same one.
+    pub fn recall_seq(&self) -> u64 {
+        self.recall_seq
     }
 
     /// UUID of the most recently recalled snapshot, if any.

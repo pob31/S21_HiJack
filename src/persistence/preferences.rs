@@ -104,6 +104,10 @@ pub struct AppPreferences {
     /// Scope minus Safes) already restores. Advanced Settings → Snapshots.
     #[serde(default)]
     pub exclude_console_scope_from_auto_select: bool,
+    /// Snapshots tab "Select recalled": select each snapshot as it is
+    /// recalled, ready to re-capture. A way of working, so app-wide.
+    #[serde(default)]
+    pub select_recalled_snapshot: bool,
     /// Inter-message pacing (μs) shared between snapshot recall and
     /// macro OSC sends. 0 = no pacing. Migrated from the per-show
     /// `ConnectionSettings::send_pace_us` field on first load if
@@ -178,6 +182,7 @@ impl Default for AppPreferences {
             ui_mode: None,
             show_diagnostics: false,
             exclude_console_scope_from_auto_select: false,
+            select_recalled_snapshot: false,
             send_pace_us: 0,
             ui_scale: default_ui_scale(),
             color_theme: ColorTheme::default(),
@@ -311,6 +316,7 @@ mod tests {
             ui_mode: None,
             show_diagnostics: true,
             exclude_console_scope_from_auto_select: true,
+            select_recalled_snapshot: true,
             send_pace_us: 1500,
             ui_scale: 1.25,
             color_theme: ColorTheme::Light,
@@ -346,6 +352,10 @@ mod tests {
         assert_eq!(
             prefs.exclude_console_scope_from_auto_select,
             back.exclude_console_scope_from_auto_select
+        );
+        assert_eq!(
+            prefs.select_recalled_snapshot,
+            back.select_recalled_snapshot
         );
         assert_eq!(prefs.ui_scale, back.ui_scale);
         assert_eq!(prefs.color_theme, back.color_theme);

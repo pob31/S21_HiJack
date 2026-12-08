@@ -70,6 +70,15 @@ pub struct SnapshotsTabState {
     /// Snapshot kind picked at capture time. Defaults to ApplyOnSave so the
     /// behaviour matches v7.
     pub pending_kind: SnapshotKind,
+    /// "Select recalled": select each snapshot as it is recalled, so it is
+    /// ready to re-capture. Seeded from (and synced back to) app prefs by
+    /// the app.
+    pub select_recalled: bool,
+    /// The cue manager's `recall_seq` last acted on by "Select recalled".
+    seen_recall_seq: u64,
+    /// Scroll the snapshot list to the selected row on its next draw (set
+    /// when "Select recalled" picks a snapshot).
+    scroll_to_selected_snapshot: bool,
 
     // Scope
     pub scope_editor: ScopeEditorState,
@@ -129,6 +138,9 @@ impl Default for SnapshotsTabState {
             selected_snapshot_id: None,
             name_field_snapshot: None,
             pending_kind: SnapshotKind::default(),
+            select_recalled: false,
+            seen_recall_seq: 0,
+            scroll_to_selected_snapshot: false,
             scope_editor: ScopeEditorState::default(),
             selected_scope_template_id: None,
             scope_edit_open_retries: None,
@@ -155,6 +167,36 @@ fn clear_cue_editor(snap_state: &mut SnapshotsTabState) {
     snap_state.editing_cue_notes.clear();
     snap_state.editing_triggers.clear();
     snap_state.cue_editor_snap_filter.clear();
+}
+
+/// "Select recalled": when a snapshot has been recalled since the last look
+/// (by a cue, the Recall button or the console), select it, which loads it
+/// into the controls above the list ready to re-capture, and scroll the list
+/// to it. Only acts on a new recall, so the operator can still pick another
+/// snapshot by hand between recalls. Turning the box on selects the latest
+/// recall straight away. A busy lock just waits for the next frame.
+fn follow_recalled_snapshot(
+    snap_state: &mut SnapshotsTabState,
+    cue_manager: &Arc<RwLock<CueManager>>,
+) {
+    if !snap_state.select_recalled {
+        return;
+    }
+    let Ok(mgr) = cue_manager.try_read() else {
+        return;
+    };
+    let seq = mgr.recall_seq();
+    if seq == snap_state.seen_recall_seq {
+        return;
+    }
+    snap_state.seen_recall_seq = seq;
+    if let Some(id) = mgr
+        .last_recalled()
+        .filter(|id| mgr.snapshots.contains_key(id))
+    {
+        snap_state.selected_snapshot_id = Some(id);
+        snap_state.scroll_to_selected_snapshot = true;
+    }
 }
 
 /// Try to open the scope editor, seeded from the selected snapshot's scope.
@@ -251,6 +293,8 @@ pub fn draw_snapshots_tab(
         }
     }
 
+    follow_recalled_snapshot(snap_state, cue_manager);
+
     // Read current cue ID for highlighting
     let current_cue_id = cue_manager
         .try_read()
@@ -290,7 +334,8 @@ pub fn draw_snapshots_tab(
             .show(&mut cols[1], |ui| {
                     // ── Snapshots card ──
                     theme::card_frame().show(ui, |ui| {
-                        // Auto-save toggle sits next to the section title.
+                        // Recall toggles sit next to the section title (laid
+                        // out right to left: auto-save is the rightmost).
                         theme::section_heading_with(ui, "Snapshots", |ui| {
                             let mut auto = auto_update_on_recall.load(Ordering::Relaxed);
                             if ui
@@ -300,6 +345,8 @@ pub fn draw_snapshots_tab(
                             {
                                 auto_update_on_recall.store(auto, Ordering::Relaxed);
                             }
+                            ui.checkbox(&mut snap_state.select_recalled, "Select recalled")
+                                .on_hover_text(help(HelpKey::SnapshotSelectRecalled));
                         });
 
                         // Scope + kind picker. "Edit Scope…" (moved here from
@@ -793,11 +840,27 @@ pub fn draw_snapshots_tab(
                         // status line below the card / a future footer.
                         let list_height = (ui.available_height() - LIST_BOTTOM_RESERVE)
                             .max(LIST_MIN_HEIGHT);
+                        // Same busy-lock guard as the Cue List: a recall or a
+                        // capture holds the cue-manager write lock, and an
+                        // empty frame would let egui snap the list back to
+                        // the top. Hold last frame's height instead.
+                        let content_h_id = egui::Id::new("snapshot_list_scroll_content_h");
+                        let last_content_h: f32 =
+                            ui.ctx().data(|d| d.get_temp(content_h_id)).unwrap_or(0.0);
                         egui::ScrollArea::vertical()
                             .id_salt("snapshot_list_scroll")
                             .max_height(list_height)
                             .show(ui, |ui| {
-                                if let Ok(mgr) = cue_manager.try_read() {
+                                let Ok(mgr) = cue_manager.try_read() else {
+                                    ui.allocate_space(egui::vec2(
+                                        ui.available_width(),
+                                        last_content_h,
+                                    ));
+                                    ui.ctx().request_repaint();
+                                    return;
+                                };
+                                let top = ui.min_rect().top();
+                                {
                                     let mut snapshots: Vec<_> = mgr.snapshots.values().collect();
                                     snapshots.sort_by_key(|s| std::cmp::Reverse(s.modified_at));
 
@@ -868,6 +931,10 @@ pub fn draw_snapshots_tab(
                                             })
                                             .response;
 
+                                        if selected && snap_state.scroll_to_selected_snapshot {
+                                            row_resp.scroll_to_me(None);
+                                            snap_state.scroll_to_selected_snapshot = false;
+                                        }
                                         if row_resp.interact(egui::Sense::click()).clicked() {
                                             // Toggle: clicking the selected row deselects it.
                                             snap_state.selected_snapshot_id =
@@ -885,6 +952,8 @@ pub fn draw_snapshots_tab(
                                             .on_hover_help_inline(HelpKey::SnapshotInfoEmpty);
                                     }
                                 }
+                                let content_h = ui.min_rect().bottom() - top;
+                                ui.ctx().data_mut(|d| d.insert_temp(content_h_id, content_h));
                             });
                     });
 
@@ -2960,6 +3029,59 @@ mod tests {
     use super::*;
     use crate::model::channel::ChannelId;
     use crate::model::parameter::ParameterPath;
+
+    fn snapshot(mgr: &mut CueManager, name: &str) -> Uuid {
+        let snap = Snapshot::new(
+            name.into(),
+            crate::model::snapshot::ScopeTemplate::new("scope".into(), vec![]),
+            crate::model::snapshot::SnapshotData::new(),
+            SnapshotKind::ApplyOnRecall,
+        );
+        let id = snap.id;
+        mgr.add_snapshot(snap);
+        id
+    }
+
+    #[test]
+    fn select_recalled_follows_each_new_recall_only() {
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let (a, b) = (snapshot(&mut mgr, "A"), snapshot(&mut mgr, "B"));
+        let cue_manager = Arc::new(RwLock::new(mgr));
+        let recall = |id| cue_manager.try_write().unwrap().set_last_recalled(id);
+        let mut st = SnapshotsTabState::default();
+
+        // Off: recalls leave the selection alone.
+        recall(a);
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, None);
+
+        // Turning it on picks up the latest recall straight away.
+        st.select_recalled = true;
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, Some(a));
+        assert!(st.scroll_to_selected_snapshot);
+
+        // The operator picks another snapshot by hand: no recall since, so
+        // the next frames leave that choice alone.
+        st.selected_snapshot_id = Some(b);
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, Some(b));
+
+        // Recalling the same snapshot again still counts as a new recall.
+        recall(a);
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, Some(a));
+
+        recall(b);
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, Some(b));
+
+        // A recalled snapshot that has since been deleted selects nothing.
+        st.selected_snapshot_id = None;
+        recall(Uuid::new_v4());
+        follow_recalled_snapshot(&mut st, &cue_manager);
+        assert_eq!(st.selected_snapshot_id, None);
+    }
 
     #[test]
     fn format_captured_params_sorts_and_formats() {

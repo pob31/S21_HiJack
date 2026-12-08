@@ -526,6 +526,11 @@ impl HiJackApp {
             ));
         }
 
+        // The Snapshots tab keeps its own copy of "Select recalled" (it doesn't
+        // see the Setup state); seed it from the saved preference.
+        let mut snapshots = SnapshotsTabState::default();
+        snapshots.select_recalled = setup.select_recalled_snapshot;
+
         Self {
             state,
             cue_manager,
@@ -578,7 +583,7 @@ impl HiJackApp {
 
             active_tab: Tab::Setup,
             setup,
-            snapshots: SnapshotsTabState::default(),
+            snapshots,
             macros: MacrosTabState::default(),
             palettes_ui: PalettesUiState::default(),
             gangs: GangsTabState::default(),
@@ -1434,6 +1439,7 @@ impl HiJackApp {
                             exclude_console_scope_from_auto_select: self
                                 .setup
                                 .exclude_console_scope_from_auto_select,
+                            select_recalled_snapshot: self.setup.select_recalled_snapshot,
                             send_pace_us: pace_to_save,
                             ui_scale: self.setup.ui_scale,
                             color_theme: self.setup.color_theme,
@@ -3070,6 +3076,13 @@ impl eframe::App for HiJackApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_close = true;
             }
+        }
+
+        // The Snapshots tab's "Select recalled" box is the only thing that
+        // changes its copy; when it differs from Setup, persist the new value.
+        if self.snapshots.select_recalled != self.setup.select_recalled_snapshot {
+            self.setup.select_recalled_snapshot = self.snapshots.select_recalled;
+            super::setup_tab::save_app_preferences(&self.setup);
         }
 
         // Mirror the Advanced Settings "leave console scope out of

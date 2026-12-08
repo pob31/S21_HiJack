@@ -150,6 +150,7 @@ pub enum HelpKey {
 
     // ── Snapshots ──
     SnapshotAutoUpdate,
+    SnapshotSelectRecalled,
     SnapshotConsoleFollowReq,
     SnapshotRecallNoScopeReq,
     SnapshotBulkShift,
@@ -894,6 +895,12 @@ fn meta(key: HelpKey) -> HelpMeta {
             "When recalling a snapshot, write any dirty parameters \
              within the previous snapshot's scope back into it. \
              Captures mid-show tweaks automatically.",
+        ),
+        SnapshotSelectRecalled => (
+            "snapshot.select_recalled",
+            "Select each snapshot as it is recalled (by a cue, the Recall \
+             button or the console), so it is ready to re-capture without \
+             hunting for it in the list.",
         ),
         SnapshotConsoleFollowReq => (
             "snapshot.console_follow_req",
@@ -2091,6 +2098,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupSaveShowAs,
     HelpKey::SetupAdvanced,
     HelpKey::SnapshotAutoUpdate,
+    HelpKey::SnapshotSelectRecalled,
     HelpKey::SnapshotConsoleFollowReq,
     HelpKey::SnapshotRecallNoScopeReq,
     HelpKey::SnapshotBulkShift,

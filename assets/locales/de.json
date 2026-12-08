@@ -244,6 +244,7 @@
   "snapshot.recapture": "Den ausgewählten Snapshot mit dem aktuellen Konsolenzustand und Scope überschreiben. Weicht „Scope anwenden“ vom Snapshot ab, wird der Snapshot entsprechend umgewandelt.",
   "snapshot.scope_override": "Diesen Cue mit einem anderen Scope als dem des Snapshots abrufen.",
   "snapshot.scope_override_template": "Scope-Vorlage, die beim Abruf dieses Cues angewendet wird.",
+  "snapshot.select_recalled": "Jeden Snapshot beim Abruf auswählen (durch einen Cue, die Recall-Taste oder die Konsole), damit er ohne Suchen in der Liste erneut erfasst werden kann.",
   "snapshot.undo": "Den letzten Snapshot-Abruf rückgängig machen und die vorherigen Werte wiederherstellen.",
   "streamdeck.add_step": "Die gewählte Macro als Schritt auf dem ausgewählten Button hinzufügen.",
   "streamdeck.button_macro": "Macro, die als nächster Schritt für den ausgewählten Button hinzugefügt wird.",
