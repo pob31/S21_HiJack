@@ -910,7 +910,20 @@ pub fn draw_snapshots_tab(
                 // List below can grow.
                 theme::card_frame().show(ui, |ui| {
                     let has_selection = snap_state.selected_cue_id.is_some();
-                    if let Ok(mgr) = cue_manager.try_read() {
+                    // Same lock-busy guard as the Cue List below: if the cue
+                    // manager is being written (a Save just went out), hold the
+                    // card at last frame's height rather than collapsing it for
+                    // a frame, which would shove the list up and back down.
+                    let editor_h_id = egui::Id::new("cue_editor_card_content_h");
+                    let editor_top = ui.cursor().top();
+                    let Ok(mgr) = cue_manager.try_read() else {
+                        let h: f32 =
+                            ui.ctx().data(|d| d.get_temp(editor_h_id)).unwrap_or(0.0);
+                        ui.allocate_space(egui::vec2(ui.available_width(), h));
+                        ui.ctx().request_repaint();
+                        return;
+                    };
+                    {
                         // Keep the editing buffers in sync with the selection:
                         // load a selected cue's fields; blank them once when the
                         // selection clears so the form is ready to compose a new
@@ -1301,6 +1314,9 @@ pub fn draw_snapshots_tab(
                             }
                         }
                     }
+                    drop(mgr);
+                    let editor_h = ui.min_rect().bottom() - editor_top;
+                    ui.ctx().data_mut(|d| d.insert_temp(editor_h_id, editor_h));
                 });
 
                 ui.add_space(8.0);
@@ -1478,11 +1494,29 @@ pub fn draw_snapshots_tab(
                     // fill the remaining column height (same as the snapshot list).
                     let cue_list_height =
                         (ui.available_height() - LIST_BOTTOM_RESERVE).max(LIST_MIN_HEIGHT);
+                    // Height of the list's content on the last frame it was
+                    // drawn. Saving a cue edit takes the cue-manager write lock,
+                    // so the next frame's try_read can fail; drawing nothing
+                    // then would shrink the content to zero and egui would clamp
+                    // the scroll offset back to the top. Reserving the old
+                    // height instead keeps the list where the operator left it.
+                    let content_h_id = egui::Id::new("cue_list_scroll_content_h");
+                    let last_content_h: f32 =
+                        ui.ctx().data(|d| d.get_temp(content_h_id)).unwrap_or(0.0);
                     egui::ScrollArea::vertical()
                         .id_salt("cue_list_scroll")
                         .max_height(cue_list_height)
                         .show(ui, |ui| {
-                            if let Ok(mgr) = cue_manager.try_read() {
+                            let Ok(mgr) = cue_manager.try_read() else {
+                                ui.allocate_space(egui::vec2(
+                                    ui.available_width(),
+                                    last_content_h,
+                                ));
+                                ui.ctx().request_repaint();
+                                return;
+                            };
+                            let top = ui.min_rect().top();
+                            {
                                 for cue in &mgr.cue_list.cues {
                                     let selected = snap_state.selected_cue_id == Some(cue.id);
                                     let is_current = current_cue_id == Some(cue.id);
@@ -1602,6 +1636,8 @@ pub fn draw_snapshots_tab(
                                         .on_hover_help_inline(HelpKey::CueInfoEmpty);
                                 }
                             }
+                            let content_h = ui.min_rect().bottom() - top;
+                            ui.ctx().data_mut(|d| d.insert_temp(content_h_id, content_h));
                         });
                 });
             });

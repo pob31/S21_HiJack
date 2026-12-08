@@ -17,7 +17,8 @@ use crate::console::palette_manager::PaletteManager;
 use crate::console::snapshot_engine::SnapshotEngine;
 
 /// One cue's display data, snapshotted out from under the cue-manager lock so
-/// we don't hold the guard across the render closure.
+/// we don't hold the guard across the render closure. Last frame's rows are
+/// kept in egui temp data as a fallback for frames where the lock is busy.
 struct CueRow {
     id: Uuid,
     number: f32,
@@ -50,30 +51,45 @@ pub fn draw_cue_list_popup(
     }
 
     // Snapshot the cue rows (cheap clone) so the render closure holds no lock.
-    let Ok(mgr) = cue_manager.try_read() else {
-        return; // lock busy this frame; redraw next frame
+    // While a writer holds the lock (e.g. a cue edit being saved), draw last
+    // frame's rows instead of skipping the window: an empty frame would make
+    // the window flicker and let its scroll position snap back to the top.
+    let cache_id = egui::Id::new("cue_list_popup_rows");
+    let rows: Arc<Vec<CueRow>> = match cue_manager.try_read() {
+        Ok(mgr) => {
+            let current_id = mgr.current_cue().map(|c| c.id);
+            let next_id = mgr.next_cue().map(|c| c.id);
+            let rows: Arc<Vec<CueRow>> = Arc::new(
+                mgr.cue_list
+                    .cues
+                    .iter()
+                    .map(|c| CueRow {
+                        id: c.id,
+                        number: c.cue_number,
+                        name: c.name.clone(),
+                        console_snapshot: c.console_snapshot,
+                        snapshot_name: c
+                            .snapshot_id
+                            .and_then(|sid| mgr.get_snapshot(&sid))
+                            .map(|s| s.name.clone()),
+                        is_current: Some(c.id) == current_id,
+                        is_next: Some(c.id) == next_id,
+                        notes: c.notes.clone(),
+                    })
+                    .collect(),
+            );
+            drop(mgr);
+            ctx.data_mut(|d| d.insert_temp(cache_id, rows.clone()));
+            rows
+        }
+        Err(_) => {
+            ctx.request_repaint();
+            match ctx.data(|d| d.get_temp::<Arc<Vec<CueRow>>>(cache_id)) {
+                Some(rows) => rows,
+                None => return, // nothing drawn yet; try again next frame
+            }
+        }
     };
-    let current_id = mgr.current_cue().map(|c| c.id);
-    let next_id = mgr.next_cue().map(|c| c.id);
-    let rows: Vec<CueRow> = mgr
-        .cue_list
-        .cues
-        .iter()
-        .map(|c| CueRow {
-            id: c.id,
-            number: c.cue_number,
-            name: c.name.clone(),
-            console_snapshot: c.console_snapshot,
-            snapshot_name: c
-                .snapshot_id
-                .and_then(|sid| mgr.get_snapshot(&sid))
-                .map(|s| s.name.clone()),
-            is_current: Some(c.id) == current_id,
-            is_next: Some(c.id) == next_id,
-            notes: c.notes.clone(),
-        })
-        .collect();
-    drop(mgr);
 
     let mut fire_id: Option<Uuid> = None;
     let mut select_id: Option<Uuid> = None;
@@ -101,7 +117,7 @@ pub fn draw_cue_list_popup(
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for row in &rows {
+                    for row in rows.iter() {
                         let bg = if row.is_current {
                             theme::cue_current_bg()
                         } else {
@@ -217,18 +233,44 @@ pub fn draw_cue_list_popup(
                                     // wrapped line then starts at the same 62px
                                     // left edge as the first (horizontal_wrapped
                                     // + add_space only indented the first line).
+                                    //
+                                    // The notes are what the operator reads
+                                    // during the show, so they get full-contrast
+                                    // body text a notch above the row's own
+                                    // size, plus a bar down their left edge
+                                    // (amber on the current cue) so the block
+                                    // stands out from the row.
+                                    ui.add_space(2.0);
                                     ui.horizontal_top(|ui| {
-                                        ui.add_space(62.0);
-                                        ui.add(
+                                        ui.add_space(56.0);
+                                        let (bar, _) = ui.allocate_exact_size(
+                                            egui::vec2(3.0, 0.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.add_space(6.0);
+                                        let notes = ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(row.notes.trim())
-                                                    .color(theme::label_weak())
-                                                    .small()
-                                                    .italics(),
+                                                    .size(theme::FONT_SIZE_BODY + 2.0)
+                                                    .color(theme::label_color()),
                                             )
                                             .wrap(),
                                         );
+                                        let bar = egui::Rect::from_x_y_ranges(
+                                            bar.x_range(),
+                                            notes.rect.y_range(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            1.5,
+                                            if row.is_current {
+                                                theme::ACCENT_AMBER
+                                            } else {
+                                                theme::label_weak()
+                                            },
+                                        );
                                     });
+                                    ui.add_space(2.0);
                                 }
                             });
                         if row_clicked {
