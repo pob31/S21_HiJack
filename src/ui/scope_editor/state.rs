@@ -179,6 +179,28 @@ pub struct ScopeEditorState {
     /// frozen header strip (x) and label column (y) so they track the body.
     /// A plain tuple keeps this module egui-free. Keyed by channel group.
     pub matrix_scroll_offset: HashMap<ChannelGroup, (f32, f32)>,
+    /// A drag-to-select range in progress on one group's grid, if any.
+    pub grid_drag: Option<GridDrag>,
+}
+
+/// A drag-to-select range in progress on one group's grid. Rows index the
+/// group's display row list (section headers, timing rows and path rows, in
+/// order), columns its channel list. The selection the drag started from is
+/// kept so every frame re-applies the rectangle from scratch: the range
+/// shrinks as well as grows while the pointer moves, and Esc restores it.
+pub struct GridDrag {
+    pub group: ChannelGroup,
+    pub mode: ScopeEditMode,
+    /// `(row, column)` of the cell the drag started on.
+    pub start: (usize, usize),
+    /// `(row, column)` the rectangle was last applied to; `None` until the
+    /// first application.
+    pub last: Option<(usize, usize)>,
+    /// Scope mode: the state the range is painted to (the opposite of the
+    /// start cell's state). Timing modes always add to the selection.
+    pub target: bool,
+    pub base_paths: HashMap<ChannelId, HashSet<ParameterPath>>,
+    pub base_timing: HashSet<(ChannelId, TimingCategory)>,
 }
 
 impl Default for ScopeEditorState {
@@ -204,6 +226,7 @@ impl Default for ScopeEditorState {
             selected_template_id: None,
             template_name_buf: String::new(),
             matrix_scroll_offset: HashMap::new(),
+            grid_drag: None,
         }
     }
 }
@@ -446,20 +469,36 @@ impl ScopeEditorState {
         }
     }
 
+    /// Set a single (channel, path) cell on or off. Cleans up empty entries.
+    pub fn set_cell(&mut self, ch: &ChannelId, path: &ParameterPath, on: bool) {
+        if on {
+            self.channel_paths
+                .entry(ch.clone())
+                .or_default()
+                .insert(path.clone());
+        } else if let Some(entry) = self.channel_paths.get_mut(ch) {
+            entry.remove(path);
+            if entry.is_empty() {
+                self.channel_paths.remove(ch);
+            }
+        }
+    }
+
     pub fn is_cell_selected(&self, ch: &ChannelId, path: &ParameterPath) -> bool {
         self.channel_paths.get(ch).is_some_and(|s| s.contains(path))
     }
 
     // ─── Timing-cell selection (PreWait / Fade modes) ────────────────
 
-    /// Clear the timing selection, anchor, and draft text. Called on mode
-    /// change and window open/close so a selection never leaks across modes
-    /// or editing sessions.
+    /// Clear the timing selection, anchor, draft text and any drag-to-select
+    /// in progress. Called on mode change and window open/close so a
+    /// selection never leaks across modes or editing sessions.
     pub fn clear_timing_selection(&mut self) {
         self.timing_selection.clear();
         self.timing_anchor = None;
         self.timing_value_draft.clear();
         self.timing_draft_edited = false;
+        self.grid_drag = None;
     }
 
     /// Set the edit mode. Switching to a different mode clears the timing

@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use super::state::{
-    ChannelGroup, ScopeEditMode, ScopeEditorState, cell_available, group_paths_by_section,
+    ChannelGroup, GridDrag, ScopeEditMode, ScopeEditorState, cell_available, group_paths_by_section,
 };
 use crate::console::cue_manager::CueManager;
 use crate::console::sidecar_display::format_value;
@@ -597,14 +597,21 @@ fn draw_body_grid(
         v
     };
 
-    for row in rows {
+    // Where each row and column landed on screen this frame, for mapping the
+    // pointer to a cell during a drag-to-select.
+    let mut geo = GridGeometry {
+        rows: vec![None; rows.len()],
+        cols: vec![None; data.channels.len()],
+    };
+
+    for (ri, row) in rows.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             match row {
                 MatrixRow::SectionHeader { section, paths, .. } => {
                     if state.edit_mode == ScopeEditMode::Scope {
                         // Scope mode: tristate toggle cells (existing behavior).
-                        for ch in &data.channels {
+                        for (ci, ch) in data.channels.iter().enumerate() {
                             let mut any_available = false;
                             let mut all_on = true;
                             let mut any_on = false;
@@ -649,13 +656,19 @@ fn draw_body_grid(
                                 cell_dirty || has_timing, // show timing indicator via earmark
                                 cell_recalled,
                                 "",
+                                /* draggable */ true,
                             );
+                            geo.note(ri, ci, resp.rect);
                             let resp = resp.on_hover_text(format!(
                                 "{}\n{}",
                                 channel_title(ch, &data.channel_names),
                                 section_display_name(section),
                             ));
-                            if resp.clicked() && any_available {
+                            if resp.drag_started() && any_available {
+                                // A section cell stands for its whole section:
+                                // paint the range to the opposite of "all on".
+                                start_grid_drag(state, data.group, (ri, ci), !cell_all);
+                            } else if resp.clicked() && any_available {
                                 state.toggle_section_column(paths, ch, &data.available);
                             }
                             ui.add_space(CELL_SPACING);
@@ -663,7 +676,7 @@ fn draw_body_grid(
                     } else {
                         // PreWait / Fade mode: dimmed placeholder cells to keep
                         // column alignment with the timing rows.
-                        for ch in &data.channels {
+                        for (ci, ch) in data.channels.iter().enumerate() {
                             let mut any_available = false;
                             let mut all_on = true;
                             let mut any_on = false;
@@ -680,17 +693,18 @@ fn draw_body_grid(
                             }
                             let cell_all = any_available && all_on;
                             let cell_any = any_on;
-                            matrix_cell(
+                            let resp = matrix_cell(
                                 ui, CELL_SIZE, cell_all, cell_any,
                                 false, // not interactive in timing mode
                                 false, "",
                             );
+                            geo.note(ri, ci, resp.rect);
                             ui.add_space(CELL_SPACING);
                         }
                     }
                 }
                 MatrixRow::Timing { cat } => {
-                    for ch in &data.channels {
+                    for (ci, ch) in data.channels.iter().enumerate() {
                         let key = (ch.clone(), *cat);
                         // Read value + selection BEFORE allocating the cell, so
                         // we don't hold a `&mut channel_timings` borrow across
@@ -705,6 +719,7 @@ fn draw_body_grid(
 
                         let (rect, resp) =
                             ui.allocate_exact_size(CELL_SIZE, egui::Sense::click_and_drag());
+                        geo.note(ri, ci, rect);
                         let mode = state.edit_mode;
                         let resp = resp.on_hover_ui(|ui| {
                             let what = match mode {
@@ -758,23 +773,17 @@ fn draw_body_grid(
                         ui.painter().galley(text_pos, galley, theme::TEXT_PRIMARY);
 
                         // Interaction: dragging a SELECTED cell nudges the whole
-                        // selection by the same relative delta; dragging an
-                        // unselected cell fine-tunes just that one. A plain click
-                        // toggles selection, shift-click extends a rectangle.
-                        // Drag and click are mutually exclusive.
-                        if resp.dragged() {
+                        // selection by the same relative delta; dragging from an
+                        // unselected cell selects the rectangle it sweeps (added
+                        // to the selection). To fine-tune one cell, select it,
+                        // then drag. A plain click toggles selection,
+                        // shift-click extends a rectangle from the anchor. Drag
+                        // and click are mutually exclusive.
+                        if resp.drag_started() && !selected {
+                            start_grid_drag(state, data.group, (ri, ci), true);
+                        } else if resp.dragged() && selected && state.grid_drag.is_none() {
                             let delta = resp.drag_delta().x * 0.05;
-                            if selected {
-                                state.nudge_timing_selection(state.edit_mode, delta);
-                            } else {
-                                let nv = CategoryTiming::clamp_secs(val + delta);
-                                let t = state.channel_timings.entry(key).or_default();
-                                match state.edit_mode {
-                                    ScopeEditMode::PreWait => t.pre_wait_secs = nv,
-                                    ScopeEditMode::Fade => t.fade_time_secs = nv,
-                                    ScopeEditMode::Scope => {}
-                                }
-                            }
+                            state.nudge_timing_selection(state.edit_mode, delta);
                         } else if resp.clicked() {
                             if ui.input(|i| i.modifiers.shift) {
                                 state.select_timing_rect(ch, *cat, &data.channels, &ordered_cats);
@@ -787,7 +796,7 @@ fn draw_body_grid(
                     }
                 }
                 MatrixRow::Path { path } => {
-                    for ch in &data.channels {
+                    for (ci, ch) in data.channels.iter().enumerate() {
                         let avail = cell_available(&data.available, ch, path);
                         let sel = state.is_cell_selected(ch, path);
                         let cell_dirty = data.dirty.get(ch).is_some_and(|s| s.contains(path));
@@ -816,8 +825,12 @@ fn draw_body_grid(
                             let conflict = state.console_recall.is_console_recalled(ch, path);
                             let resp = matrix_cell_ex(
                                 ui, CELL_SIZE, sel, sel, avail, cell_dirty, conflict, "",
+                                /* draggable */ true,
                             );
-                            if resp.clicked() && avail {
+                            geo.note(ri, ci, resp.rect);
+                            if resp.drag_started() && avail {
+                                start_grid_drag(state, data.group, (ri, ci), !sel);
+                            } else if resp.clicked() && avail {
                                 state.toggle_cell(ch, path);
                             }
                             if !avail {
@@ -832,6 +845,7 @@ fn draw_body_grid(
                                 ui, CELL_SIZE, sel, sel, false, // not available = greyed
                                 false, "",
                             );
+                            geo.note(ri, ci, resp.rect);
                             if avail {
                                 let _ = resp.on_hover_ui(|ui| value_bubble(ui, None));
                             }
@@ -841,6 +855,171 @@ fn draw_body_grid(
                 }
             }
         });
+    }
+
+    update_grid_drag(ui, state, data, rows, &geo);
+}
+
+/// Screen extent of each row (top, bottom) and column (left, right) of one
+/// group's body grid, as drawn this frame.
+struct GridGeometry {
+    rows: Vec<Option<(f32, f32)>>,
+    cols: Vec<Option<(f32, f32)>>,
+}
+
+impl GridGeometry {
+    fn note(&mut self, row: usize, col: usize, rect: egui::Rect) {
+        self.rows[row] = Some((rect.top(), rect.bottom()));
+        self.cols[col] = Some((rect.left(), rect.right()));
+    }
+
+    /// The `(row, column)` under `pos`, or the nearest one when `pos` is in a
+    /// gap or outside the grid, so a drag past the edge holds the edge cell.
+    fn cell_at(&self, pos: egui::Pos2) -> Option<(usize, usize)> {
+        Some((
+            nearest_band(&self.rows, pos.y)?,
+            nearest_band(&self.cols, pos.x)?,
+        ))
+    }
+}
+
+/// Index of the band (`(lo, hi)` extent) closest to `v`; a band containing
+/// `v` is at distance 0.
+fn nearest_band(bands: &[Option<(f32, f32)>], v: f32) -> Option<usize> {
+    bands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.map(|(lo, hi)| (i, (lo - v).max(v - hi).max(0.0))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// Begin a drag-to-select range at `start`, remembering the selection it
+/// starts from so the range can be re-applied (or undone with Esc).
+fn start_grid_drag(
+    state: &mut ScopeEditorState,
+    group: ChannelGroup,
+    start: (usize, usize),
+    target: bool,
+) {
+    state.grid_drag = Some(GridDrag {
+        group,
+        mode: state.edit_mode,
+        start,
+        last: None,
+        target,
+        base_paths: state.channel_paths.clone(),
+        base_timing: state.timing_selection.clone(),
+    });
+}
+
+/// Drive a drag-to-select range on this group's grid: map the pointer to a
+/// cell, re-apply the rectangle from the drag's start whenever that cell
+/// changes, finish on release, and restore the starting selection on Esc.
+fn update_grid_drag(
+    ui: &egui::Ui,
+    state: &mut ScopeEditorState,
+    data: &GroupRenderData,
+    rows: &[MatrixRow],
+    geo: &GridGeometry,
+) {
+    let Some((group, mode, start, last)) = state
+        .grid_drag
+        .as_ref()
+        .map(|d| (d.group, d.mode, d.start, d.last))
+    else {
+        return;
+    };
+    if group != data.group {
+        return;
+    }
+    if mode != state.edit_mode {
+        state.grid_drag = None;
+        return;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if let Some(drag) = state.grid_drag.take() {
+            state.channel_paths = drag.base_paths;
+            state.timing_selection = drag.base_timing;
+        }
+        return;
+    }
+    let cell = ui
+        .input(|i| i.pointer.latest_pos())
+        .and_then(|pos| geo.cell_at(pos));
+    if let Some(cell) = cell {
+        if last != Some(cell) {
+            apply_grid_range(state, data, rows, start, cell);
+            if let Some(drag) = &mut state.grid_drag {
+                drag.last = Some(cell);
+            }
+        }
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        state.grid_drag = None;
+    } else {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Re-apply the rectangle between `a` and `b` (inclusive `(row, column)`
+/// corners) on top of the selection the drag started from.
+///
+/// Scope mode paints every available cell in the range to the drag's target
+/// state; a section-header row in the range stands for its whole section, as
+/// a click on that cell does. Timing modes add the range's timing cells to
+/// the selection; other rows in the range are skipped.
+fn apply_grid_range(
+    state: &mut ScopeEditorState,
+    data: &GroupRenderData,
+    rows: &[MatrixRow],
+    a: (usize, usize),
+    b: (usize, usize),
+) {
+    let Some(drag) = &state.grid_drag else {
+        return;
+    };
+    let target = drag.target;
+    let mode = drag.mode;
+    state.channel_paths = drag.base_paths.clone();
+    state.timing_selection = drag.base_timing.clone();
+
+    let last_row = rows.len().saturating_sub(1);
+    let last_col = data.channels.len().saturating_sub(1);
+    let (r0, r1) = (a.0.min(b.0).min(last_row), a.0.max(b.0).min(last_row));
+    let (c0, c1) = (a.1.min(b.1).min(last_col), a.1.max(b.1).min(last_col));
+    if rows.is_empty() || data.channels.is_empty() {
+        return;
+    }
+    for row in &rows[r0..=r1] {
+        for ch in &data.channels[c0..=c1] {
+            match (row, mode) {
+                (MatrixRow::Path { path }, ScopeEditMode::Scope) => {
+                    if cell_available(&data.available, ch, path) {
+                        state.set_cell(ch, path, target);
+                    }
+                }
+                (MatrixRow::SectionHeader { paths, .. }, ScopeEditMode::Scope) => {
+                    for path in paths {
+                        if cell_available(&data.available, ch, path) {
+                            state.set_cell(ch, path, target);
+                        }
+                    }
+                }
+                (MatrixRow::Timing { cat }, ScopeEditMode::PreWait | ScopeEditMode::Fade) => {
+                    state.timing_selection.insert((ch.clone(), *cat));
+                }
+                _ => {}
+            }
+        }
+    }
+    // Shift-click then extends from where the drag began.
+    if mode != ScopeEditMode::Scope {
+        if let (MatrixRow::Timing { cat }, Some(ch)) =
+            (&rows[a.0.min(last_row)], data.channels.get(a.1))
+        {
+            state.timing_anchor = Some((ch.clone(), *cat));
+        }
     }
 }
 
@@ -1031,9 +1210,14 @@ fn matrix_cell(
         dirty,
         false,
         label,
+        false,
     )
 }
 
+/// [`matrix_cell`] with the console-recall `conflict` tint, and `draggable`
+/// for body cells that start a drag-to-select range (they sense drags as
+/// well as clicks; egui tells the two apart by how far the pointer moves).
+#[allow(clippy::too_many_arguments)]
 fn matrix_cell_ex(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -1043,11 +1227,14 @@ fn matrix_cell_ex(
     dirty: bool,
     conflict: bool,
     label: &str,
+    draggable: bool,
 ) -> egui::Response {
-    let sense = if available {
-        egui::Sense::click()
-    } else {
+    let sense = if !available {
         egui::Sense::hover()
+    } else if draggable {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::click()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
@@ -1281,5 +1468,164 @@ mod tests {
             .filter(|r| matches!(r, MatrixRow::Timing { .. }))
             .count();
         assert_eq!(timing_rows, 1);
+    }
+
+    // ── Drag-to-select ranges ──
+
+    /// Two inputs, Fader + Mute available on both, Eq gain only on input 1;
+    /// the Fader/Mute section expanded so its path rows show.
+    fn drag_fixture(mode: ScopeEditMode) -> (ScopeEditorState, GroupRenderData, Vec<MatrixRow>) {
+        let mut state = ScopeEditorState::default();
+        state.edit_mode = mode;
+        let group = ChannelGroup::Inputs;
+        state
+            .expanded_sections
+            .insert((group, ParameterSection::FaderMutePan));
+        let (i1, i2) = (ChannelId::Input(1), ChannelId::Input(2));
+        let mut data = render_data(group);
+        data.channels = vec![i1.clone(), i2.clone()];
+        data.paths = vec![
+            ParameterPath::Fader,
+            ParameterPath::Mute,
+            ParameterPath::EqBandGain(1),
+        ];
+        data.available.insert(
+            i1,
+            HashSet::from([
+                ParameterPath::Fader,
+                ParameterPath::Mute,
+                ParameterPath::EqBandGain(1),
+            ]),
+        );
+        data.available.insert(
+            i2,
+            HashSet::from([ParameterPath::Fader, ParameterPath::Mute]),
+        );
+        let pbs = group_paths_by_section(&data.paths);
+        let rows = build_matrix_rows(&state, &data, &pbs);
+        (state, data, rows)
+    }
+
+    fn row_of(rows: &[MatrixRow], want: &ParameterPath) -> usize {
+        rows.iter()
+            .position(|r| matches!(r, MatrixRow::Path { path } if path == want))
+            .expect("path row")
+    }
+
+    #[test]
+    fn scope_drag_paints_the_range_and_follows_the_pointer_back() {
+        let (mut state, data, rows) = drag_fixture(ScopeEditMode::Scope);
+        let fader = row_of(&rows, &ParameterPath::Fader);
+        let mute = row_of(&rows, &ParameterPath::Mute);
+        let (i1, i2) = (ChannelId::Input(1), ChannelId::Input(2));
+
+        start_grid_drag(&mut state, data.group, (fader, 0), true);
+        apply_grid_range(&mut state, &data, &rows, (fader, 0), (mute, 1));
+        for ch in [&i1, &i2] {
+            assert!(state.is_cell_selected(ch, &ParameterPath::Fader));
+            assert!(state.is_cell_selected(ch, &ParameterPath::Mute));
+        }
+
+        // Pointer comes back to the start cell: the range shrinks with it.
+        apply_grid_range(&mut state, &data, &rows, (fader, 0), (fader, 0));
+        assert!(state.is_cell_selected(&i1, &ParameterPath::Fader));
+        assert!(!state.is_cell_selected(&i1, &ParameterPath::Mute));
+        assert!(!state.is_cell_selected(&i2, &ParameterPath::Fader));
+    }
+
+    #[test]
+    fn scope_drag_can_clear_and_skips_unavailable_cells() {
+        let (mut state, data, rows) = drag_fixture(ScopeEditMode::Scope);
+        let (i1, i2) = (ChannelId::Input(1), ChannelId::Input(2));
+        state.set_cell(&i1, &ParameterPath::Fader, true);
+        state.set_cell(&i2, &ParameterPath::Fader, true);
+
+        // Clearing drag over the whole grid: everything goes off.
+        let last = rows.len() - 1;
+        start_grid_drag(&mut state, data.group, (0, 0), false);
+        apply_grid_range(&mut state, &data, &rows, (0, 0), (last, 1));
+        assert_eq!(state.selection_count(), 0);
+        assert!(state.channel_paths.is_empty(), "empty entries cleaned up");
+
+        // Ticking drag over the whole grid: input 2 never gets the Eq gain it
+        // doesn't have.
+        start_grid_drag(&mut state, data.group, (0, 0), true);
+        apply_grid_range(&mut state, &data, &rows, (0, 0), (last, 1));
+        assert!(state.is_cell_selected(&i1, &ParameterPath::EqBandGain(1)));
+        assert!(!state.is_cell_selected(&i2, &ParameterPath::EqBandGain(1)));
+    }
+
+    #[test]
+    fn scope_drag_over_a_section_header_covers_the_whole_section() {
+        let (mut state, data, rows) = drag_fixture(ScopeEditMode::Scope);
+        // The Eq section is collapsed: only its header row is in the grid.
+        let eq_header = rows
+            .iter()
+            .position(|r| {
+                matches!(r, MatrixRow::SectionHeader { section, .. }
+                    if *section == ParameterSection::Eq)
+            })
+            .expect("eq header");
+        start_grid_drag(&mut state, data.group, (eq_header, 0), true);
+        apply_grid_range(&mut state, &data, &rows, (eq_header, 0), (eq_header, 0));
+        assert!(state.is_cell_selected(&ChannelId::Input(1), &ParameterPath::EqBandGain(1)));
+        assert_eq!(state.selection_count(), 1);
+    }
+
+    #[test]
+    fn timing_drag_adds_the_range_to_the_selection() {
+        let (mut state, data, rows) = drag_fixture(ScopeEditMode::Fade);
+        let timing: Vec<(usize, TimingCategory)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| match r {
+                MatrixRow::Timing { cat } => Some((i, *cat)),
+                _ => None,
+            })
+            .collect();
+        assert!(timing.len() >= 2, "fixture needs two timing rows");
+        let (r_a, cat_a) = timing[0];
+        let (r_b, cat_b) = timing[1];
+        let (i1, i2) = (ChannelId::Input(1), ChannelId::Input(2));
+
+        // An earlier selection elsewhere survives the drag.
+        let (r_c, cat_c) = *timing.last().unwrap();
+        state.toggle_timing_cell(&i2, cat_c);
+
+        start_grid_drag(&mut state, data.group, (r_a, 0), true);
+        apply_grid_range(&mut state, &data, &rows, (r_a, 0), (r_b, 1));
+        for ch in [&i1, &i2] {
+            assert!(state.is_timing_selected(ch, cat_a));
+            assert!(state.is_timing_selected(ch, cat_b));
+        }
+        assert!(
+            state.is_timing_selected(&i2, cat_c),
+            "base selection kept (row {r_c})"
+        );
+        // Only timing cells are selected; scope membership is untouched.
+        assert_eq!(state.selection_count(), 0);
+        // Shift-click extends from where the drag began.
+        assert_eq!(state.timing_anchor, Some((i1.clone(), cat_a)));
+
+        // Shrinking back drops the cells that left the range.
+        apply_grid_range(&mut state, &data, &rows, (r_a, 0), (r_a, 0));
+        assert!(state.is_timing_selected(&i1, cat_a));
+        assert!(!state.is_timing_selected(&i2, cat_a));
+        assert!(!state.is_timing_selected(&i1, cat_b));
+    }
+
+    #[test]
+    fn nearest_band_picks_the_containing_or_closest_band() {
+        let bands = [Some((0.0, 10.0)), None, Some((20.0, 30.0))];
+        assert_eq!(nearest_band(&bands, 5.0), Some(0));
+        assert_eq!(nearest_band(&bands, 25.0), Some(2));
+        assert_eq!(
+            nearest_band(&bands, 16.0),
+            Some(2),
+            "gap: closer to the 2nd"
+        );
+        assert_eq!(nearest_band(&bands, -50.0), Some(0), "before the grid");
+        assert_eq!(nearest_band(&bands, 500.0), Some(2), "past the grid");
+        assert_eq!(nearest_band(&[None, None], 5.0), None);
     }
 }

@@ -424,7 +424,8 @@ pub fn draw_scope_window(
                     if sel == 0 {
                         ui.label(
                             egui::RichText::new(
-                                "Click a timing cell to select; Shift-click for a rectangle.",
+                                "Click a timing cell to select; drag or Shift-click for a \
+                                 rectangle. Drag a selected cell to change its value.",
                             )
                             .color(theme::label_weak())
                             .size(theme::FONT_SIZE_BADGE),
@@ -536,9 +537,11 @@ pub fn draw_scope_window(
 
             // Esc with a timing selection active but no text field focused
             // clears the selection (Esc inside the numeric box cancels the edit
-            // instead — handled in the toolbar above).
+            // instead — handled in the toolbar above). Mid-drag, Esc cancels
+            // just the drag (handled by the grid), so leave it alone here.
             if state.edit_mode != ScopeEditMode::Scope
                 && !state.timing_selection.is_empty()
+                && state.grid_drag.is_none()
                 && ui.ctx().memory(|m| m.focused().is_none())
                 && ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
