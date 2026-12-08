@@ -329,6 +329,7 @@ pub fn draw_channel_picker(
         .max_height(max_h)
         .open(&mut still_open)
         .show(ctx, |ui| {
+            theme::hold_window_still(ui);
             // Header row: name field + Save/Cancel buttons, all sized to
             // ROW_H so the label, text box and buttons share a baseline.
             ui.horizontal(|ui| {

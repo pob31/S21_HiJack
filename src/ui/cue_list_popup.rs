@@ -100,6 +100,7 @@ pub fn draw_cue_list_popup(
         .resizable(true)
         .default_size([460.0, 420.0])
         .show(ctx, |ui| {
+            theme::hold_window_still(ui);
             if rows.is_empty() {
                 ui.label(egui::RichText::new("No cues yet.").color(theme::label_weak()))
                     .on_hover_help_inline(HelpKey::CueInfoEmpty);

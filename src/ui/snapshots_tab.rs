@@ -1667,6 +1667,7 @@ pub fn draw_snapshots_tab(
             .resizable(false)
             .default_size([420.0, 180.0])
             .show(ui.ctx(), |ui| {
+                theme::hold_window_still(ui);
                 ui.label(
                     egui::RichText::new(
                         "Bulk-shift the console-memory row reference on every snapshot. \

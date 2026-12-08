@@ -129,6 +129,7 @@ pub fn draw_recall_popup(
         .resizable(true)
         .default_size([850.0, 500.0])
         .show(ctx, |ui| {
+            theme::hold_window_still(ui);
             // Warning banner
             ui.label(
                 egui::RichText::new("Visual reference only — not sent to the console")

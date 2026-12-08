@@ -50,6 +50,7 @@ pub fn draw_advanced_settings_window(
         .resizable(false)
         .default_width(380.0)
         .show(ctx, |ui| {
+            theme::hold_window_still(ui);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // ── Pacing ──
                 ui.label(

@@ -249,6 +249,7 @@ pub fn draw_scope_window(
         .default_size([screen.width() - 16.0, (screen.height() - 80.0).max(400.0)])
         .open(&mut still_open)
         .show(ctx, |ui| {
+            theme::hold_window_still(ui);
             // ─ Toolbar ─
             ui.horizontal(|ui| {
                 // ── Mode toggle ──

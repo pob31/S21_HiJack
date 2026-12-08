@@ -1245,3 +1245,154 @@ pub fn long_press_button_hover(
 
     triggered
 }
+
+/// Call first thing inside every movable `egui::Window`'s content closure:
+/// the window then moves only by its title bar, never from a press inside its
+/// body.
+///
+/// egui makes the whole window area a drag handle, and a button that senses
+/// only clicks (which is every button, the custom-painted toggle blocks
+/// included) does not claim the drag. Press a button and move the pointer a
+/// few pixels, as happens on a touchscreen or a quick click, and egui hands
+/// the drag to the window behind it: the window slides and the click is lost.
+///
+/// The fix is a drag-only sensor laid under the content before any widget is
+/// added. egui gives a drag to the topmost drag-sensing widget under the
+/// pointer, so this sensor takes it instead of the window, and the drag does
+/// nothing. Widgets that use drags themselves (sliders, scroll areas,
+/// selectable text) are added later, so they sit on top and still get theirs.
+/// The title bar lies above the content and the resize edges are thin enough
+/// that egui prefers them, so moving and resizing the window still work.
+///
+/// The sensor spans the window's last-frame size from the content origin;
+/// egui clips it to the content area, so it covers an auto-sized window's
+/// whole body without reaching the title bar or anything outside the window.
+pub fn hold_window_still(ui: &mut egui::Ui) {
+    let origin = ui.max_rect().min;
+    let window_size = ui
+        .ctx()
+        .memory(|m| m.area_rect(ui.layer_id().id))
+        .map(|r| r.size())
+        .unwrap_or_default();
+    let rect = ui
+        .max_rect()
+        .union(egui::Rect::from_min_size(origin, window_size));
+    ui.interact(rect, ui.id().with("hold_window_still"), egui::Sense::drag());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What one headless frame of a test window reported.
+    struct Frame {
+        window: egui::Rect,
+        button: egui::Rect,
+        clicked: bool,
+    }
+
+    fn run(ctx: &egui::Context, guard: bool, events: Vec<egui::Event>) -> Frame {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut button = egui::Rect::NOTHING;
+        let mut clicked = false;
+        let mut window = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            let r = egui::Window::new("drag test")
+                .default_pos([100.0, 100.0])
+                .show(ctx, |ui| {
+                    if guard {
+                        hold_window_still(ui);
+                    }
+                    ui.label("body text");
+                    let b = ui.add_sized([120.0, 40.0], egui::Button::new("press me"));
+                    button = b.rect;
+                    clicked = b.clicked();
+                });
+            window = r.expect("window open").response.rect;
+        });
+        Frame {
+            window,
+            button,
+            clicked,
+        }
+    }
+
+    /// Press at `from`, move by `delta` over two frames, release. Returns the
+    /// window rect after the gesture and whether the button saw a click.
+    fn gesture(ctx: &egui::Context, guard: bool, from: egui::Pos2, delta: egui::Vec2) -> Frame {
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut clicked = false;
+        clicked |= run(ctx, guard, vec![egui::Event::PointerMoved(from)]).clicked;
+        clicked |= run(ctx, guard, vec![press(from, true)]).clicked;
+        let mid = from + delta * 0.5;
+        clicked |= run(ctx, guard, vec![egui::Event::PointerMoved(mid)]).clicked;
+        let to = from + delta;
+        clicked |= run(ctx, guard, vec![egui::Event::PointerMoved(to)]).clicked;
+        clicked |= run(ctx, guard, vec![press(to, false)]).clicked;
+        let mut last = run(ctx, guard, vec![]);
+        last.clicked |= clicked;
+        last
+    }
+
+    fn settled(guard: bool) -> (egui::Context, Frame) {
+        let ctx = egui::Context::default();
+        let mut f = run(&ctx, guard, vec![]);
+        for _ in 0..3 {
+            f = run(&ctx, guard, vec![]);
+        }
+        (ctx, f)
+    }
+
+    /// Without the guard, a drag that starts on a button moves the window —
+    /// the bug. Kept so the test proves it exercises the real egui behaviour.
+    #[test]
+    fn unguarded_window_moves_when_drag_starts_on_a_button() {
+        let (ctx, f) = settled(false);
+        let after = gesture(&ctx, false, f.button.center(), egui::vec2(40.0, 30.0));
+        assert_ne!(after.window.min, f.window.min);
+    }
+
+    #[test]
+    fn guarded_window_stays_put_when_drag_starts_on_a_button() {
+        let (ctx, f) = settled(true);
+        let after = gesture(&ctx, true, f.button.center(), egui::vec2(40.0, 30.0));
+        assert_eq!(after.window.min, f.window.min);
+    }
+
+    #[test]
+    fn guarded_window_stays_put_when_drag_starts_on_its_body() {
+        let (ctx, f) = settled(true);
+        let body = egui::pos2(f.button.right() - 4.0, f.button.bottom() + 4.0);
+        let body = body.min(f.window.max - egui::vec2(4.0, 4.0));
+        let after = gesture(&ctx, true, body, egui::vec2(40.0, 30.0));
+        assert_eq!(after.window.min, f.window.min);
+    }
+
+    #[test]
+    fn guarded_window_still_moves_by_its_title_bar() {
+        let (ctx, f) = settled(true);
+        let title = egui::pos2(f.window.center().x, f.window.top() + 8.0);
+        let after = gesture(&ctx, true, title, egui::vec2(40.0, 30.0));
+        assert_eq!(after.window.min, f.window.min + egui::vec2(40.0, 30.0));
+    }
+
+    #[test]
+    fn guarded_button_still_clicks() {
+        let (ctx, f) = settled(true);
+        let after = gesture(&ctx, true, f.button.center(), egui::Vec2::ZERO);
+        assert!(after.clicked);
+        assert_eq!(after.window.min, f.window.min);
+    }
+}
