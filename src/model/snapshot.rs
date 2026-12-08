@@ -315,6 +315,30 @@ impl Snapshot {
             .copied()
     }
 
+    /// Number of captured values inside the snapshot's own scope: what a
+    /// scoped recall sends from the stored data (linked palettes can add
+    /// more). Same test as [`ScopeTemplate::contains`], but with the scope
+    /// indexed by channel first, since an "On recall" snapshot can hold
+    /// tens of thousands of values.
+    pub fn in_scope_value_count(&self) -> usize {
+        let mut by_channel: HashMap<&ChannelId, Vec<&ChannelScope>> = HashMap::new();
+        for cs in &self.scope.channel_scopes {
+            by_channel.entry(&cs.channel).or_default().push(cs);
+        }
+        self.data
+            .values
+            .keys()
+            .filter(|addr| {
+                by_channel.get(&addr.channel).is_some_and(|scopes| {
+                    let section = addr.parameter.section();
+                    scopes.iter().any(|cs| {
+                        cs.paths.contains(&addr.parameter) || cs.sections.contains(&section)
+                    })
+                })
+            })
+            .count()
+    }
+
     /// Number of parameter addresses in `scope` that a recall would NOT send —
     /// neither the captured data nor a linked palette supplies them.
     ///
@@ -1378,6 +1402,59 @@ mod tests {
             snap.missing_scope_value_count(&scope, &HashMap::new(), 0, 0, 0),
             0
         );
+    }
+
+    #[test]
+    fn in_scope_value_count_matches_scope_contains() {
+        // Input 1: Fader by path. Input 2: the whole EQ section the legacy
+        // way. Input 3: not in scope at all.
+        let mut eq_by_section = ChannelScope::new(ChannelId::Input(2), HashSet::new());
+        eq_by_section
+            .sections
+            .insert(ParameterPath::EqBandGain(1).section());
+        let scope = ScopeTemplate::new(
+            "S".into(),
+            vec![
+                ChannelScope::new(ChannelId::Input(1), HashSet::from([ParameterPath::Fader])),
+                eq_by_section,
+            ],
+        );
+        let mut values = HashMap::new();
+        for ch in [
+            ChannelId::Input(1),
+            ChannelId::Input(2),
+            ChannelId::Input(3),
+        ] {
+            for p in [
+                ParameterPath::Fader,
+                ParameterPath::Mute,
+                ParameterPath::EqBandGain(1),
+                ParameterPath::EqBandGain(2),
+            ] {
+                values.insert(
+                    ParameterAddress {
+                        channel: ch.clone(),
+                        parameter: p,
+                    },
+                    ParameterValue::Float(0.0),
+                );
+            }
+        }
+        let snap = Snapshot::new(
+            "Everything".into(),
+            scope.clone(),
+            SnapshotData { values },
+            SnapshotKind::ApplyOnRecall,
+        );
+        let expected = snap
+            .data
+            .values
+            .keys()
+            .filter(|a| scope.contains(a))
+            .count();
+        // Input 1 Fader + Input 2's two EQ gains.
+        assert_eq!(expected, 3);
+        assert_eq!(snap.in_scope_value_count(), expected);
     }
 
     #[test]

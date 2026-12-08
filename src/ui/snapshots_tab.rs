@@ -83,6 +83,12 @@ pub struct SnapshotsTabState {
     /// Snapshot list order (the sort arrows above the list). Seeded from and
     /// synced back to app prefs by the app.
     pub snapshot_sort: SnapshotSort,
+    /// "On recall" snapshots' in-scope value counts, for the list's
+    /// "N of M params". Counting means testing every stored value (often
+    /// thousands) against the scope, so it is cached per snapshot and redone
+    /// only when the snapshot changes: any edit to its data or scope bumps
+    /// `modified_at`, and the value count and scope id are in the key too.
+    in_scope_counts: HashMap<Uuid, (InScopeKey, usize)>,
 
     // Scope
     pub scope_editor: ScopeEditorState,
@@ -146,6 +152,7 @@ impl Default for SnapshotsTabState {
             seen_recall_seq: 0,
             scroll_to_selected_snapshot: false,
             snapshot_sort: SnapshotSort::default(),
+            in_scope_counts: HashMap::new(),
             scope_editor: ScopeEditorState::default(),
             selected_scope_template_id: None,
             scope_edit_open_retries: None,
@@ -887,15 +894,33 @@ pub fn draw_snapshots_tab(
                                             SnapshotKind::ApplyOnSave => theme::btn_neutral(),
                                             SnapshotKind::ApplyOnRecall => theme::ACCENT_BLUE,
                                         };
-                                        let meta = format!(
-                                            "{} params  {}",
-                                            snap.data.parameter_count(),
-                                            fmt_snapshot_time(if show_created {
-                                                snap.created_at
-                                            } else {
-                                                snap.modified_at
-                                            }),
-                                        );
+                                        let stored = snap.data.parameter_count();
+                                        let time = fmt_snapshot_time(if show_created {
+                                            snap.created_at
+                                        } else {
+                                            snap.modified_at
+                                        });
+                                        // "On save" stored only its scope, so
+                                        // every value is recalled. "On recall"
+                                        // stored everything and its scope picks
+                                        // what a recall sends: show both.
+                                        let (meta, meta_hover) = match snap.kind {
+                                            SnapshotKind::ApplyOnSave => {
+                                                (format!("{stored} params  {time}"), None)
+                                            }
+                                            SnapshotKind::ApplyOnRecall => {
+                                                let in_scope =
+                                                    cached_in_scope_count(&mut snap_state.in_scope_counts, snap);
+                                                (
+                                                    format!("{in_scope} of {stored} params  {time}"),
+                                                    Some(format!(
+                                                        "{in_scope} of the {stored} captured parameters \
+                                                         are in this snapshot's scope: Recall sends \
+                                                         those. Recall full sends all {stored}."
+                                                    )),
+                                                )
+                                            }
+                                        };
                                         // Whole row in one fixed-height band:
                                         // meta + badge pinned right, name fills
                                         // the rest (truncated, so a long name
@@ -921,10 +946,13 @@ pub fn draw_snapshots_tab(
                                                         // it doesn't hug the badge). Name and meta use
                                                         // the same body font size, centred in the band,
                                                         // so they share one baseline.
-                                                        ui.label(
+                                                        let meta_resp = ui.label(
                                                             egui::RichText::new(meta)
                                                                 .color(theme::label_weak()),
                                                         );
+                                                        if let Some(hover) = &meta_hover {
+                                                            meta_resp.on_hover_text(hover);
+                                                        }
                                                         theme::colored_badge(ui, kind_label, kind_color);
                                                         let name_w = ui.available_width();
                                                         ui.allocate_ui_with_layout(
@@ -1493,85 +1521,33 @@ pub fn draw_snapshots_tab(
                         }
                     }
 
-                    // Cue number + name are left-justified; the CS pill,
-                    // snapshot overlay and scope flag are right-justified. Fixed
-                    // widths on the right-hand cells keep them lined up down the
-                    // list; the name fills the gap between. `LEAD` matches the
-                    // row frame's left inner margin so the header lines up with
-                    // the rows below it.
-                    const COL_NUM_W: f32 = 44.0;
-                    const COL_CS_W: f32 = 56.0;
-                    const COL_SNAP_W: f32 = 120.0;
-                    // Reserved slot for the trailing scope-override flag so the
-                    // columns to its left stay aligned whether or not it shows.
-                    const COL_FLAG_W: f32 = 18.0;
-                    const COL_GAP: f32 = 6.0;
+                    // Every row (and the header above them) is laid out on the
+                    // same fixed columns, computed from the row width by
+                    // `cue_columns`: number badge, cue name, snapshot name,
+                    // scope flag, console-snapshot pill at the far right. Text
+                    // is painted into those rects (truncated with "…"), so
+                    // nothing shifts with the length of a name or row number.
+                    // `LEAD` is the row frame's left/right inner margin; the
+                    // frame's 1px stroke (transparent when unhighlighted) sits
+                    // outside it, so the header indents by both.
                     const LEAD: f32 = 8.0;
-                    const CELL_H: f32 = 20.0;
+                    const ROW_STROKE: f32 = 1.0;
 
-                    // Fixed-width text cell (left-aligned, truncated to fit).
-                    let text_cell = |ui: &mut egui::Ui, w: f32, rich: egui::RichText| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, CELL_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(egui::Label::new(rich).truncate());
-                            },
+                    // Column header.
+                    {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 16.0),
+                            egui::Sense::hover(),
                         );
-                    };
-                    // Fixed-width text cell (right-aligned, truncated to fit).
-                    let right_cell = |ui: &mut egui::Ui, w: f32, rich: egui::RichText| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, CELL_H),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add(egui::Label::new(rich).truncate());
-                            },
-                        );
-                    };
-
-                    // Column header — mirrors the row layout: "Cue"/"Name" left,
-                    // "CS"/"Snapshot" right.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = COL_GAP;
-                        ui.add_space(LEAD);
-                        text_cell(
-                            ui,
-                            COL_NUM_W,
-                            egui::RichText::new("Cue").small().color(theme::label_weak()),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(COL_FLAG_W);
-                                right_cell(
-                                    ui,
-                                    COL_SNAP_W,
-                                    egui::RichText::new("Snapshot")
-                                        .small()
-                                        .color(theme::label_weak()),
-                                );
-                                right_cell(
-                                    ui,
-                                    COL_CS_W,
-                                    egui::RichText::new("CS").small().color(theme::label_weak()),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("Name")
-                                                    .small()
-                                                    .color(theme::label_weak()),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                            },
-                        );
-                    });
+                        let cols = cue_columns(rect.shrink2(egui::vec2(LEAD + ROW_STROKE, 0.0)));
+                        let font = egui::TextStyle::Small.resolve(ui.style());
+                        let weak = theme::label_weak();
+                        let painter = ui.painter();
+                        paint_cell_text(painter, cols.num, "Cue", &font, weak, egui::Align::Min);
+                        paint_cell_text(painter, cols.name, "Name", &font, weak, egui::Align::Min);
+                        paint_cell_text(painter, cols.snap, "Snapshot", &font, weak, egui::Align::Min);
+                        paint_cell_text(painter, cols.cs, "CS", &font, weak, egui::Align::Center);
+                    }
                     ui.add_space(2.0);
 
                     // Cue list is the last item in the last card of the column;
@@ -1619,100 +1595,102 @@ pub fn draw_snapshots_tab(
                                     // The fired cue's red outline used to hide
                                     // the blue "being edited" one; when it is
                                     // both, the rim turns amber instead.
-                                    let border = if is_current && selected {
-                                        // Same 1px as the others: a frame's
-                                        // stroke adds to its size, so a wider
-                                        // rim would shift the row.
-                                        egui::Stroke::new(1.0, theme::ACCENT_AMBER)
+                                    let border_color = if is_current && selected {
+                                        // The fired cue's red outline used to
+                                        // hide the blue "being edited" one; when
+                                        // it is both, the rim turns amber.
+                                        theme::ACCENT_AMBER
                                     } else if is_current {
-                                        egui::Stroke::new(1.0, theme::cue_current_border())
+                                        theme::cue_current_border()
                                     } else if selected {
-                                        egui::Stroke::new(1.0, theme::ACCENT_BLUE)
+                                        theme::ACCENT_BLUE
                                     } else {
-                                        egui::Stroke::NONE
+                                        // Transparent, not absent: a frame's
+                                        // stroke counts in its size, so rows
+                                        // without one were 2px wider inside and
+                                        // their columns sat a pixel off.
+                                        egui::Color32::TRANSPARENT
                                     };
+                                    let mut truncated = false;
                                     let row_resp = egui::Frame::new()
                                         .fill(bg)
-                                        .stroke(border)
+                                        .stroke(egui::Stroke::new(ROW_STROKE, border_color))
                                         .corner_radius(4.0)
                                         .inner_margin(egui::Margin::symmetric(LEAD as i8, 4))
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = COL_GAP;
-                                                // Fill the row so the whole line
-                                                // is a click target.
-                                                ui.set_min_width(ui.available_width());
-                                                // Cue number — fixed-width badge
-                                                // (left-justified).
-                                                theme::colored_badge_sized(
-                                                    ui,
-                                                    &format!("{:.1}", cue.cue_number),
-                                                    if is_current { theme::ACCENT_RED } else { theme::btn_neutral() },
-                                                    COL_NUM_W,
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(ui.available_width(), CUE_ROW_H),
+                                                egui::Sense::hover(),
+                                            );
+                                            let cols = cue_columns(rect);
+                                            let body = egui::TextStyle::Body.resolve(ui.style());
+                                            let badge = egui::FontId::proportional(theme::FONT_SIZE_BADGE);
+                                            let painter = ui.painter();
+                                            // Cue number badge.
+                                            let num_bg = if is_current {
+                                                theme::ACCENT_RED
+                                            } else {
+                                                theme::btn_neutral()
+                                            };
+                                            paint_badge(
+                                                painter,
+                                                cols.num,
+                                                &format!("{:.1}", cue.cue_number),
+                                                &badge,
+                                                num_bg,
+                                                theme::on_fill_text(num_bg),
+                                            );
+                                            truncated |= paint_cell_text(
+                                                painter,
+                                                cols.name,
+                                                &cue.name,
+                                                &body,
+                                                theme::label_color(),
+                                                egui::Align::Min,
+                                            );
+                                            truncated |= paint_cell_text(
+                                                painter,
+                                                cols.snap,
+                                                snap_name,
+                                                &body,
+                                                theme::label_weak(),
+                                                egui::Align::Min,
+                                            );
+                                            if cue.scope_override.is_some() {
+                                                paint_badge(
+                                                    painter,
+                                                    cols.flag,
+                                                    "S",
+                                                    &badge,
+                                                    theme::ACCENT_BLUE,
+                                                    theme::on_fill_text(theme::ACCENT_BLUE),
                                                 );
-                                                // Right-justified group: scope
-                                                // flag, snapshot overlay, CS pill.
-                                                // The name fills the gap between
-                                                // the number and this group.
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        // Scope-override flag —
-                                                        // reserved fixed slot.
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(COL_FLAG_W, CELL_H),
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                if cue.scope_override.is_some() {
-                                                                    theme::colored_badge(ui, "S", theme::ACCENT_BLUE);
-                                                                }
-                                                            },
-                                                        );
-                                                        // Snapshot overlay name.
-                                                        right_cell(
-                                                            ui,
-                                                            COL_SNAP_W,
-                                                            egui::RichText::new(snap_name)
-                                                                .color(theme::label_weak()),
-                                                        );
-                                                        // Console-snapshot pill —
-                                                        // black text for contrast
-                                                        // on the amber fill.
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(COL_CS_W, CELL_H),
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                if let Some(row) = cue.console_snapshot {
-                                                                    theme::colored_badge_with_text(
-                                                                        ui,
-                                                                        &format!("CS {row}"),
-                                                                        theme::ACCENT_AMBER,
-                                                                        egui::Color32::BLACK,
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                        // Cue name fills the gap
-                                                        // (left-justified).
-                                                        ui.with_layout(
-                                                            egui::Layout::left_to_right(egui::Align::Center),
-                                                            |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(&cue.name)
-                                                                            .strong()
-                                                                            .color(theme::label_color()),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                            },
-                                                        );
-                                                    },
+                                            }
+                                            // Console-snapshot pill: the row
+                                            // number only, centred, black on
+                                            // amber for contrast.
+                                            if let Some(row) = cue.console_snapshot {
+                                                paint_badge(
+                                                    painter,
+                                                    cols.cs,
+                                                    &row.to_string(),
+                                                    &badge,
+                                                    theme::ACCENT_AMBER,
+                                                    egui::Color32::BLACK,
                                                 );
-                                            });
+                                            }
                                         })
                                         .response;
-                                    if row_resp.interact(egui::Sense::click()).clicked() {
+                                    let row_resp = row_resp.interact(egui::Sense::click());
+                                    let row_resp = if truncated {
+                                        row_resp.on_hover_text(format!(
+                                            "{}\nSnapshot: {}",
+                                            cue.name, snap_name
+                                        ))
+                                    } else {
+                                        row_resp
+                                    };
+                                    if row_resp.clicked() {
                                         // Toggle: clicking the selected row deselects it.
                                         snap_state.selected_cue_id =
                                             if snap_state.selected_cue_id == Some(cue.id) {
@@ -1955,6 +1933,108 @@ fn filtered_snapshot_combo(
     if resp.inner.is_none() && !filter.is_empty() {
         filter.clear();
     }
+}
+
+/// What an "On recall" snapshot's cached in-scope count depends on.
+type InScopeKey = (chrono::DateTime<chrono::Utc>, usize, Uuid);
+
+/// The snapshot's in-scope value count, from `cache` when the snapshot is
+/// unchanged since it was counted (see `SnapshotsTabState::in_scope_counts`).
+fn cached_in_scope_count(cache: &mut HashMap<Uuid, (InScopeKey, usize)>, snap: &Snapshot) -> usize {
+    let key = (snap.modified_at, snap.data.values.len(), snap.scope.id);
+    match cache.get(&snap.id) {
+        Some((k, n)) if *k == key => *n,
+        _ => {
+            let n = snap.in_scope_value_count();
+            cache.insert(snap.id, (key, n));
+            n
+        }
+    }
+}
+
+/// Height of a Cue List row's content (the badges' height).
+const CUE_ROW_H: f32 = 22.0;
+
+/// One Cue List row's column rects (also used for the header).
+struct CueColumns {
+    num: egui::Rect,
+    name: egui::Rect,
+    snap: egui::Rect,
+    flag: egui::Rect,
+    cs: egui::Rect,
+}
+
+/// Split a Cue List row into fixed columns: number badge on the left,
+/// console-snapshot pill on the far right with the scope flag before it, and
+/// the space between shared by the cue name (55%) and the snapshot name.
+/// Pure geometry, so every row and the header line up to the pixel.
+fn cue_columns(row: egui::Rect) -> CueColumns {
+    const NUM_W: f32 = 44.0;
+    const CS_W: f32 = 40.0;
+    const FLAG_W: f32 = 18.0;
+    const GAP: f32 = 6.0;
+    let col = |l: f32, r: f32| egui::Rect::from_x_y_ranges(l..=r.max(l), row.y_range());
+    let cs = col(row.right() - CS_W, row.right());
+    let flag = col(cs.left() - GAP - FLAG_W, cs.left() - GAP);
+    let num = col(row.left(), row.left() + NUM_W);
+    let flex_l = num.right() + GAP;
+    let flex_w = (flag.left() - GAP - flex_l - GAP).max(0.0);
+    let name = col(flex_l, flex_l + flex_w * 0.55);
+    let snap = col(name.right() + GAP, flag.left() - GAP);
+    CueColumns {
+        num,
+        name,
+        snap,
+        flag,
+        cs,
+    }
+}
+
+/// Paint `text` in `rect`, vertically centred and aligned per `align`,
+/// truncated with "…" to the rect's width. Returns whether it was truncated.
+fn paint_cell_text(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+    align: egui::Align,
+) -> bool {
+    if rect.width() <= 0.0 {
+        return !text.is_empty();
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font.clone(), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = painter.layout_job(job);
+    let x = match align {
+        egui::Align::Min => rect.left(),
+        egui::Align::Center => rect.center().x - galley.size().x / 2.0,
+        egui::Align::Max => rect.right() - galley.size().x,
+    };
+    let truncated = galley.elided;
+    let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, color);
+    truncated
+}
+
+/// Paint a filled badge over the whole of `rect` with `text` centred in it.
+fn paint_badge(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    font: &egui::FontId,
+    fill: egui::Color32,
+    text_color: egui::Color32,
+) {
+    painter.rect_filled(rect, 4.0, fill);
+    paint_cell_text(
+        painter,
+        rect.shrink2(egui::vec2(3.0, 0.0)),
+        text,
+        font,
+        text_color,
+        egui::Align::Center,
+    );
 }
 
 /// Collect snapshots as `(id, name)` sorted by name (case-insensitive) for the
@@ -3175,6 +3255,29 @@ mod tests {
         let id = snap.id;
         mgr.add_snapshot(snap);
         id
+    }
+
+    #[test]
+    fn cue_columns_are_fixed_ordered_and_pill_hugs_the_right_edge() {
+        let row = egui::Rect::from_min_size(egui::pos2(10.0, 50.0), egui::vec2(500.0, 22.0));
+        let c = cue_columns(row);
+        // Left to right, no overlaps.
+        let order = [c.num, c.name, c.snap, c.flag, c.cs];
+        for pair in order.windows(2) {
+            assert!(pair[0].right() <= pair[1].left(), "{pair:?}");
+        }
+        assert_eq!(c.num.left(), row.left());
+        assert_eq!(c.cs.right(), row.right());
+        // The pill is the same width whatever the row number; the names share
+        // what is left, the cue name taking the larger part.
+        assert_eq!(
+            c.cs.width(),
+            cue_columns(row.expand2(egui::vec2(80.0, 0.0))).cs.width()
+        );
+        assert!(c.name.width() > c.snap.width());
+        // Too narrow for the names: they collapse to nothing, never negative.
+        let tiny = cue_columns(egui::Rect::from_min_size(row.min, egui::vec2(60.0, 22.0)));
+        assert!(tiny.name.width() >= 0.0 && tiny.snap.width() >= 0.0);
     }
 
     #[test]
