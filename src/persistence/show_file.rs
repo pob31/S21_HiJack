@@ -300,6 +300,8 @@ pub struct ShowFile {
     #[serde(default)]
     pub gang_groups: Vec<GangGroup>,
     /// Console recall scope & per-channel recall safe (visual reference).
+    /// Since v22 the per-channel safes are a list of entries; before that
+    /// they were a map that could only be saved while empty.
     #[serde(default)]
     pub console_recall: ConsoleRecallConfig,
     /// Pan link bindings: aux-send pans that follow an input's main pan.
@@ -330,7 +332,7 @@ pub struct ShowFile {
 /// The show file format this build writes, and the newest it opens. Bump it
 /// with every format change; there is one constant so a save path can't stamp
 /// a stale number (audit M5).
-pub const SHOW_FORMAT_VERSION: u32 = 21;
+pub const SHOW_FORMAT_VERSION: u32 = 22;
 
 /// A load error for text that didn't deserialize. A damaged file (not JSON,
 /// or cut short) is `InvalidData`/`UnexpectedEof`, which the UI treats as
@@ -678,6 +680,37 @@ mod tests {
         assert!(!is_corruption_error(&err), "{err}");
 
         assert!(ShowFile::from_json(&text).is_ok());
+    }
+
+    /// A recall safe on one channel made every save fail ("Serialize error:
+    /// key must be a string"), autosave included, until another show was
+    /// loaded: the safes were a JSON map keyed by `ChannelId`.
+    #[tokio::test]
+    async fn a_show_with_a_recall_safe_saves_and_loads() {
+        use crate::model::channel::ChannelId;
+        use crate::model::recall_scope::RecallBlock;
+
+        let mut show = ShowFile::new(ConsoleConfig::default());
+        let before = show.edit_fingerprint();
+        show.console_recall
+            .channel_safes
+            .entry(ChannelId::ControlGroup(1))
+            .or_default()
+            .safe_blocks
+            .insert(RecallBlock::Fader);
+        assert_ne!(show.edit_fingerprint(), before, "a new safe is an edit");
+
+        let dir = std::env::temp_dir().join("s21_hijack_test");
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let path = dir.join("test_show_recall_safe.json");
+
+        show.save(&path).await.unwrap();
+        let loaded = ShowFile::load(&path).await.unwrap();
+        let _ = tokio::fs::remove_file(&path).await;
+
+        let safe = &loaded.console_recall.channel_safes[&ChannelId::ControlGroup(1)];
+        assert!(safe.safe_blocks.contains(&RecallBlock::Fader));
+        assert_eq!(loaded.edit_fingerprint(), show.edit_fingerprint());
     }
 
     #[tokio::test]

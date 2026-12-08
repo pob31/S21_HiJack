@@ -287,7 +287,92 @@ pub struct ChannelRecallSafe {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConsoleRecallConfig {
     pub session_scope: SessionRecallScope,
+    /// Stored as a list of entries: a `ChannelId` isn't a valid JSON map key.
+    /// Until show format 22 this was written as a plain map, so the first
+    /// recall safe set on any channel made every save fail with "key must be
+    /// a string", and it stayed that way until another show was loaded.
+    #[serde(default, with = "channel_safes_serde")]
     pub channel_safes: HashMap<ChannelId, ChannelRecallSafe>,
+}
+
+/// Custom serde for `HashMap<ChannelId, ChannelRecallSafe>`: a list of
+/// entries, in a fixed order so an unchanged show serializes the same way
+/// twice. Channels with nothing safe aren't written.
+///
+/// Reading also accepts the map of format 21 and earlier. Only an empty one
+/// can exist in a file, since a map with entries could never be saved.
+mod channel_safes_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        channel: ChannelId,
+        safe_blocks: Vec<RecallBlock>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Entries(Vec<Entry>),
+        LegacyMap(HashMap<String, serde::de::IgnoredAny>),
+    }
+
+    /// Channel types in desk order, then by number.
+    fn order(channel: &ChannelId) -> (u8, u16) {
+        match channel {
+            ChannelId::Input(n) => (0, *n),
+            ChannelId::Aux(n) => (1, *n),
+            ChannelId::Group(n) => (2, *n),
+            ChannelId::Matrix(n) => (3, *n),
+            ChannelId::ControlGroup(n) => (4, *n),
+            ChannelId::GraphicEq(n) => (5, *n),
+            ChannelId::MatrixInput(n) => (6, *n),
+        }
+    }
+
+    pub fn serialize<S>(
+        map: &HashMap<ChannelId, ChannelRecallSafe>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut entries: Vec<Entry> = map
+            .iter()
+            .filter(|(_, safe)| !safe.safe_blocks.is_empty())
+            .map(|(channel, safe)| {
+                let mut safe_blocks: Vec<RecallBlock> = safe.safe_blocks.iter().copied().collect();
+                safe_blocks.sort();
+                Entry {
+                    channel: channel.clone(),
+                    safe_blocks,
+                }
+            })
+            .collect();
+        entries.sort_by_key(|e| order(&e.channel));
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<HashMap<ChannelId, ChannelRecallSafe>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Entries(entries) => entries
+                .into_iter()
+                .map(|e| {
+                    let safe = ChannelRecallSafe {
+                        safe_blocks: e.safe_blocks.into_iter().collect(),
+                    };
+                    (e.channel, safe)
+                })
+                .collect(),
+            Stored::LegacyMap(_) => HashMap::new(),
+        })
+    }
 }
 
 impl ConsoleRecallConfig {
@@ -303,5 +388,67 @@ impl ConsoleRecallConfig {
             .get(channel)
             .is_some_and(|safe| safe.safe_blocks.contains(&block));
         in_scope && !is_safe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recall safe on any channel used to make the whole show unsaveable:
+    /// `ChannelId` can't be a JSON map key ("key must be a string").
+    #[test]
+    fn channel_safes_survive_a_json_round_trip() {
+        let mut config = ConsoleRecallConfig::default();
+        config.session_scope.active_blocks.insert(RecallBlock::Mute);
+        for channel in [ChannelId::ControlGroup(1), ChannelId::Input(12)] {
+            let safe = config.channel_safes.entry(channel).or_default();
+            safe.safe_blocks.insert(RecallBlock::Fader);
+            safe.safe_blocks.insert(RecallBlock::ChannelName);
+        }
+
+        let json = serde_json::to_string(&config).expect("recall safes must serialize");
+        let back: ConsoleRecallConfig = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(back.channel_safes.len(), 2);
+        let cg = &back.channel_safes[&ChannelId::ControlGroup(1)];
+        assert!(cg.safe_blocks.contains(&RecallBlock::Fader));
+        assert!(cg.safe_blocks.contains(&RecallBlock::ChannelName));
+        assert!(
+            back.session_scope
+                .active_blocks
+                .contains(&RecallBlock::Mute)
+        );
+        // Same content, same text: the edit fingerprint hashes this.
+        assert_eq!(json, serde_json::to_string(&back).unwrap());
+    }
+
+    /// Switching a safe on and off again leaves an empty entry behind; it
+    /// isn't worth a line in the file.
+    #[test]
+    fn channels_with_nothing_safe_are_not_written() {
+        let mut config = ConsoleRecallConfig::default();
+        config.channel_safes.entry(ChannelId::Aux(3)).or_default();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""channel_safes":[]"#), "{json}");
+    }
+
+    /// Format 21 and earlier wrote a map, always empty.
+    #[test]
+    fn the_legacy_empty_map_still_loads() {
+        let json = r#"{"session_scope": {"active_blocks": ["Mute"]}, "channel_safes": {}}"#;
+        let config: ConsoleRecallConfig = serde_json::from_str(json).unwrap();
+        assert!(config.channel_safes.is_empty());
+        assert!(
+            config
+                .session_scope
+                .active_blocks
+                .contains(&RecallBlock::Mute)
+        );
+
+        // A file from before the field existed.
+        let config: ConsoleRecallConfig =
+            serde_json::from_str(r#"{"session_scope": {"active_blocks": []}}"#).unwrap();
+        assert!(config.channel_safes.is_empty());
     }
 }
