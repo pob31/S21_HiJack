@@ -187,9 +187,19 @@ fn clear_cue_editor(snap_state: &mut SnapshotsTabState) {
 /// to it. Only acts on a new recall, so the operator can still pick another
 /// snapshot by hand between recalls. Turning the box on selects the latest
 /// recall straight away. A busy lock just waits for the next frame.
+///
+/// "Ready to re-capture" includes the scope: Re-capture saves the WORKING
+/// scope, so the recalled snapshot's own scope (and its timings) is loaded
+/// into it. Otherwise whatever scope was last worked on (an earlier snapshot,
+/// a capture in progress) would be written into this snapshot. Left alone
+/// while the scope editor is open (an edit in progress) or while
+/// "Auto-preselect modified" drives the working scope.
 fn follow_recalled_snapshot(
     snap_state: &mut SnapshotsTabState,
     cue_manager: &Arc<RwLock<CueManager>>,
+    aux_count: u16,
+    group_count: u16,
+    matrix_count: u16,
 ) {
     if !snap_state.select_recalled {
         return;
@@ -202,12 +212,14 @@ fn follow_recalled_snapshot(
         return;
     }
     snap_state.seen_recall_seq = seq;
-    if let Some(id) = mgr
-        .last_recalled()
-        .filter(|id| mgr.snapshots.contains_key(id))
-    {
-        snap_state.selected_snapshot_id = Some(id);
-        snap_state.scroll_to_selected_snapshot = true;
+    let Some(snap) = mgr.last_recalled().and_then(|id| mgr.snapshots.get(&id)) else {
+        return;
+    };
+    snap_state.selected_snapshot_id = Some(snap.id);
+    snap_state.scroll_to_selected_snapshot = true;
+    let editor = &mut snap_state.scope_editor;
+    if !editor.window_open && !editor.auto_preselect_modified {
+        editor.load_template(&snap.scope, aux_count, group_count, matrix_count);
     }
 }
 
@@ -305,7 +317,13 @@ pub fn draw_snapshots_tab(
         }
     }
 
-    follow_recalled_snapshot(snap_state, cue_manager);
+    follow_recalled_snapshot(
+        snap_state,
+        cue_manager,
+        aux_count,
+        group_count,
+        matrix_count,
+    );
 
     // Read current cue ID for highlighting
     let current_cue_id = cue_manager
@@ -3245,10 +3263,15 @@ mod tests {
     use crate::model::channel::ChannelId;
     use crate::model::parameter::ParameterPath;
 
-    fn snapshot(mgr: &mut CueManager, name: &str) -> Uuid {
+    /// A snapshot whose scope is the fader of `scope_input`.
+    fn snapshot(mgr: &mut CueManager, name: &str, scope_input: u16) -> Uuid {
+        let scope = crate::model::snapshot::ChannelScope::new(
+            ChannelId::Input(scope_input),
+            std::collections::HashSet::from([ParameterPath::Fader]),
+        );
         let snap = Snapshot::new(
             name.into(),
-            crate::model::snapshot::ScopeTemplate::new("scope".into(), vec![]),
+            crate::model::snapshot::ScopeTemplate::new("scope".into(), vec![scope]),
             crate::model::snapshot::SnapshotData::new(),
             SnapshotKind::ApplyOnRecall,
         );
@@ -3344,42 +3367,87 @@ mod tests {
     #[test]
     fn select_recalled_follows_each_new_recall_only() {
         let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
-        let (a, b) = (snapshot(&mut mgr, "A"), snapshot(&mut mgr, "B"));
+        let (a, b) = (snapshot(&mut mgr, "A", 1), snapshot(&mut mgr, "B", 2));
         let cue_manager = Arc::new(RwLock::new(mgr));
         let recall = |id| cue_manager.try_write().unwrap().set_last_recalled(id);
+        let follow =
+            |st: &mut SnapshotsTabState| follow_recalled_snapshot(st, &cue_manager, 8, 8, 10);
         let mut st = SnapshotsTabState::default();
 
         // Off: recalls leave the selection alone.
         recall(a);
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, None);
 
         // Turning it on picks up the latest recall straight away.
         st.select_recalled = true;
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, Some(a));
         assert!(st.scroll_to_selected_snapshot);
 
         // The operator picks another snapshot by hand: no recall since, so
         // the next frames leave that choice alone.
         st.selected_snapshot_id = Some(b);
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, Some(b));
 
         // Recalling the same snapshot again still counts as a new recall.
         recall(a);
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, Some(a));
 
         recall(b);
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, Some(b));
 
         // A recalled snapshot that has since been deleted selects nothing.
         st.selected_snapshot_id = None;
         recall(Uuid::new_v4());
-        follow_recalled_snapshot(&mut st, &cue_manager);
+        follow(&mut st);
         assert_eq!(st.selected_snapshot_id, None);
+    }
+
+    /// Re-capture saves the working scope, so "Select recalled" loads the
+    /// recalled snapshot's scope into it, not leaving the previous one there
+    /// to be written into the wrong snapshot.
+    #[test]
+    fn select_recalled_loads_the_recalled_snapshots_scope() {
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let (a, b) = (snapshot(&mut mgr, "A", 1), snapshot(&mut mgr, "B", 2));
+        let cue_manager = Arc::new(RwLock::new(mgr));
+        let recall = |id| cue_manager.try_write().unwrap().set_last_recalled(id);
+        let follow =
+            |st: &mut SnapshotsTabState| follow_recalled_snapshot(st, &cue_manager, 8, 8, 10);
+        let scoped_inputs = |st: &SnapshotsTabState| {
+            let mut v: Vec<ChannelId> = st.scope_editor.channel_paths.keys().cloned().collect();
+            v.sort_by_key(|c| format!("{c:?}"));
+            v
+        };
+        let mut st = SnapshotsTabState {
+            select_recalled: true,
+            ..Default::default()
+        };
+
+        recall(a);
+        follow(&mut st);
+        assert_eq!(scoped_inputs(&st), vec![ChannelId::Input(1)]);
+        recall(b);
+        follow(&mut st);
+        assert_eq!(scoped_inputs(&st), vec![ChannelId::Input(2)]);
+
+        // An open scope editor (an edit in progress) is not clobbered…
+        st.scope_editor.window_open = true;
+        recall(a);
+        follow(&mut st);
+        assert_eq!(st.selected_snapshot_id, Some(a));
+        assert_eq!(scoped_inputs(&st), vec![ChannelId::Input(2)]);
+        st.scope_editor.window_open = false;
+
+        // …nor is a working scope that "Auto-preselect modified" drives.
+        st.scope_editor.auto_preselect_modified = true;
+        recall(a);
+        follow(&mut st);
+        assert_eq!(scoped_inputs(&st), vec![ChannelId::Input(2)]);
     }
 
     #[test]
