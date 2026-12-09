@@ -697,6 +697,8 @@ fn draw_assign_overlay(
     const KIND_COL_W: f32 = 44.0;
     /// Height of a centred grid cell (comfortable click target).
     const CELL_H: f32 = 22.0;
+    /// Grid cell spacing, shared with the pinned header row above the grid.
+    const GRID_SPACING: egui::Vec2 = egui::vec2(8.0, 4.0);
 
     if info.kinds.is_empty() {
         return;
@@ -731,9 +733,90 @@ fn draw_assign_overlay(
                     return;
                 }
 
-                // Header and rows share one Grid so the kind checkbox columns
-                // and the snapshot-name column line up. (The name column used to
-                // be drawn with `add_sized`, which centres the label in the
+                // Header row: a clickable kind label per checkbox column (click =
+                // toggle that column for every snapshot), then a clickable
+                // "Snapshot" header (click = toggle every checkbox). Drawn above
+                // the ScrollArea so it stays put while the rows scroll; its kind
+                // cells use the grid's fixed column width and spacing, so labels
+                // and checkboxes still line up.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GRID_SPACING.x;
+                    for k in &info.kinds {
+                        let resp = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(KIND_COL_W, CELL_H),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(k.label())
+                                                .small()
+                                                .strong()
+                                                .color(theme::label_weak()),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                },
+                            )
+                            .inner
+                            .on_hover_text("Click to assign / clear this column for all snapshots");
+                        if resp.clicked() {
+                            let all_on = rows.iter().all(|r| {
+                                r.cells.iter().any(|c| {
+                                    c.kind == *k && matches!(c.state, CellState::LinkedToThis)
+                                })
+                            });
+                            let targets: Vec<(Uuid, PaletteKind)> =
+                                rows.iter().map(|r| (r.snapshot_id, *k)).collect();
+                            bulk_assign(
+                                !all_on,
+                                pid,
+                                targets,
+                                info.channel.clone(),
+                                cue_manager,
+                                palette_manager,
+                                runtime,
+                                ui_tx,
+                            );
+                        }
+                    }
+                    let snap_hdr = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new("Snapshot")
+                                    .small()
+                                    .color(theme::label_weak()),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text("Click to assign / clear every checkbox for all snapshots");
+                    if snap_hdr.clicked() {
+                        let all_on = rows.iter().all(|r| {
+                            r.cells
+                                .iter()
+                                .all(|c| matches!(c.state, CellState::LinkedToThis))
+                        });
+                        let targets: Vec<(Uuid, PaletteKind)> = rows
+                            .iter()
+                            .flat_map(|r| info.kinds.iter().map(move |k| (r.snapshot_id, *k)))
+                            .collect();
+                        bulk_assign(
+                            !all_on,
+                            pid,
+                            targets,
+                            info.channel.clone(),
+                            cue_manager,
+                            palette_manager,
+                            runtime,
+                            ui_tx,
+                        );
+                    }
+                });
+                ui.add_space(GRID_SPACING.y);
+
+                // Rows share one Grid so the kind checkbox columns and the
+                // snapshot-name column line up. (The name column used to be
+                // drawn with `add_sized`, which centres the label in the
                 // remaining width and floated names far right of the header.)
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
@@ -747,94 +830,9 @@ fn draw_assign_overlay(
                         ui.visuals_mut().faint_bg_color = theme::bg_panel();
                         egui::Grid::new("palette_assign_grid")
                             .num_columns(info.kinds.len() + 1)
-                            .spacing([8.0, 4.0])
+                            .spacing(GRID_SPACING)
                             .striped(true)
                             .show(ui, |ui| {
-                                // Header row: a clickable kind label per checkbox
-                                // column (click = toggle that column for every
-                                // snapshot), then a clickable "Snapshot" header
-                                // (click = toggle every checkbox). Header label
-                                // and checkboxes share a fixed-width centred cell
-                                // so they line up.
-                                for k in &info.kinds {
-                                    let resp = ui
-                                        .allocate_ui_with_layout(
-                                            egui::vec2(KIND_COL_W, CELL_H),
-                                            egui::Layout::top_down(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(k.label())
-                                                            .small()
-                                                            .strong()
-                                                            .color(theme::label_weak()),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                            },
-                                        )
-                                        .inner
-                                        .on_hover_text(
-                                            "Click to assign / clear this column for all snapshots",
-                                        );
-                                    if resp.clicked() {
-                                        let all_on = rows.iter().all(|r| {
-                                            r.cells.iter().any(|c| {
-                                                c.kind == *k
-                                                    && matches!(c.state, CellState::LinkedToThis)
-                                            })
-                                        });
-                                        let targets: Vec<(Uuid, PaletteKind)> =
-                                            rows.iter().map(|r| (r.snapshot_id, *k)).collect();
-                                        bulk_assign(
-                                            !all_on,
-                                            pid,
-                                            targets,
-                                            info.channel.clone(),
-                                            cue_manager,
-                                            palette_manager,
-                                            runtime,
-                                            ui_tx,
-                                        );
-                                    }
-                                }
-                                let snap_hdr = ui
-                                    .add(
-                                        egui::Label::new(
-                                            egui::RichText::new("Snapshot")
-                                                .small()
-                                                .color(theme::label_weak()),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text(
-                                        "Click to assign / clear every checkbox for all snapshots",
-                                    );
-                                if snap_hdr.clicked() {
-                                    let all_on = rows.iter().all(|r| {
-                                        r.cells
-                                            .iter()
-                                            .all(|c| matches!(c.state, CellState::LinkedToThis))
-                                    });
-                                    let targets: Vec<(Uuid, PaletteKind)> = rows
-                                        .iter()
-                                        .flat_map(|r| {
-                                            info.kinds.iter().map(move |k| (r.snapshot_id, *k))
-                                        })
-                                        .collect();
-                                    bulk_assign(
-                                        !all_on,
-                                        pid,
-                                        targets,
-                                        info.channel.clone(),
-                                        cue_manager,
-                                        palette_manager,
-                                        runtime,
-                                        ui_tx,
-                                    );
-                                }
-                                ui.end_row();
-
                                 // One row per snapshot; `cells` is built 1:1 from
                                 // `info.kinds` (see read_membership_rows).
                                 for row in &rows {

@@ -471,7 +471,40 @@ pub fn draw_snapshots_tab(
                             }
                         }
 
-                        ui.horizontal(|ui| {
+                        // Fetch the selected snapshot's kind AND the count of
+                        // cues that recall it with a scope override (which mask
+                        // snapshot scope edits) in one read.
+                        let selected_info: Option<(SnapshotKind, usize)> = snap_state
+                            .selected_snapshot_id
+                            .and_then(|id| {
+                                cue_manager.try_read().ok().and_then(|mgr| {
+                                    mgr.snapshots.get(&id).map(|s| {
+                                        (s.kind, mgr.cues_with_scope_override_for(id).len())
+                                    })
+                                })
+                            });
+                        let selected_kind: Option<SnapshotKind> =
+                            selected_info.map(|(kind, _)| kind);
+                        let override_cue_count: usize =
+                            selected_info.map(|(_, n)| n).unwrap_or(0);
+                        // Re-capture converts the snapshot when the "Apply
+                        // scope" radio differs from its stored kind.
+                        let kind_change: Option<(SnapshotKind, SnapshotKind)> = selected_kind
+                            .filter(|k| *k != snap_state.pending_kind)
+                            .map(|k| (k, snap_state.pending_kind));
+                        // Converting to On save with nothing in scope would
+                        // store an empty snapshot — block it.
+                        let recapture_blocked = matches!(
+                            kind_change,
+                            Some((_, SnapshotKind::ApplyOnSave))
+                        ) && snap_state.scope_editor.selection_count() == 0;
+                        let has_selection = snap_state.selected_snapshot_id.is_some();
+
+                        // Name row: Capture Now (new snapshot) and Re-capture
+                        // (overwrite the selected one) side by side. Returns
+                        // Re-capture's left edge so the export buttons on the
+                        // next row can line up under it.
+                        let recapture_x = ui.horizontal(|ui| {
                             theme::row_label(ui, "Name:", theme::label_color());
                             let name_resp = theme::padded_text_edit_sized(
                                 ui,
@@ -524,45 +557,34 @@ pub fn draw_snapshots_tab(
                                     ui_tx,
                                 );
                             }
-                        });
 
-                        // Recall / Re-capture / Delete buttons.
-                        // The "Recall (no scope)" button is only meaningful
-                        // for ApplyOnRecall snapshots — ApplyOnSave snapshots
-                        // already filtered at capture time, so the stored
-                        // data IS the scope and there's nothing extra to
-                        // recall. The button is greyed out (with a tooltip)
-                        // when the selected snapshot is ApplyOnSave.
-                        // Fetch the selected snapshot's kind AND the count of
-                        // cues that recall it with a scope override (which mask
-                        // snapshot scope edits) in one read.
-                        let selected_info: Option<(SnapshotKind, usize)> = snap_state
-                            .selected_snapshot_id
-                            .and_then(|id| {
-                                cue_manager.try_read().ok().and_then(|mgr| {
-                                    mgr.snapshots.get(&id).map(|s| {
-                                        (s.kind, mgr.cues_with_scope_override_for(id).len())
-                                    })
-                                })
-                            });
-                        let selected_kind: Option<SnapshotKind> =
-                            selected_info.map(|(kind, _)| kind);
-                        let override_cue_count: usize =
-                            selected_info.map(|(_, n)| n).unwrap_or(0);
-                        // Re-capture converts the snapshot when the "Apply
-                        // scope" radio differs from its stored kind.
-                        let kind_change: Option<(SnapshotKind, SnapshotKind)> = selected_kind
-                            .filter(|k| *k != snap_state.pending_kind)
-                            .map(|k| (k, snap_state.pending_kind));
-                        // Converting to On save with nothing in scope would
-                        // store an empty snapshot — block it.
-                        let recapture_blocked = matches!(
-                            kind_change,
-                            Some((_, SnapshotKind::ApplyOnSave))
-                        ) && snap_state.scope_editor.selection_count() == 0;
+                            let recapture_x = ui.cursor().min.x;
+                            if theme::row_long_press_button_hover(
+                                ui,
+                                "Re-capture",
+                                theme::ACCENT_BLUE,
+                                85.0,
+                                has_selection && is_connected && !recapture_blocked,
+                                theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
+                            ) {
+                                recapture_snapshot(snap_state, console_state, cue_manager, dirty_tracker, runtime, ui_tx);
+                            }
+                            recapture_x
+                        })
+                        .inner;
+
+                        // Two columns under the Name row. Left: Recall / Recall full /
+                        // Delete, then Undo + pacing. Right: the cueing-system export
+                        // buttons (QLab or Go.dot) stacked under Re-capture.
+                        // The "Recall full" button is only meaningful for ApplyOnRecall
+                        // snapshots — ApplyOnSave snapshots already filtered at capture
+                        // time, so the stored data IS the scope and there's nothing extra
+                        // to recall. The button is greyed out (with a tooltip) when the
+                        // selected snapshot is ApplyOnSave.
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let has_selection = snap_state.selected_snapshot_id.is_some();
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
                             let engine_ready = snapshot_engine.is_some() && is_connected;
 
                             if theme::row_action_button(
@@ -614,16 +636,6 @@ pub fn draw_snapshots_tab(
                                 );
                             }
 
-                            if theme::row_long_press_button_hover(
-                                ui,
-                                "Re-capture",
-                                theme::ACCENT_BLUE,
-                                85.0,
-                                has_selection && is_connected && !recapture_blocked,
-                                theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
-                            ) {
-                                recapture_snapshot(snap_state, console_state, cue_manager, dirty_tracker, runtime, ui_tx);
-                            }
                             if theme::row_long_press_button(
                                 ui,
                                 "Delete",
@@ -647,50 +659,11 @@ pub fn draw_snapshots_tab(
                                     snap_state.status_message = Some("Snapshot deleted".into());
                                 }
                             }
-                        });
+                                });
 
-                        // Say what Re-capture will do to the snapshot's kind.
-                        if let Some((_, to)) = kind_change {
-                            let msg = match (to, recapture_blocked) {
-                                (SnapshotKind::ApplyOnSave, true) => {
-                                    "Select scope parameters to convert this snapshot to 'On save'."
-                                }
-                                (SnapshotKind::ApplyOnSave, false) => {
-                                    "⚠ Re-capture will convert this snapshot to 'On save': \
-                                     parameters outside the scope are discarded"
-                                }
-                                (SnapshotKind::ApplyOnRecall, _) => {
-                                    "Re-capture will convert this snapshot to 'On recall' \
-                                     (captures the whole console state)"
-                                }
-                            };
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new(msg)
-                                    .color(theme::ACCENT_AMBER)
-                                    .small(),
-                            );
-                        }
-
-                        // Warn when cues recall this snapshot with a scope
-                        // override — editing the snapshot's scope won't change
-                        // what those cues recall (the override wins).
-                        if override_cue_count > 0 {
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "⚠ {override_cue_count} cue(s) recall this snapshot with a \
-                                     scope override — snapshot scope edits won't affect them"
-                                ))
-                                .small()
-                                .color(theme::ACCENT_AMBER),
-                            )
-                            .on_hover_text(help(HelpKey::ScopeOverrideMasksEdit));
-                        }
-
-                        // ── Undo + pacing ──
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
+                                // ── Undo + pacing ──
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
                             let engine_ready = snapshot_engine.is_some() && is_connected;
                             let has_undo = snapshot_engine.as_ref().map(|e| e.has_undo()).unwrap_or(false);
                             let undo_label = snapshot_engine
@@ -737,113 +710,71 @@ pub fn draw_snapshots_tab(
                                 .small()
                                 .color(theme::label_weak()),
                             );
-                        });
-
-                        // ── Phase D: QLab export buttons ──
-                        // Two flavours mirroring WFS-DIY's snapshot exports:
-                        //
-                        // - "Create Trigger Cue in QLab" — single network cue
-                        //   whose customString is /snapshot/recall <name>.
-                        //   Best for large snapshots: QLab fires one cue, the
-                        //   daemon does the heavy lifting via Phase E listener.
-                        //
-                        // - "Export to QLab" — one network cue per stored
-                        //   parameter, all in a group. QLab holds the data
-                        //   and fires each cue directly to the console. Best
-                        //   for small snapshots where the operator wants the
-                        //   cues visible inside QLab itself.
-                        //
-                        // Under Go.dot the same row holds Go.dot's two
-                        // captures instead (see `draw_godot_export_buttons`).
-                        ui.add_space(2.0);
-                        if cueing.system == CueingSystem::GoDot {
-                            // Wrapped: three controls are wider than QLab's two.
-                            ui.horizontal_wrapped(|ui| {
-                                let has_selection = snap_state.selected_snapshot_id.is_some();
-                                draw_godot_export_buttons(
-                                    ui,
-                                    snap_state,
-                                    console_state,
-                                    cue_manager,
-                                    palette_manager,
-                                    cueing,
-                                    has_selection,
-                                    runtime,
-                                    ui_tx,
-                                );
+                                });
                             });
-                        } else {
-                        ui.horizontal(|ui| {
-                            let has_selection = snap_state.selected_snapshot_id.is_some();
-                            let qlab_ip = cueing.qlab_ip;
-                            let qlab_port = cueing.qlab_port;
-                            let qlab_patch_app = cueing.qlab_patch_app;
-                            let qlab_patch_console = cueing.qlab_patch_console;
-                            let qlab_ip_owned = qlab_ip.to_string();
-                            let qlab_port_local = qlab_port;
 
-                            // Kept as explicit scoped buttons (not row_action_button)
-                            // because we need each Response for its tooltip.
-                            let trigger_resp = ui
-                                .scope(|ui| {
-                                    ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
-                                    ui.add_enabled(
-                                        has_selection,
-                                        theme::action_button(
-                                            "QLab trigger cue",
-                                            theme::ACCENT_BLUE,
-                                            egui::Vec2::new(140.0, theme::ROW_H),
-                                        ),
-                                    )
-                                })
-                                .inner
-                                .on_hover_text(
-                                    help(HelpKey::SnapshotQlabCreateTrigger)
-                                        .replace("{target}", &format!("{qlab_ip}:{qlab_port}")),
-                                );
-                            if trigger_resp.clicked() {
-                                qlab_create_trigger_cue(
-                                    snap_state,
-                                    cue_manager,
-                                    qlab_ip_owned.clone(),
-                                    qlab_port_local,
-                                    qlab_patch_app,
-                                    runtime,
-                                    ui_tx,
-                                );
+                            // ── Phase D: cueing-system export buttons ──
+                            // A column starting under Re-capture, pulled left if the
+                            // card is too narrow for it there (never over the left
+                            // column).
+                            let col_w = if cueing.system == CueingSystem::GoDot { 170.0 } else { 140.0 };
+                            let col_x = recapture_x.min(ui.max_rect().right() - col_w);
+                            let gap = col_x - ui.cursor().min.x;
+                            if gap > 0.0 {
+                                ui.add_space(gap);
                             }
-
-                            let export_resp = ui
-                                .scope(|ui| {
-                                    ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
-                                    ui.add_enabled(
-                                        has_selection,
-                                        theme::action_button(
-                                            "QLab export",
-                                            theme::ACCENT_BLUE,
-                                            egui::Vec2::new(110.0, theme::ROW_H),
-                                        ),
-                                    )
-                                })
-                                .inner
-                                .on_hover_text(
-                                    help(HelpKey::SnapshotQlabExportFull)
-                                        .replace("{target}", &format!("{qlab_ip}:{qlab_port}")),
-                                );
-                            if export_resp.clicked() {
-                                qlab_export_full_snapshot(
-                                    snap_state,
-                                    console_state,
-                                    cue_manager,
-                                    palette_manager,
-                                    qlab_ip_owned,
-                                    qlab_port_local,
-                                    qlab_patch_console,
-                                    runtime,
-                                    ui_tx,
-                                );
-                            }
+                            ui.vertical(|ui| {
+                                if cueing.system == CueingSystem::GoDot {
+                                    draw_godot_export_buttons(
+                                        ui, snap_state, console_state, cue_manager, palette_manager,
+                                        cueing, has_selection, runtime, ui_tx,
+                                    );
+                                } else {
+                                    draw_qlab_export_buttons(
+                                        ui, snap_state, console_state, cue_manager, palette_manager,
+                                        cueing, has_selection, runtime, ui_tx,
+                                    );
+                                }
+                            });
                         });
+
+                        // Say what Re-capture will do to the snapshot's kind.
+                        if let Some((_, to)) = kind_change {
+                            let msg = match (to, recapture_blocked) {
+                                (SnapshotKind::ApplyOnSave, true) => {
+                                    "Select scope parameters to convert this snapshot to 'On save'."
+                                }
+                                (SnapshotKind::ApplyOnSave, false) => {
+                                    "⚠ Re-capture will convert this snapshot to 'On save': \
+                                     parameters outside the scope are discarded"
+                                }
+                                (SnapshotKind::ApplyOnRecall, _) => {
+                                    "Re-capture will convert this snapshot to 'On recall' \
+                                     (captures the whole console state)"
+                                }
+                            };
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .color(theme::ACCENT_AMBER)
+                                    .small(),
+                            );
+                        }
+
+                        // Warn when cues recall this snapshot with a scope
+                        // override — editing the snapshot's scope won't change
+                        // what those cues recall (the override wins).
+                        if override_cue_count > 0 {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "⚠ {override_cue_count} cue(s) recall this snapshot with a \
+                                     scope override — snapshot scope edits won't affect them"
+                                ))
+                                .small()
+                                .color(theme::ACCENT_AMBER),
+                            )
+                            .on_hover_text(help(HelpKey::ScopeOverrideMasksEdit));
                         }
 
                         // Scope hint — rendered just above the list (the last
@@ -2073,6 +2004,13 @@ fn sorted_snapshot_list(mgr: &CueManager) -> Vec<(Uuid, String)> {
 /// first). The list then scrolls to keep the selected snapshot in view.
 fn draw_snapshot_sort_row(ui: &mut egui::Ui, snap_state: &mut SnapshotsTabState) {
     ui.horizontal(|ui| {
+        // Give the row the sort buttons' height before adding the label, so
+        // the label is centred on their text rather than on the default
+        // (shorter) row height, which left it riding high.
+        let button_h = (ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y)
+            .max(ui.spacing().interact_size.y);
+        ui.set_min_height(button_h);
         ui.label(egui::RichText::new("Sort:").color(theme::label_weak()));
         for (key, label) in [
             (SnapshotSortKey::Name, "Name"),
@@ -3065,6 +3003,86 @@ fn qlab_create_trigger_cue(
     });
 
     snap_state.status_message = Some("Creating QLab trigger cue...".into());
+}
+
+/// The QLab half of the export row (Phase D), two flavours mirroring
+/// WFS-DIY's snapshot exports:
+///
+/// - "QLab trigger cue" — a single network cue whose customString is
+///   `/snapshot/recall <name>`. Best for large snapshots: QLab fires one cue
+///   and the app does the heavy lifting via the Phase E listener.
+/// - "QLab export" — one network cue per stored parameter, all in a group.
+///   QLab holds the data and fires each cue directly to the console. Best for
+///   small snapshots where the operator wants the cues visible inside QLab.
+#[allow(clippy::too_many_arguments)]
+fn draw_qlab_export_buttons(
+    ui: &mut egui::Ui,
+    snap_state: &mut SnapshotsTabState,
+    console_state: &Arc<RwLock<ConsoleState>>,
+    cue_manager: &Arc<RwLock<CueManager>>,
+    palette_manager: &Arc<RwLock<PaletteManager>>,
+    cueing: &CueingTarget<'_>,
+    has_selection: bool,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+) {
+    let target = format!("{}:{}", cueing.qlab_ip, cueing.qlab_port);
+
+    // Kept as explicit scoped buttons (not row_action_button) because we need
+    // each Response for its tooltip.
+    let trigger_resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
+            ui.add_enabled(
+                has_selection,
+                theme::action_button(
+                    "QLab trigger cue",
+                    theme::ACCENT_BLUE,
+                    egui::Vec2::new(140.0, theme::ROW_H),
+                ),
+            )
+        })
+        .inner
+        .on_hover_text(help(HelpKey::SnapshotQlabCreateTrigger).replace("{target}", &target));
+    if trigger_resp.clicked() {
+        qlab_create_trigger_cue(
+            snap_state,
+            cue_manager,
+            cueing.qlab_ip.to_string(),
+            cueing.qlab_port,
+            cueing.qlab_patch_app,
+            runtime,
+            ui_tx,
+        );
+    }
+
+    let export_resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
+            ui.add_enabled(
+                has_selection,
+                theme::action_button(
+                    "QLab export",
+                    theme::ACCENT_BLUE,
+                    egui::Vec2::new(110.0, theme::ROW_H),
+                ),
+            )
+        })
+        .inner
+        .on_hover_text(help(HelpKey::SnapshotQlabExportFull).replace("{target}", &target));
+    if export_resp.clicked() {
+        qlab_export_full_snapshot(
+            snap_state,
+            console_state,
+            cue_manager,
+            palette_manager,
+            cueing.qlab_ip.to_string(),
+            cueing.qlab_port,
+            cueing.qlab_patch_console,
+            runtime,
+            ui_tx,
+        );
+    }
 }
 
 /// The Go.dot half of the export row: "Go.dot recall cue" (with its
