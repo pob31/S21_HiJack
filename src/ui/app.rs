@@ -2346,7 +2346,7 @@ impl HiJackApp {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(text).color(colour));
-                        if failed && ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                        if failed && ui.small_button("×").on_hover_text("Dismiss").clicked() {
                             dismiss = true;
                         }
                     });

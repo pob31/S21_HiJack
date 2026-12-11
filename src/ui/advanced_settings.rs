@@ -453,7 +453,7 @@ fn draw_external_triggers_settings(
         ui.horizontal(|ui| {
             ui.label(format!("{}  →  {}:{}", t.name, t.host, t.port));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("×").clicked() {
                     delete_target = Some(t.id);
                 }
             });
@@ -527,7 +527,7 @@ fn draw_external_triggers_settings(
             ui.horizontal(|ui| {
                 ui.label(&t.name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         delete_tmpl = Some(t.id);
                     }
                 });

@@ -270,7 +270,7 @@ fn draw_port_rows(
         // Shown while configured, so an unplugged port can be cleared too.
         if configured.is_some()
             && ui
-                .small_button("✕")
+                .small_button("×")
                 .on_hover_text(help(HelpKey::SidecarMidiDisconnect))
                 .clicked()
         {
