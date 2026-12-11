@@ -42,6 +42,43 @@ const LIST_MIN_HEIGHT: f32 = 120.0;
 const TRIGGERS_KEEP_FOR_CUE_LIST: f32 = 300.0;
 /// The trigger rows never shrink below this: one OSC row and its test result.
 const TRIGGER_ROWS_MIN_HEIGHT: f32 = 150.0;
+/// Space the snapshot actions' left column keeps clear before the export
+/// column (QLab / Go.dot buttons).
+const EXPORT_COLUMN_GAP: f32 = 8.0;
+
+/// `text` as it fits in `max_w` points of `font`: whole, or cut short with
+/// "…" (keeping a closing quote, as in `Undo 'Long name…'`). Never shorter
+/// than a few characters, so a very narrow card still says what it is.
+fn fit_text(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
+    let width = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let (body, suffix) = match text.strip_suffix('\'') {
+        Some(body) => (body, "…'"),
+        None => (text, "…"),
+    };
+    let chars: Vec<char> = body.chars().collect();
+    let mut keep = chars.len();
+    while keep > 6 {
+        keep -= 1;
+        let candidate: String = chars[..keep]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+            + suffix;
+        if width(&candidate) <= max_w {
+            return candidate;
+        }
+    }
+    chars[..keep.min(chars.len())].iter().collect::<String>() + suffix
+}
 
 /// State for the Snapshots tab.
 pub struct SnapshotsTabState {
@@ -595,6 +632,13 @@ pub fn draw_snapshots_tab(
                         // to recall. The button is greyed out (with a tooltip) when the
                         // selected snapshot is ApplyOnSave.
                         ui.add_space(4.0);
+                        // The export column starts under Re-capture, pulled left
+                        // if the card is too narrow for it there. Worked out
+                        // first so the left column can keep out of its way: a
+                        // long Undo label used to push past it and squeeze the
+                        // column to one letter per line.
+                        let col_w = if cueing.system == CueingSystem::GoDot { 170.0 } else { 140.0 };
+                        let col_x = recapture_x.min(ui.max_rect().right() - col_w);
                         ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
@@ -684,13 +728,27 @@ pub fn draw_snapshots_tab(
                                 .and_then(|e| e.undo_label())
                                 .unwrap_or_else(|| "Undo".to_string());
 
+                            // Room before the export column, less a gap and the
+                            // button's padding: a longer label is shortened, and
+                            // the hover gives it in full.
+                            let undo_room = col_x - ui.cursor().min.x - EXPORT_COLUMN_GAP - 24.0;
+                            let font_id = egui::TextStyle::Button.resolve(ui.style());
+                            let shown_label = fit_text(ui, &undo_label, &font_id, undo_room);
+                            let undo_hover = if shown_label == undo_label {
+                                theme::long_press_hover(help(HelpKey::SnapshotUndo))
+                            } else {
+                                format!(
+                                    "{undo_label}\n\n{}",
+                                    theme::long_press_hover(help(HelpKey::SnapshotUndo))
+                                )
+                            };
                             if theme::row_long_press_button_hover(
                                 ui,
-                                &undo_label,
+                                &shown_label,
                                 theme::ACCENT_AMBER,
                                 160.0,
                                 has_undo && engine_ready,
-                                theme::long_press_hover(help(HelpKey::SnapshotUndo)),
+                                undo_hover,
                             ) {
                                 if let Some(engine) = snapshot_engine.clone() {
                                     let tx = ui_tx.clone();
@@ -706,32 +764,39 @@ pub fn draw_snapshots_tab(
                                 }
                             }
 
-                            ui.add_space(16.0);
                             // Pacing now lives in Setup → Advanced…
                             // (single shared setting that also paces
                             // macro OSC sends). Surface the live value
                             // here so operators who used to tune it
-                            // from this tab can still see it.
+                            // from this tab can still see it — when it
+                            // fits before the export column.
                             let pace = snapshot_engine
                                 .as_ref()
                                 .map(|e| e.pace_us())
                                 .unwrap_or(0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Pacing: {pace} μs (Setup → Advanced…)"
-                                ))
-                                .small()
-                                .color(theme::label_weak()),
-                            );
+                            let pacing = format!("Pacing: {pace} μs (Setup → Advanced…)");
+                            let small = egui::TextStyle::Small.resolve(ui.style());
+                            let pacing_w = ui
+                                .painter()
+                                .layout_no_wrap(pacing.clone(), small, egui::Color32::WHITE)
+                                .size()
+                                .x;
+                            let pacing_room =
+                                col_x - ui.cursor().min.x - 16.0 - EXPORT_COLUMN_GAP;
+                            if pacing_w <= pacing_room {
+                                ui.add_space(16.0);
+                                ui.label(
+                                    egui::RichText::new(pacing)
+                                        .small()
+                                        .color(theme::label_weak()),
+                                );
+                            }
                                 });
                             });
 
                             // ── Phase D: cueing-system export buttons ──
-                            // A column starting under Re-capture, pulled left if the
-                            // card is too narrow for it there (never over the left
-                            // column).
-                            let col_w = if cueing.system == CueingSystem::GoDot { 170.0 } else { 140.0 };
-                            let col_x = recapture_x.min(ui.max_rect().right() - col_w);
+                            // The column at `col_x` (see above), never over the
+                            // left column.
                             let gap = col_x - ui.cursor().min.x;
                             if gap > 0.0 {
                                 ui.add_space(gap);
