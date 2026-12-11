@@ -29,6 +29,7 @@ use crate::model::operating_mode::OperatingMode;
 use crate::model::osc_log::OscLog;
 use crate::model::pan_link::PanLinkBindings;
 use crate::model::parameter::PROTOCOL_COVERAGE;
+use crate::model::parameter_safe::{ParameterSafe, SharedParameterSafe};
 use crate::model::recall_progress::ProgressBars;
 use crate::model::recall_scope::ConsoleRecallConfig;
 use crate::model::state::{ConnectionHealth, ConsoleState};
@@ -804,6 +805,7 @@ pub fn draw_setup_tab(
     auto_update_on_recall: &Arc<AtomicBool>,
     sync_direction: &SharedSyncDirection,
     console_recall: &ConsoleRecallConfig,
+    parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
     last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
@@ -917,7 +919,7 @@ pub fn draw_setup_tab(
                                 start_connection(
                                     setup, state, cue_manager, macro_manager, monitor_manager,
                                     palette_manager, gang_manager, pan_link_bindings, offline_mode,
-                                    auto_update_on_recall, sync_direction, dirty_tracker,
+                                    auto_update_on_recall, sync_direction, parameter_safe, dirty_tracker,
                                     last_received,
                                     pending_engines,
                                     trigger_dispatcher,
@@ -1640,6 +1642,7 @@ pub fn draw_setup_tab(
                                     auto_update_on_recall.load(Ordering::Relaxed),
                                     sync_direction.get(),
                                     console_recall.clone(),
+                                    (*parameter_safe.get()).clone(),
                                     runtime, ui_tx,
                                 );
                             }
@@ -1684,6 +1687,7 @@ pub fn draw_setup_tab(
                                     auto_update_on_recall.load(Ordering::Relaxed),
                                     sync_direction.get(),
                                     console_recall.clone(),
+                                    (*parameter_safe.get()).clone(),
                                     runtime, ui_tx,
                                 );
                             }
@@ -2258,6 +2262,7 @@ pub(crate) fn start_connection(
     offline_mode: &Arc<AtomicBool>,
     auto_update_on_recall: &Arc<AtomicBool>,
     sync_direction: &SharedSyncDirection,
+    parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
     last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
@@ -2293,6 +2298,7 @@ pub(crate) fn start_connection(
             offline_mode,
             auto_update_on_recall,
             sync_direction,
+            parameter_safe,
             dirty_tracker,
             last_received,
             pending_engines,
@@ -2480,6 +2486,7 @@ pub(crate) fn start_connection(
     let offline = offline_mode.clone();
     let auto_update_flag = auto_update_on_recall.clone();
     let follow_dir = sync_direction.clone();
+    let safe_handle = parameter_safe.clone();
     let dirty = dirty_tracker.clone();
     let last_recv = last_received.clone();
     let conn_flag = connected.clone();
@@ -2633,6 +2640,8 @@ pub(crate) fn start_connection(
         snapshot_engine.set_auto_update_flag(auto_update_flag.clone());
         // Per-show sync direction: gates App→Console GP OSC fires on recall.
         snapshot_engine.set_sync_direction(follow_dir.clone());
+        // The show's safe: parameters no recall may send.
+        snapshot_engine.set_parameter_safe(safe_handle.clone());
         // Share the console-load suppression window so a fire tells the
         // connection loop to skip gang/pan propagation of the desk's flood.
         snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
@@ -3170,6 +3179,7 @@ pub(crate) fn start_pad_connection(
     offline_mode: &Arc<AtomicBool>,
     auto_update_on_recall: &Arc<AtomicBool>,
     sync_direction: &SharedSyncDirection,
+    parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
     last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
@@ -3263,6 +3273,7 @@ pub(crate) fn start_pad_connection(
     let offline = offline_mode.clone();
     let auto_update_flag = auto_update_on_recall.clone();
     let follow_dir = sync_direction.clone();
+    let safe_handle = parameter_safe.clone();
     let dirty = dirty_tracker.clone();
     let last_recv = last_received.clone();
     let conn_flag = connected.clone();
@@ -3411,6 +3422,8 @@ pub(crate) fn start_pad_connection(
         snapshot_engine.set_auto_update_flag(auto_update_flag.clone());
         // Console-memory fire is GP-only; on this surface it warns instead.
         snapshot_engine.set_sync_direction(follow_dir.clone());
+        // The show's safe: parameters no recall may send.
+        snapshot_engine.set_parameter_safe(safe_handle.clone());
         snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
         snapshot_engine.set_automation_override(automation_override.clone());
         // Cue triggers (QLab / LiveProfessor / MIDI) are dialect-independent.
@@ -3546,6 +3559,7 @@ pub(crate) async fn build_show_file(
     sidecar_config: &Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
     connection: ConnectionSettings,
     console_recall: ConsoleRecallConfig,
+    parameter_safe: ParameterSafe,
 ) -> ShowFile {
     let console_config = state.read().await.config.clone();
     let (scope_templates, snapshots, cue_list, osc_targets, trigger_templates) = {
@@ -3597,6 +3611,7 @@ pub(crate) async fn build_show_file(
         monitor_clients,
         gang_groups,
         console_recall,
+        parameter_safe,
         pan_link,
         stream_deck,
         osc_targets,
@@ -3630,7 +3645,7 @@ async fn apply_show(
     show: ShowFile,
     t: &ShowTargets,
     take_console_config: bool,
-) -> (ConnectionSettings, ConsoleRecallConfig) {
+) -> (ConnectionSettings, ConsoleRecallConfig, ParameterSafe) {
     let mut mgr = t.cue_manager.write().await;
     mgr.replace_cue_list(show.cue_list);
     mgr.snapshots.clear();
@@ -3718,7 +3733,7 @@ async fn apply_show(
         s.config = show.console_config.clone();
     }
 
-    (show.connection, show.console_recall)
+    (show.connection, show.console_recall, show.parameter_safe)
 }
 
 /// What the show-file toast says. See [`SetupTabState::show_file_toast`].
@@ -3813,7 +3828,7 @@ async fn load_and_apply(
 ) {
     match ShowFile::load(path).await {
         Ok(show) => {
-            let (conn, recall) =
+            let (conn, recall, parameter_safe) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
 
             info!("Show file loaded: {path_str}");
@@ -3845,6 +3860,7 @@ async fn load_and_apply(
                 save_path,
                 conn: Some(Box::new(conn)),
                 recall,
+                parameter_safe,
             });
         }
         Err(e) => {
@@ -3924,6 +3940,7 @@ pub(crate) fn save_show_file(
     auto_update_on_recall: bool,
     sync_direction: SnapshotSyncDirection,
     console_recall: ConsoleRecallConfig,
+    parameter_safe: ParameterSafe,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
@@ -3966,6 +3983,7 @@ pub(crate) fn save_show_file(
             &sc_config,
             conn_settings,
             console_recall,
+            parameter_safe,
         )
         .await;
         let fingerprint = show.edit_fingerprint();
@@ -4381,6 +4399,7 @@ mod tests {
                 &sidecar,
                 conn,
                 ConsoleRecallConfig::default(),
+                ParameterSafe::default(),
             )
             .await
             .edit_fingerprint()

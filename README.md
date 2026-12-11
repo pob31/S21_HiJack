@@ -27,8 +27,11 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 ### Scope Editor & Recall Safes
 - Per-cell parameter scope editor with channel × parameter matrix, grouped by signal-flow section
 - "Select modified" + auto-preselect — the dirty tracker watches every parameter that changes since the last recall so you can snapshot exactly what you've been touching
+- **Right-click a cell** to edit, right there, the value the selected snapshot stores for it (`-3.5 dB`, `-inf`, `2.5k`, `L30`, `5 ms`, on/off), and to put the cell in or out of the scope. Edits are staged and marked in the grid; OK saves them to the snapshot, Cancel drops them. With no snapshot selected the same editor sends the value to the console. Right-click a pre-wait or fade cell to type its seconds
+- Cancel, or closing the window, asks before losing changes: discard, save and close, or stay
+- **Safe** tab: a show-wide matrix, same channel × parameter grid, of parameters that no recall sends, whatever a snapshot's scope says — snapshot recalls, cue GO, triggers and Recall full all leave them alone. Saving still stores them. For values that are wrong for now (sends to redo, groups moved to another slot) while the rest of the show keeps recalling. An ON/OFF switch (also on the Snapshots tab) compares a recall with and without the safes; the tab and the switch turn red while safes are stored
 - Visual recall scope and per-channel recall safes that mirror the console's surface (visualization aid; the console doesn't expose these over OSC)
-- Both round-trip in the show file
+- All of these round-trip in the show file
 
 ### Macros
 - Record a sequence of console parameter changes in learn mode

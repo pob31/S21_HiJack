@@ -104,6 +104,15 @@ pub struct SnapshotsTabState {
     /// (`Ok` = what went out, `Err` = why nothing did), keyed by row id.
     pub trigger_test_pending: Option<Uuid>,
     pub trigger_test_result: Option<(Uuid, Result<String, String>)>,
+    /// Whether the form differs from the selected cue, as of the last frame
+    /// the two could be compared (the cue manager was readable). Read by the
+    /// Cue List, which is drawn after the form, to decide whether a click
+    /// away from the cue has to ask first.
+    cue_edit_dirty: bool,
+    /// A Cue List click that would drop the form's unsaved edits, held while
+    /// the "discard / keep editing" question is up: the selection the click
+    /// asked for (`Some(None)` = deselect).
+    pub pending_cue_selection: Option<Option<Uuid>>,
 
     // Snapshot management
     pub new_snapshot_name: String,
@@ -192,6 +201,8 @@ impl Default for SnapshotsTabState {
             editing_triggers: Vec::new(),
             trigger_test_pending: None,
             trigger_test_result: None,
+            cue_edit_dirty: false,
+            pending_cue_selection: None,
             new_snapshot_name: String::new(),
             selected_snapshot_id: None,
             name_field_snapshot: None,
@@ -309,6 +320,165 @@ fn try_open_scope_editor(
     true
 }
 
+/// The SAFE switch under "Edit Scope…": shows whether the show's safe is
+/// holding parameters back from recalls, and switches it on or off. Disabled
+/// while nothing is safed (the matrix is edited in the scope window's Safe
+/// tab).
+fn draw_safe_switch(ui: &mut egui::Ui, editor: &mut ScopeEditorState) {
+    const WIDTH: f32 = 64.0;
+    let stored = editor.safe_count() > 0;
+    let on = editor.safe().enabled;
+    if !stored {
+        theme::row_action_button(
+            ui,
+            "SAFE",
+            theme::btn_neutral(),
+            WIDTH,
+            false,
+            help(HelpKey::SnapshotSafeEmpty),
+        );
+        return;
+    }
+    let fill = if on {
+        theme::SAFE_ACTIVE
+    } else {
+        theme::SAFE_OFF_ACTIVE
+    };
+    let mut text = egui::RichText::new("SAFE")
+        .color(theme::on_fill_text(fill))
+        .strong();
+    if !on {
+        text = text.strikethrough();
+    }
+    let clicked = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
+            ui.add(
+                egui::Button::new(text)
+                    .fill(fill)
+                    .min_size(egui::Vec2::new(WIDTH, theme::ROW_H))
+                    .corner_radius(6.0),
+            )
+            .on_hover_text(format!(
+                "{}\n\n{} safed, {}.",
+                help(HelpKey::SnapshotSafeToggle),
+                editor.safe_count(),
+                if on { "safe ON" } else { "safe OFF" },
+            ))
+            .clicked()
+        })
+        .inner;
+    if clicked {
+        editor.set_safe_enabled(!on);
+    }
+}
+
+/// The "discard / keep editing" question, raised when a Cue List click would
+/// drop the Cue Editor's unsaved edits (selecting another cue, or deselecting
+/// this one). Drawn over the cue column. Esc or a click outside it means keep
+/// editing.
+fn draw_cue_discard_prompt(
+    ctx: &egui::Context,
+    snap_state: &mut SnapshotsTabState,
+    cue_manager: &Arc<RwLock<CueManager>>,
+    cue_column: egui::Rect,
+) {
+    let Some(target) = snap_state.pending_cue_selection else {
+        return;
+    };
+    #[derive(PartialEq)]
+    enum Choice {
+        Waiting,
+        Discard,
+        Keep,
+    }
+    let mut choice = Choice::Waiting;
+    // The cue as stored (the form may hold a half-typed number or name).
+    let cue_label = cue_manager
+        .try_read()
+        .ok()
+        .and_then(|mgr| {
+            let id = snap_state.selected_cue_id?;
+            let cue = mgr.cue_list.cues.iter().find(|c| c.id == id)?;
+            Some(if cue.name.trim().is_empty() {
+                format!("Cue {}", cue.cue_number)
+            } else {
+                format!("Cue {} '{}'", cue.cue_number, cue.name)
+            })
+        })
+        .unwrap_or_else(|| "The selected cue".into());
+
+    // Centred on the cue column instead of the window, and no wider than it.
+    let id = egui::Id::new("cue_discard_prompt_modal");
+    let offset = if cue_column.is_positive() {
+        cue_column.center() - ctx.content_rect().center()
+    } else {
+        egui::Vec2::ZERO
+    };
+    let width = if cue_column.is_positive() {
+        (cue_column.width() - 48.0).clamp(280.0, 440.0)
+    } else {
+        440.0
+    };
+    let modal = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, offset))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                egui::RichText::new("Discard the cue changes?")
+                    .strong()
+                    .size(theme::FONT_SIZE_SECTION)
+                    .color(theme::ACCENT_AMBER),
+            );
+            ui.add_space(6.0);
+            ui.label(format!(
+                "{cue_label} has changes that haven't been saved. {} loses them.",
+                if target.is_some() {
+                    "Selecting another cue"
+                } else {
+                    "Deselecting it"
+                }
+            ));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::action_button(
+                        "Discard changes",
+                        theme::ACCENT_RED,
+                        egui::Vec2::new(150.0, 28.0),
+                    ))
+                    .on_hover_text(help(HelpKey::CueDiscardChanges))
+                    .clicked()
+                {
+                    choice = Choice::Discard;
+                }
+                if ui
+                    .add(theme::action_button(
+                        "Keep editing",
+                        theme::btn_neutral(),
+                        egui::Vec2::new(120.0, 28.0),
+                    ))
+                    .clicked()
+                {
+                    choice = Choice::Keep;
+                }
+            });
+        });
+    if choice == Choice::Waiting && modal.should_close() {
+        choice = Choice::Keep;
+    }
+    match choice {
+        Choice::Waiting => {}
+        Choice::Keep => snap_state.pending_cue_selection = None,
+        Choice::Discard => {
+            // The form reloads from the new selection (or blanks) next frame.
+            snap_state.pending_cue_selection = None;
+            snap_state.cue_edit_dirty = false;
+            snap_state.selected_cue_id = target;
+        }
+    }
+}
+
 /// Draw the Snapshots tab.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_snapshots_tab(
@@ -384,7 +554,10 @@ pub fn draw_snapshots_tab(
     // Three-column layout. Each column scrolls independently; lists inside
     // cards have their own bounded ScrollArea so trailing buttons never get
     // pushed off-screen by a long list.
+    // Where the cue column is, for the "discard / keep editing" question.
+    let mut cue_column_rect = egui::Rect::NOTHING;
     ui.columns(3, |cols| {
+        cue_column_rect = cols[2].max_rect();
         // ── Column 1: Scope + Palettes ──
         egui::ScrollArea::vertical()
             .id_salt("snapshot_col1_scroll")
@@ -443,16 +616,26 @@ pub fn draw_snapshots_tab(
                             // by the next capture), seeded from the selected
                             // snapshot's scope when one is selected — so you can
                             // tweak that snapshot's scope — otherwise from the
-                            // current working scope. OK never writes to a
-                            // snapshot; apply it deliberately via the editor's
-                            // "Apply Scope to Snapshot" button or by recapturing.
+                            // current working scope. OK never writes that
+                            // scope to a snapshot; apply it deliberately via
+                            // the editor's "Apply Scope to Snapshot" button or
+                            // by recapturing. (OK does save cell values edited
+                            // with a right-click in the editor.)
+                            // Not while the window is open: it keeps its
+                            // session (and what Cancel goes back to) until
+                            // it is closed.
+                            let scope_open = snap_state.scope_editor.window_open;
                             if theme::row_action_button(
                                 ui,
                                 "Edit Scope…",
                                 theme::ACCENT_BLUE,
                                 110.0,
-                                true,
-                                help(HelpKey::SnapshotEditScope),
+                                !scope_open,
+                                if scope_open {
+                                    help(HelpKey::ScopeEditOpen)
+                                } else {
+                                    help(HelpKey::SnapshotEditScope)
+                                },
                             ) && !try_open_scope_editor(
                                 snap_state,
                                 cue_manager,
@@ -485,15 +668,24 @@ pub fn draw_snapshots_tab(
                         // visible.
                         let scope_count = snap_state.scope_editor.selection_count();
                         let scope_channels = snap_state.scope_editor.channel_paths.len();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{scope_count} parameter{} selected across {scope_channels} channel{}",
-                                if scope_count == 1 { "" } else { "s" },
-                                if scope_channels == 1 { "" } else { "s" },
-                            ))
-                            .color(theme::label_weak())
-                            .small(),
-                        );
+                        ui.horizontal(|ui| {
+                            // The show's safe, right under "Edit Scope…": red
+                            // while it holds parameters back from recalls, and
+                            // the switch to compare a recall with and without
+                            // it. Here rather than on the row above, which has
+                            // no room left in a 1280 px window. Fixed width in
+                            // every state so the line never shifts.
+                            draw_safe_switch(ui, &mut snap_state.scope_editor);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{scope_count} parameter{} selected across {scope_channels} channel{}",
+                                    if scope_count == 1 { "" } else { "s" },
+                                    if scope_channels == 1 { "" } else { "s" },
+                                ))
+                                .color(theme::label_weak())
+                                .small(),
+                            );
+                        });
 
                         // Capture controls. ApplyOnRecall doesn't need a
                         // populated scope (the whole state is captured) so
@@ -1149,6 +1341,7 @@ pub fn draw_snapshots_tab(
                                         != cue.triggers
                             })
                             .unwrap_or(false);
+                        snap_state.cue_edit_dirty = dirty;
 
                         // Heading row: title, then right-aligned actions. Left→
                         // right they read [Save?] [Add Cue] [Delete] — Add sits
@@ -1407,6 +1600,7 @@ pub fn draw_snapshots_tab(
                                 // Reset to a blank form for the next new cue.
                                 snap_state.selected_cue_id = None;
                                 snap_state.last_edited_cue_id = None;
+                                snap_state.cue_edit_dirty = false;
                                 clear_cue_editor(snap_state);
                                 snap_state.status_message =
                                     Some(format!("Added cue {num}").into());
@@ -1464,6 +1658,7 @@ pub fn draw_snapshots_tab(
                                     });
                                     snap_state.status_message = Some("Cue updated".into());
                                     snap_state.last_edited_cue_id = None;
+                                    snap_state.cue_edit_dirty = false;
                                 }
                             }
                         }
@@ -1476,6 +1671,7 @@ pub fn draw_snapshots_tab(
                                 });
                                 snap_state.selected_cue_id = None;
                                 snap_state.last_edited_cue_id = None;
+                                snap_state.cue_edit_dirty = false;
                                 clear_cue_editor(snap_state);
                                 snap_state.status_message = Some("Cue deleted".into());
                             }
@@ -1747,12 +1943,14 @@ pub fn draw_snapshots_tab(
                                     };
                                     if row_resp.clicked() {
                                         // Toggle: clicking the selected row deselects it.
-                                        snap_state.selected_cue_id =
-                                            if snap_state.selected_cue_id == Some(cue.id) {
-                                                None
-                                            } else {
-                                                Some(cue.id)
-                                            };
+                                        let target = if selected { None } else { Some(cue.id) };
+                                        if snap_state.cue_edit_dirty {
+                                            // Either way the form's unsaved
+                                            // edits would go: ask first.
+                                            snap_state.pending_cue_selection = Some(target);
+                                        } else {
+                                            snap_state.selected_cue_id = target;
+                                        }
                                     }
                                     ui.add_space(2.0);
                                 }
@@ -1767,6 +1965,8 @@ pub fn draw_snapshots_tab(
                 });
             });
     });
+
+    draw_cue_discard_prompt(ui.ctx(), snap_state, cue_manager, cue_column_rect);
 
     // ── Shift console refs modal ──
     if snap_state.shift_modal_open {
@@ -3473,6 +3673,247 @@ mod tests {
         let id = snap.id;
         mgr.add_snapshot(snap);
         id
+    }
+
+    // ── Leaving a cue with unsaved edits, with real input ──
+
+    /// A rig that draws the whole tab and feeds it input events, the way the
+    /// app does each frame, on a show with two cues.
+    struct CueRig {
+        runtime: tokio::runtime::Runtime,
+        ctx: egui::Context,
+        state: SnapshotsTabState,
+        palettes_ui: PalettesUiState,
+        console: Arc<RwLock<ConsoleState>>,
+        cue_manager: Arc<RwLock<CueManager>>,
+        palette_manager: Arc<RwLock<PaletteManager>>,
+        dirty_tracker: Arc<RwLock<DirtyTracker>>,
+        dispatcher: Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
+        ui_tx: std::sync::mpsc::Sender<UiEvent>,
+        _ui_rx: std::sync::mpsc::Receiver<UiEvent>,
+        cues: [Uuid; 2],
+    }
+
+    const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
+
+    impl CueRig {
+        fn new() -> Self {
+            let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+            let mut ids = Vec::new();
+            for (num, name) in [(1.0, "Overture"), (2.0, "Finale")] {
+                let mut cue = Cue::new(num, name.into());
+                cue.console_snapshot = Some(num as i32);
+                ids.push(cue.id);
+                mgr.add_cue(cue);
+            }
+            let cue_manager = Arc::new(RwLock::new(mgr));
+            let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+            let mut rig = CueRig {
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+                ctx: egui::Context::default(),
+                state: SnapshotsTabState::default(),
+                palettes_ui: PalettesUiState::default(),
+                console: Arc::new(RwLock::new(ConsoleState::new(
+                    crate::model::config::ConsoleConfig::default(),
+                ))),
+                dispatcher: crate::console::trigger_dispatcher::TriggerDispatcher::new(
+                    crate::console::midi_engine::MidiEngine::new(),
+                    cue_manager.clone(),
+                    None,
+                ),
+                cue_manager,
+                palette_manager: Arc::new(RwLock::new(PaletteManager::new())),
+                dirty_tracker: Arc::new(RwLock::new(DirtyTracker::new())),
+                ui_tx,
+                _ui_rx: ui_rx,
+                cues: [ids[0], ids[1]],
+            };
+            for _ in 0..4 {
+                rig.frame(vec![]);
+            }
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                events,
+                ..Default::default()
+            };
+            let auto_update = Arc::new(AtomicBool::new(false));
+            let connected = Arc::new(AtomicBool::new(false));
+            let sync = SharedSyncDirection::new(SnapshotSyncDirection::Off);
+            let cueing = CueingTarget {
+                system: CueingSystem::default(),
+                qlab_ip: "127.0.0.1",
+                qlab_port: 53000,
+                qlab_patch_app: 1,
+                qlab_patch_console: 2,
+                godot_ip: "127.0.0.1",
+                godot_port: 53100,
+            };
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_snapshots_tab(
+                        ui,
+                        &mut self.state,
+                        &mut self.palettes_ui,
+                        &self.console,
+                        &self.cue_manager,
+                        &self.palette_manager,
+                        &None,
+                        &self.dirty_tracker,
+                        &auto_update,
+                        &sync,
+                        crate::model::operating_mode::OperatingMode::default(),
+                        &cueing,
+                        &connected,
+                        &self.dispatcher,
+                        self.runtime.handle(),
+                        &self.ui_tx,
+                    );
+                });
+            });
+        }
+
+        /// Move there, press and release, one event per frame.
+        fn click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.frame(vec![]);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.frame(vec![]);
+        }
+
+        /// Where a cue's row is in the list: with nothing selected and nothing
+        /// edited, click up the cue column from the bottom (the list is the
+        /// last thing in it) until that cue is the selection.
+        fn row_of(&mut self, cue: Uuid) -> egui::Pos2 {
+            assert!(self.state.selected_cue_id.is_none());
+            let x = SCREEN.x * 5.0 / 6.0;
+            let mut y = SCREEN.y - 4.0;
+            while y > SCREEN.y / 3.0 {
+                let pos = egui::pos2(x, y);
+                self.click(pos);
+                match self.state.selected_cue_id {
+                    Some(id) if id == cue => {
+                        self.click(pos); // deselect again
+                        assert!(self.state.selected_cue_id.is_none());
+                        return pos;
+                    }
+                    Some(_) => self.click(pos),
+                    None => {}
+                }
+                y -= 5.0;
+            }
+            panic!("the cue's row is not on screen");
+        }
+
+        /// The question's popup, when it is up.
+        fn prompt_rect(&self) -> Option<egui::Rect> {
+            self.state.pending_cue_selection?;
+            self.ctx
+                .memory(|m| m.area_rect(egui::Id::new("cue_discard_prompt_modal")))
+        }
+
+        /// Click the popup's "Discard changes" (its first, bottom-left button).
+        fn click_discard(&mut self) {
+            let rect = self.prompt_rect().expect("the question is up");
+            self.click(egui::pos2(rect.left() + 50.0, rect.bottom() - 20.0));
+        }
+    }
+
+    /// Clicking away from a cue whose form has unsaved edits asks first, over
+    /// the cue column: keeping (Esc) leaves the cue and its edits as they
+    /// were, discarding goes where the click asked. Without edits the click
+    /// just selects.
+    #[test]
+    fn leaving_an_edited_cue_asks_before_dropping_the_edits() {
+        let mut rig = CueRig::new();
+        let [first, second] = rig.cues;
+        let row_first = rig.row_of(first);
+        let row_second = rig.row_of(second);
+
+        // Nothing edited: clicks move the selection freely.
+        rig.click(row_first);
+        assert_eq!(rig.state.selected_cue_id, Some(first));
+        rig.click(row_second);
+        assert_eq!(rig.state.selected_cue_id, Some(second));
+        rig.click(row_first);
+        assert_eq!(rig.state.editing_cue_name, "Overture");
+        assert!(rig.prompt_rect().is_none());
+
+        // Edit the name, then click the other cue: the question comes up over
+        // the cue column and nothing has moved yet.
+        rig.state.editing_cue_name = "Overture (long)".into();
+        rig.frame(vec![]);
+        rig.click(row_second);
+        assert_eq!(rig.state.pending_cue_selection, Some(Some(second)));
+        assert_eq!(rig.state.selected_cue_id, Some(first));
+        let popup = rig.prompt_rect().expect("the question is up");
+        let column_left = SCREEN.x * 2.0 / 3.0;
+        assert!(
+            popup.left() >= column_left && popup.right() <= SCREEN.x,
+            "the popup {popup:?} sits on the cue column"
+        );
+        assert!((popup.center().x - SCREEN.x * 5.0 / 6.0).abs() < 12.0, "{popup:?}");
+
+        // A click outside it (here on the list behind) reaches nothing and
+        // means keep editing.
+        rig.click(row_second);
+        assert_eq!(rig.state.pending_cue_selection, None);
+        assert_eq!(rig.state.selected_cue_id, Some(first));
+        assert_eq!(rig.state.editing_cue_name, "Overture (long)");
+
+        // So does Esc.
+        rig.click(row_second);
+        assert_eq!(rig.state.pending_cue_selection, Some(Some(second)));
+        rig.key(egui::Key::Escape);
+        assert_eq!(rig.state.pending_cue_selection, None);
+        assert_eq!(rig.state.selected_cue_id, Some(first));
+        assert_eq!(rig.state.editing_cue_name, "Overture (long)");
+
+        // Ask again and discard: the other cue is selected and loaded.
+        rig.click(row_second);
+        assert_eq!(rig.state.pending_cue_selection, Some(Some(second)));
+        rig.click_discard();
+        assert_eq!(rig.state.pending_cue_selection, None);
+        assert_eq!(rig.state.selected_cue_id, Some(second));
+        assert_eq!(rig.state.editing_cue_name, "Finale");
+        assert_eq!(
+            rig.cue_manager.blocking_read().cue_list.cues[0].name,
+            "Overture",
+            "the discarded edit never reached the cue"
+        );
+
+        // Deselecting an edited cue (clicking its own row) asks too.
+        rig.state.editing_cue_notes = "watch the conductor".into();
+        rig.frame(vec![]);
+        rig.click(row_second);
+        assert_eq!(rig.state.pending_cue_selection, Some(None));
+        assert_eq!(rig.state.selected_cue_id, Some(second));
+        rig.click_discard();
+        assert_eq!(rig.state.selected_cue_id, None);
+        assert!(rig.state.editing_cue_notes.is_empty());
+        assert!(rig.state.editing_cue_name.is_empty());
     }
 
     #[test]

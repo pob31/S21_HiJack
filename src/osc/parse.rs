@@ -477,4 +477,44 @@ mod tests {
             let _ = parse_gp_osc("/console/channel/counts", &args);
         }
     }
+
+    /// `ParameterPath::value_kind` (what a hand-entered value must be) has to
+    /// say what this decoder produces, for every grid parameter GP OSC
+    /// carries: sends go out in the stored variant, whatever the parameter.
+    #[test]
+    fn value_kind_matches_what_this_decoder_produces() {
+        use crate::model::channel::ChannelId;
+        use crate::model::value_text::ValueKind;
+
+        let mut checked = 0;
+        for channel in [
+            ChannelId::Input(1),
+            ChannelId::Aux(1),
+            ChannelId::Group(1),
+            ChannelId::Master(1),
+            ChannelId::Matrix(1),
+            ChannelId::ControlGroup(1),
+            ChannelId::GraphicEq(1),
+            ChannelId::MatrixInput(1),
+        ] {
+            for path in ParameterPath::applicable_to(&channel, 8, 16, 8) {
+                // Only what this protocol carries in both directions.
+                let Some(suffix) = path.to_gp_osc_suffix() else {
+                    continue;
+                };
+                if ParameterPath::from_gp_osc_suffix(&suffix).as_ref() != Some(&path) {
+                    continue;
+                }
+                let probe = if path == ParameterPath::Name {
+                    OscType::String("x".into())
+                } else {
+                    OscType::Int(1)
+                };
+                let decoded = extract_value(&path, &[probe]).expect("a decodable probe");
+                assert_eq!(ValueKind::of(&decoded), path.value_kind(), "{path:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "only {checked} parameters checked");
+    }
 }

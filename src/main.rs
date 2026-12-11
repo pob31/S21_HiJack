@@ -564,6 +564,11 @@ async fn run_headless(args: Args) {
         snapshot_engine.set_auto_update_flag(Arc::new(std::sync::atomic::AtomicBool::new(
             show.connection.auto_update_on_recall,
         )));
+        // The show's safe: parameters no recall may send. Fixed for the run,
+        // since headless mode has no editor.
+        snapshot_engine.set_parameter_safe(model::parameter_safe::SharedParameterSafe::new(
+            show.parameter_safe.clone(),
+        ));
     }
     // Look-ahead recall cache: pre-resolves the next cues' recall data in
     // the idle time between cues — matters most on the small SBC targets

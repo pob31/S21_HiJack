@@ -18,7 +18,8 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use super::state::{
-    ChannelGroup, GridDrag, ScopeEditMode, ScopeEditorState, cell_available, group_paths_by_section,
+    CellTarget, ChannelGroup, GridDrag, ParamCellInfo, ScopeEditMode, ScopeEditorState,
+    cell_available, group_paths_by_section,
 };
 use crate::console::cue_manager::CueManager;
 use crate::console::sidecar_display::format_value;
@@ -40,6 +41,14 @@ pub(super) struct CellInfoSource<'a> {
     pub console: &'a ConsoleState,
     pub cue_manager: &'a Arc<RwLock<CueManager>>,
     pub snapshot_id: Option<Uuid>,
+    /// The snapshot selected in the Snapshots tab, as the app holds it. It
+    /// decides what a right-click edits: that snapshot's stored value, or,
+    /// with nothing selected, the console's live value. Not `snapshot_id`,
+    /// which is also `None` on a frame where the snapshot could not be read.
+    pub selected_snapshot: Option<Uuid>,
+    /// Keep hand-entered numbers within the S-series' documented ranges.
+    /// Other families get only the ranges that hold everywhere.
+    pub documented_ranges: bool,
 }
 
 /// What the selected snapshot holds for one cell.
@@ -52,6 +61,35 @@ enum Stored {
 }
 
 impl CellInfoSource<'_> {
+    /// What the right-click editor needs to open on `addr`. `None` when a
+    /// snapshot is selected but cannot be read this frame (the lock is busy,
+    /// or it was just deleted): the click is ignored instead of quietly
+    /// editing the live console value.
+    fn cell_info(&self, addr: &ParameterAddress) -> Option<ParamCellInfo> {
+        let (stored, snapshot_in_scope) = match self.selected_snapshot {
+            Some(id) => {
+                let mgr = self.cue_manager.try_read().ok()?;
+                let snap = mgr.get_snapshot(&id)?;
+                (
+                    snap.data.values.get(addr).cloned(),
+                    Some(snap.scope.contains(addr)),
+                )
+            }
+            None => (None, None),
+        };
+        Some(ParamCellInfo {
+            snapshot: self.selected_snapshot,
+            stored,
+            snapshot_in_scope,
+            live: self.console.get(addr).cloned(),
+            range: if self.documented_ranges {
+                addr.parameter.value_range()
+            } else {
+                addr.parameter.universal_range()
+            },
+        })
+    }
+
     /// The selected snapshot's stored value for `addr`, formatted.
     fn stored_param(&self, addr: &ParameterAddress) -> Stored {
         let Some(id) = self.snapshot_id else {
@@ -106,7 +144,7 @@ fn timing_value(t: &CategoryTiming, mode: ScopeEditMode) -> f32 {
     match mode {
         ScopeEditMode::PreWait => t.pre_wait_secs,
         ScopeEditMode::Fade => t.fade_time_secs,
-        ScopeEditMode::Scope => 0.0,
+        ScopeEditMode::Scope | ScopeEditMode::Safe => 0.0,
     }
 }
 
@@ -177,6 +215,7 @@ pub(super) fn draw_channel_group_block(
     let group_expanded = state.expanded_groups.contains(&data.group);
     let group_all = state.is_all_selected(&data.channels, &data.paths, &data.available);
     let group_any = state.is_any_selected(&data.channels, &data.paths, &data.available);
+    let look = CellLook::for_state(state);
 
     egui::Frame::new()
         .fill(theme::bg_elevated())
@@ -217,7 +256,7 @@ pub(super) fn draw_channel_group_block(
                     )
                     .sense(egui::Sense::click()),
                 );
-                if label_resp.clicked() {
+                if label_resp.clicked() && state.cell_editor.is_none() {
                     state.toggle_all(&data.channels, &data.paths, &data.available);
                 }
 
@@ -232,8 +271,9 @@ pub(super) fn draw_channel_group_block(
                     true,
                     /* dirty */ false,
                     "",
+                    look,
                 );
-                if tri_cell.clicked() {
+                if tri_cell.clicked() && state.cell_editor.is_none() {
                     state.toggle_all(&data.channels, &data.paths, &data.available);
                 }
             });
@@ -303,7 +343,7 @@ fn build_matrix_rows(
             expanded,
         });
 
-        if state.edit_mode != ScopeEditMode::Scope {
+        if state.edit_mode.is_timing() {
             for cat in TimingCategory::for_section(section) {
                 // Skip Mute in Fade mode (Mute has no fade).
                 if state.edit_mode == ScopeEditMode::Fade && !cat.supports_fade() {
@@ -326,7 +366,7 @@ fn build_matrix_rows(
 /// for the given mode, across every group. Mirrors `build_matrix_rows`' timing
 /// logic (sections in signal-flow order; Mute skipped in Fade mode) so the
 /// scope editor's numeric box can resolve a deterministic "first selected"
-/// cell. Returns an empty list in Scope mode. Keys may repeat when a category
+/// cell. Returns an empty list in Scope and Safe modes. Keys may repeat when a category
 /// appears under two sections (InputGain + Delay → Preprocessing); the first
 /// occurrence wins for "first selected", so this is harmless.
 pub(super) fn timing_keys_in_order(
@@ -334,7 +374,7 @@ pub(super) fn timing_keys_in_order(
     mode: ScopeEditMode,
 ) -> Vec<(ChannelId, TimingCategory)> {
     let mut out = Vec::new();
-    if mode == ScopeEditMode::Scope {
+    if !mode.is_timing() {
         return out;
     }
     for data in groups {
@@ -471,22 +511,28 @@ fn draw_corner(ui: &mut egui::Ui, state: &mut ScopeEditorState, data: &GroupRend
         true,
         /* dirty */ false,
         "All",
+        CellLook::for_state(state),
     );
-    if corner_resp.clicked() {
+    if corner_resp.clicked() && state.cell_editor.is_none() {
         state.toggle_all(&data.channels, &data.paths, &data.available);
     }
 }
 
 /// Per-channel column headers (the frozen header strip's contents).
 fn draw_header_cells(ui: &mut egui::Ui, state: &mut ScopeEditorState, data: &GroupRenderData) {
+    let look = CellLook::for_state(state);
+    // The "changed on the desk" earmark belongs to the scope, not the safe.
+    let show_dirty = state.edit_mode != ScopeEditMode::Safe;
     for ch in &data.channels {
         let col_all = state.is_column_all_selected(ch, &data.paths, &data.available);
         let col_any = state.is_column_any_selected(ch, &data.paths, &data.available);
         let label = channel_short_label(ch);
         // Channel header is "dirty" if any cell under it is dirty.
-        let col_dirty = data.dirty.get(ch).is_some_and(|s| !s.is_empty());
-        let resp = matrix_cell(ui, CELL_SIZE, col_all, col_any, true, col_dirty, &label);
-        if resp.clicked() {
+        let col_dirty = show_dirty && data.dirty.get(ch).is_some_and(|s| !s.is_empty());
+        let resp = matrix_cell(
+            ui, CELL_SIZE, col_all, col_any, true, col_dirty, &label, look,
+        );
+        if resp.clicked() && state.cell_editor.is_none() {
             state.toggle_column(ch, &data.paths, &data.available);
         }
         let tooltip = match data.channel_names.get(ch) {
@@ -505,6 +551,7 @@ fn draw_label_column(
     data: &GroupRenderData,
     rows: &[MatrixRow],
 ) {
+    let look = CellLook::for_state(state);
     for row in rows {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -524,6 +571,7 @@ fn draw_label_column(
                         &section_display_name(section),
                         sec_all,
                         sec_any,
+                        look,
                     );
                     match click {
                         SectionHeaderClick::Triangle => {
@@ -535,7 +583,9 @@ fn draw_label_column(
                             }
                         }
                         SectionHeaderClick::Label => {
-                            state.toggle_section_row(paths, &data.channels, &data.available);
+                            if state.cell_editor.is_none() {
+                                state.toggle_section_row(paths, &data.channels, &data.available);
+                            }
                         }
                         SectionHeaderClick::None => {}
                     }
@@ -545,7 +595,7 @@ fn draw_label_column(
                     let label_text = match state.edit_mode {
                         ScopeEditMode::PreWait => format!("  {} pre-wait (s)", cat.label()),
                         ScopeEditMode::Fade => format!("  {} fade (s)", cat.label()),
-                        ScopeEditMode::Scope => String::new(),
+                        ScopeEditMode::Scope | ScopeEditMode::Safe => String::new(),
                     };
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::Vec2::new(ROW_LABEL_WIDTH, CELL_SIZE.y),
@@ -563,9 +613,14 @@ fn draw_label_column(
                 MatrixRow::Path { path } => {
                     let row_all = state.is_row_all_selected(path, &data.channels, &data.available);
                     let row_any = state.is_row_any_selected(path, &data.channels, &data.available);
-                    let row_resp =
-                        path_row_label(ui, &path.label_with_config(&data.config), row_all, row_any);
-                    if row_resp.clicked() {
+                    let row_resp = path_row_label(
+                        ui,
+                        &path.label_with_config(&data.config),
+                        row_all,
+                        row_any,
+                        look,
+                    );
+                    if row_resp.clicked() && state.cell_editor.is_none() {
                         state.toggle_row(path, &data.channels, &data.available);
                     }
                 }
@@ -604,18 +659,31 @@ fn draw_body_grid(
         cols: vec![None; data.channels.len()],
     };
 
+    let look = CellLook::for_state(state);
+    // Scope mode shows the desk-side marks (changed on the desk, timing set,
+    // in the console's own recall scope) and which cells the safe overrides.
+    // Safe mode shows the safe matrix alone.
+    let scope_mode = state.edit_mode == ScopeEditMode::Scope;
+    let mark_safed = scope_mode && state.safe().is_active();
+    // Value edits waiting for OK, for the selected snapshot.
+    let staged_snapshot = info
+        .selected_snapshot
+        .filter(|id| scope_mode && state.staged_for(*id).is_some());
+
     for (ri, row) in rows.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             match row {
                 MatrixRow::SectionHeader { section, paths, .. } => {
-                    if state.edit_mode == ScopeEditMode::Scope {
-                        // Scope mode: tristate toggle cells (existing behavior).
+                    if !state.edit_mode.is_timing() {
+                        // Scope / Safe mode: tristate toggle cells.
                         for (ci, ch) in data.channels.iter().enumerate() {
                             let mut any_available = false;
                             let mut all_on = true;
                             let mut any_on = false;
                             let mut all_recalled = true;
+                            let mut any_safed = false;
+                            let mut any_staged = false;
                             for path in paths {
                                 if !cell_available(&data.available, ch, path) {
                                     continue;
@@ -629,17 +697,26 @@ fn draw_body_grid(
                                 if !state.console_recall.is_console_recalled(ch, path) {
                                     all_recalled = false;
                                 }
+                                if mark_safed && state.safe().contains(ch, path) {
+                                    any_safed = true;
+                                }
+                                if staged_snapshot
+                                    .is_some_and(|id| state.staged_cell(id, ch, path).is_some())
+                                {
+                                    any_staged = true;
+                                }
                             }
                             let cell_all = any_available && all_on;
                             let cell_any = any_on;
-                            let cell_recalled = any_available && all_recalled;
-                            let cell_dirty = data
-                                .dirty
-                                .get(ch)
-                                .is_some_and(|set| paths.iter().any(|p| set.contains(p)));
+                            let cell_recalled = scope_mode && any_available && all_recalled;
+                            let cell_dirty = scope_mode
+                                && data
+                                    .dirty
+                                    .get(ch)
+                                    .is_some_and(|set| paths.iter().any(|p| set.contains(p)));
                             // Check if this section+channel has any timing configured.
-                            let has_timing =
-                                TimingCategory::for_section(section).iter().any(|cat| {
+                            let has_timing = scope_mode
+                                && TimingCategory::for_section(section).iter().any(|cat| {
                                     let t = state
                                         .channel_timings
                                         .get(&(ch.clone(), *cat))
@@ -657,6 +734,9 @@ fn draw_body_grid(
                                 cell_recalled,
                                 "",
                                 /* draggable */ true,
+                                look,
+                                any_safed,
+                                any_staged,
                             );
                             geo.note(ri, ci, resp.rect);
                             let resp = resp.on_hover_text(format!(
@@ -664,11 +744,17 @@ fn draw_body_grid(
                                 channel_title(ch, &data.channel_names),
                                 section_display_name(section),
                             ));
-                            if resp.drag_started() && any_available {
+                            // Left button only, and not while the right-click
+                            // editor is open: a click then just dismisses it.
+                            let idle = state.cell_editor.is_none();
+                            if resp.drag_started_by(egui::PointerButton::Primary)
+                                && any_available
+                                && idle
+                            {
                                 // A section cell stands for its whole section:
                                 // paint the range to the opposite of "all on".
                                 start_grid_drag(state, data.group, (ri, ci), !cell_all);
-                            } else if resp.clicked() && any_available {
+                            } else if resp.clicked() && any_available && idle {
                                 state.toggle_section_column(paths, ch, &data.available);
                             }
                             ui.add_space(CELL_SPACING);
@@ -696,7 +782,7 @@ fn draw_body_grid(
                             let resp = matrix_cell(
                                 ui, CELL_SIZE, cell_all, cell_any,
                                 false, // not interactive in timing mode
-                                false, "",
+                                false, "", look,
                             );
                             geo.note(ri, ci, resp.rect);
                             ui.add_space(CELL_SPACING);
@@ -713,13 +799,16 @@ fn draw_body_grid(
                         let val = match state.edit_mode {
                             ScopeEditMode::PreWait => cur.pre_wait_secs,
                             ScopeEditMode::Fade => cur.fade_time_secs,
-                            ScopeEditMode::Scope => unreachable!(),
+                            ScopeEditMode::Scope | ScopeEditMode::Safe => unreachable!(),
                         };
                         let selected = state.is_timing_selected(ch, *cat);
 
                         let (rect, resp) =
                             ui.allocate_exact_size(CELL_SIZE, egui::Sense::click_and_drag());
                         geo.note(ri, ci, rect);
+                        let editing_here = note_editor_cell(ui, state, rect, |target| {
+                            matches!(target, CellTarget::Timing { ch: c, cat: k } if c == ch && k == cat)
+                        });
                         let mode = state.edit_mode;
                         let resp = resp.on_hover_ui(|ui| {
                             let what = match mode {
@@ -779,17 +868,34 @@ fn draw_body_grid(
                         // then drag. A plain click toggles selection,
                         // shift-click extends a rectangle from the anchor. Drag
                         // and click are mutually exclusive.
-                        if resp.drag_started() && !selected {
+                        // Left button only for all of that, and not while
+                        // the right-click editor is open (a click then just
+                        // dismisses it). A right-click opens the editor here
+                        // to type this cell's seconds.
+                        let idle = state.cell_editor.is_none();
+                        let primary = egui::PointerButton::Primary;
+                        if resp.drag_started_by(primary) && !selected && idle {
                             start_grid_drag(state, data.group, (ri, ci), true);
-                        } else if resp.dragged() && selected && state.grid_drag.is_none() {
+                        } else if resp.dragged_by(primary)
+                            && selected
+                            && state.grid_drag.is_none()
+                            && idle
+                        {
                             let delta = resp.drag_delta().x * 0.05;
                             state.nudge_timing_selection(state.edit_mode, delta);
-                        } else if resp.clicked() {
+                        } else if resp.clicked() && idle {
                             if ui.input(|i| i.modifiers.shift) {
                                 state.select_timing_rect(ch, *cat, &data.channels, &ordered_cats);
                             } else {
                                 state.toggle_timing_cell(ch, *cat);
                             }
+                        } else if resp.secondary_clicked() && !editing_here {
+                            state.open_timing_editor(ch, *cat);
+                            // Its popup is drawn later this frame.
+                            note_editor_cell(ui, state, rect, |_| true);
+                        }
+                        if editing_here {
+                            outline_editor_cell(ui, rect);
                         }
 
                         ui.add_space(CELL_SPACING);
@@ -821,29 +927,79 @@ fn draw_body_grid(
                             }
                             ui.label(text);
                         };
-                        if state.edit_mode == ScopeEditMode::Scope {
-                            let conflict = state.console_recall.is_console_recalled(ch, path);
+                        if !state.edit_mode.is_timing() {
+                            let conflict =
+                                scope_mode && state.console_recall.is_console_recalled(ch, path);
+                            let safed = mark_safed && state.safe().contains(ch, path);
+                            // An edit of this cell waiting for OK, as text
+                            // for the bubble.
+                            let staged: Option<String> = staged_snapshot
+                                .and_then(|id| state.staged_cell(id, ch, path))
+                                .map(|cell| staged_note(path, cell));
                             let resp = matrix_cell_ex(
-                                ui, CELL_SIZE, sel, sel, avail, cell_dirty, conflict, "",
+                                ui,
+                                CELL_SIZE,
+                                sel,
+                                sel,
+                                avail,
+                                scope_mode && cell_dirty,
+                                conflict,
+                                "",
                                 /* draggable */ true,
+                                look,
+                                safed,
+                                staged.is_some(),
                             );
                             geo.note(ri, ci, resp.rect);
-                            if resp.drag_started() && avail {
+                            let editing_here = scope_mode
+                                && note_editor_cell(ui, state, resp.rect, |target| {
+                                    matches!(target, CellTarget::Param { ch: c, path: p } if c == ch && p == path)
+                                });
+                            // Left button only, and not while the right-click
+                            // editor is open: a click then just dismisses it.
+                            // A right-click on a Scope-tab cell opens the
+                            // editor on what the snapshot stores for it.
+                            let idle = state.cell_editor.is_none();
+                            if resp.drag_started_by(egui::PointerButton::Primary) && avail && idle {
                                 start_grid_drag(state, data.group, (ri, ci), !sel);
-                            } else if resp.clicked() && avail {
+                            } else if resp.clicked() && avail && idle {
                                 state.toggle_cell(ch, path);
+                            } else if scope_mode && avail && resp.secondary_clicked() && !editing_here
+                            {
+                                let addr = ParameterAddress {
+                                    channel: ch.clone(),
+                                    parameter: path.clone(),
+                                };
+                                if let Some(cell) = info.cell_info(&addr) {
+                                    state.open_param_editor(ch, path, cell);
+                                    // Its popup is drawn later this frame.
+                                    note_editor_cell(ui, state, resp.rect, |_| true);
+                                }
+                            }
+                            if editing_here {
+                                outline_editor_cell(ui, resp.rect);
                             }
                             if !avail {
                                 let _ = resp.on_hover_text(help(HelpKey::ScopeNoLiveParam));
                             } else {
-                                let extra = conflict.then(|| help(HelpKey::ScopeConsoleConflict));
+                                let mut notes: Vec<String> = Vec::new();
+                                if let Some(staged) = staged {
+                                    notes.push(staged);
+                                }
+                                if safed {
+                                    notes.push(help(HelpKey::ScopeSafedCell).to_string());
+                                }
+                                if conflict {
+                                    notes.push(help(HelpKey::ScopeConsoleConflict).to_string());
+                                }
+                                let extra = (!notes.is_empty()).then(|| notes.join("\n\n"));
                                 let _ = resp.on_hover_ui(|ui| value_bubble(ui, extra.as_deref()));
                             }
                         } else {
                             // In timing modes, path cells are dimmed/read-only.
                             let resp = matrix_cell(
                                 ui, CELL_SIZE, sel, sel, false, // not available = greyed
-                                false, "",
+                                false, "", look,
                             );
                             geo.note(ri, ci, resp.rect);
                             if avail {
@@ -908,7 +1064,7 @@ fn start_grid_drag(
         start,
         last: None,
         target,
-        base_paths: state.channel_paths.clone(),
+        base_paths: state.active_paths().clone(),
         base_timing: state.timing_selection.clone(),
     });
 }
@@ -939,7 +1095,7 @@ fn update_grid_drag(
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         if let Some(drag) = state.grid_drag.take() {
-            state.channel_paths = drag.base_paths;
+            *state.active_paths_mut() = drag.base_paths;
             state.timing_selection = drag.base_timing;
         }
         return;
@@ -965,8 +1121,8 @@ fn update_grid_drag(
 /// Re-apply the rectangle between `a` and `b` (inclusive `(row, column)`
 /// corners) on top of the selection the drag started from.
 ///
-/// Scope mode paints every available cell in the range to the drag's target
-/// state; a section-header row in the range stands for its whole section, as
+/// Scope and Safe modes paint every available cell in the range to the drag's
+/// target state, on the matrix that mode edits; a section-header row in the range stands for its whole section, as
 /// a click on that cell does. Timing modes add the range's timing cells to
 /// the selection; other rows in the range are skipped.
 fn apply_grid_range(
@@ -981,8 +1137,10 @@ fn apply_grid_range(
     };
     let target = drag.target;
     let mode = drag.mode;
-    state.channel_paths = drag.base_paths.clone();
-    state.timing_selection = drag.base_timing.clone();
+    let base_paths = drag.base_paths.clone();
+    let base_timing = drag.base_timing.clone();
+    *state.active_paths_mut() = base_paths;
+    state.timing_selection = base_timing;
 
     let last_row = rows.len().saturating_sub(1);
     let last_col = data.channels.len().saturating_sub(1);
@@ -994,12 +1152,15 @@ fn apply_grid_range(
     for row in &rows[r0..=r1] {
         for ch in &data.channels[c0..=c1] {
             match (row, mode) {
-                (MatrixRow::Path { path }, ScopeEditMode::Scope) => {
+                (MatrixRow::Path { path }, ScopeEditMode::Scope | ScopeEditMode::Safe) => {
                     if cell_available(&data.available, ch, path) {
                         state.set_cell(ch, path, target);
                     }
                 }
-                (MatrixRow::SectionHeader { paths, .. }, ScopeEditMode::Scope) => {
+                (
+                    MatrixRow::SectionHeader { paths, .. },
+                    ScopeEditMode::Scope | ScopeEditMode::Safe,
+                ) => {
                     for path in paths {
                         if cell_available(&data.available, ch, path) {
                             state.set_cell(ch, path, target);
@@ -1014,7 +1175,7 @@ fn apply_grid_range(
         }
     }
     // Shift-click then extends from where the drag began.
-    if mode != ScopeEditMode::Scope {
+    if mode.is_timing() {
         if let (MatrixRow::Timing { cat }, Some(ch)) =
             (&rows[a.0.min(last_row)], data.channels.get(a.1))
         {
@@ -1064,6 +1225,42 @@ fn channel_short_label(ch: &ChannelId) -> String {
 
 // ── Cell rendering primitives ──────────────────────────────────────
 
+/// Fill colours of the grid's on/off cells and labels for the matrix being
+/// shown: green for the scope, red for the safe.
+#[derive(Clone, Copy)]
+struct CellLook {
+    /// Every cell under this one is on.
+    active: egui::Color32,
+    /// Some are.
+    partial: egui::Color32,
+}
+
+impl CellLook {
+    const SCOPE: Self = Self {
+        active: theme::SCOPE_ACTIVE,
+        partial: theme::SCOPE_PARTIAL,
+    };
+
+    /// The look for the mode the editor is in. In Safe mode the red is muted
+    /// while the safe is switched off, so bright red always means "held back
+    /// from recalls right now".
+    fn for_state(state: &ScopeEditorState) -> Self {
+        if state.edit_mode != ScopeEditMode::Safe {
+            Self::SCOPE
+        } else if state.safe().enabled {
+            Self {
+                active: theme::SAFE_ACTIVE,
+                partial: theme::SAFE_PARTIAL,
+            }
+        } else {
+            Self {
+                active: theme::SAFE_OFF_ACTIVE,
+                partial: theme::SAFE_OFF_PARTIAL,
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SectionHeaderClick {
     None,
@@ -1079,6 +1276,7 @@ fn section_header_row(
     label: &str,
     all_selected: bool,
     any_selected: bool,
+    look: CellLook,
 ) -> SectionHeaderClick {
     let mut click = SectionHeaderClick::None;
 
@@ -1114,9 +1312,9 @@ fn section_header_row(
 
     // Background tint based on tristate selection.
     let bg = if all_selected {
-        theme::SCOPE_ACTIVE
+        look.active
     } else if any_selected {
-        theme::SCOPE_PARTIAL
+        look.partial
     } else {
         theme::bg_elevated()
     };
@@ -1156,15 +1354,16 @@ fn path_row_label(
     label: &str,
     all_selected: bool,
     any_selected: bool,
+    look: CellLook,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::Vec2::new(ROW_LABEL_WIDTH, CELL_SIZE.y),
         egui::Sense::click(),
     );
     let bg = if all_selected {
-        theme::SCOPE_ACTIVE
+        look.active
     } else if any_selected {
-        theme::SCOPE_PARTIAL
+        look.partial
     } else {
         theme::bg_panel()
     };
@@ -1192,6 +1391,7 @@ fn path_row_label(
 
 /// Render a single matrix cell. Available cells respond to clicks; unavailable
 /// cells render dim and ignore interaction.
+#[allow(clippy::too_many_arguments)]
 fn matrix_cell(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -1200,6 +1400,7 @@ fn matrix_cell(
     available: bool,
     dirty: bool,
     label: &str,
+    look: CellLook,
 ) -> egui::Response {
     matrix_cell_ex(
         ui,
@@ -1211,12 +1412,17 @@ fn matrix_cell(
         false,
         label,
         false,
+        look,
+        false,
+        false,
     )
 }
 
-/// [`matrix_cell`] with the console-recall `conflict` tint, and `draggable`
-/// for body cells that start a drag-to-select range (they sense drags as
-/// well as clicks; egui tells the two apart by how far the pointer moves).
+/// [`matrix_cell`] with the console-recall `conflict` tint, `draggable` for
+/// body cells that start a drag-to-select range (they sense drags as well as
+/// clicks; egui tells the two apart by how far the pointer moves), `safed`
+/// for a scope cell the show's safe overrides, and `staged` for a cell with a
+/// value edit waiting for OK.
 #[allow(clippy::too_many_arguments)]
 fn matrix_cell_ex(
     ui: &mut egui::Ui,
@@ -1228,6 +1434,9 @@ fn matrix_cell_ex(
     conflict: bool,
     label: &str,
     draggable: bool,
+    look: CellLook,
+    safed: bool,
+    staged: bool,
 ) -> egui::Response {
     let sense = if !available {
         egui::Sense::hover()
@@ -1244,9 +1453,9 @@ fn matrix_cell_ex(
     } else if all_selected && conflict {
         scope_conflict
     } else if all_selected {
-        theme::SCOPE_ACTIVE
+        look.active
     } else if any_selected {
-        theme::SCOPE_PARTIAL
+        look.partial
     } else if conflict {
         theme::SCOPE_INACTIVE_RECALLED
     } else {
@@ -1302,7 +1511,96 @@ fn matrix_cell_ex(
         ));
     }
 
+    // Red mark in the bottom-left corner: the safe holds this cell (or part
+    // of this section) back from recalls, whatever the scope says. Opposite
+    // corner from the dirty earmark, so a cell can carry both.
+    if safed {
+        let mark_size = (size.x.min(size.y) * 0.45).max(5.0);
+        let cx = rect.left() + 1.0;
+        let cy = rect.bottom() - 1.0;
+        let points = vec![
+            egui::pos2(cx, cy - mark_size),
+            egui::pos2(cx + mark_size, cy),
+            egui::pos2(cx, cy),
+        ];
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            theme::SAFE_MARK,
+            egui::Stroke::new(1.0, theme::SAFE_MARK_OUTLINE),
+        ));
+    }
+
+    // Light mark in the bottom-right corner: this cell (or a cell of this
+    // section) has an edit made with the right-click editor, not saved to the
+    // snapshot until OK.
+    if staged {
+        let mark_size = (size.x.min(size.y) * 0.45).max(5.0);
+        let cx = rect.right() - 1.0;
+        let cy = rect.bottom() - 1.0;
+        let points = vec![
+            egui::pos2(cx, cy - mark_size),
+            egui::pos2(cx, cy),
+            egui::pos2(cx - mark_size, cy),
+        ];
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            theme::STAGED_MARK,
+            egui::Stroke::new(1.0, theme::STAGED_MARK_OUTLINE),
+        ));
+    }
+
     response
+}
+
+/// If the right-click editor is open on the cell `is_target` describes, tell
+/// it where that cell is this frame (the popup hangs off it) and that it is
+/// still in view. Returns whether this is the editor's cell.
+fn note_editor_cell(
+    ui: &egui::Ui,
+    state: &mut ScopeEditorState,
+    rect: egui::Rect,
+    is_target: impl FnOnce(&CellTarget) -> bool,
+) -> bool {
+    let Some(editor) = state.cell_editor.as_mut() else {
+        return false;
+    };
+    if !is_target(&editor.target) {
+        return false;
+    }
+    if ui.is_rect_visible(rect) {
+        editor.anchor = Some([rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
+        editor.seen = true;
+    }
+    true
+}
+
+/// Ring the cell the right-click editor is open on.
+fn outline_editor_cell(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        3.0,
+        egui::Stroke::new(1.5, theme::label_color()),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// The hover-bubble line for a cell edit waiting for OK.
+fn staged_note(path: &ParameterPath, cell: &super::state::StagedCell) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(value) = &cell.value {
+        let old = match &cell.stored {
+            Some(v) => fmt_param_value(path, v),
+            None => "—".into(),
+        };
+        lines.push(format!("Stored: {old} → {}", fmt_param_value(path, value)));
+    }
+    match cell.in_scope {
+        Some(true) => lines.push("Snapshot scope: added".into()),
+        Some(false) => lines.push("Snapshot scope: removed".into()),
+        None => {}
+    }
+    lines.push("Not saved yet: OK writes it to the snapshot.".into());
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1504,6 +1802,72 @@ mod tests {
         let pbs = group_paths_by_section(&data.paths);
         let rows = build_matrix_rows(&state, &data, &pbs);
         (state, data, rows)
+    }
+
+    /// Safe mode edits on/off cells like Scope mode: no timing rows.
+    #[test]
+    fn safe_mode_has_no_timing_rows() {
+        let mut state = ScopeEditorState::default();
+        state.edit_mode = ScopeEditMode::Safe;
+        let group = ChannelGroup::Inputs;
+        state
+            .expanded_sections
+            .insert((group, ParameterSection::FaderMutePan));
+        let pbs = vec![(
+            ParameterSection::FaderMutePan,
+            vec![ParameterPath::Fader, ParameterPath::Mute],
+        )];
+
+        let rows = build_matrix_rows(&state, &render_data(group), &pbs);
+
+        assert_eq!(rows.len(), 3); // header + 2 path rows
+        assert!(matches!(rows[0], MatrixRow::SectionHeader { .. }));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|r| matches!(r, MatrixRow::Path { .. }))
+        );
+        let mut data = render_data(group);
+        data.channels = vec![ChannelId::Input(1)];
+        data.paths = vec![ParameterPath::Fader];
+        assert!(timing_keys_in_order(&[data], ScopeEditMode::Safe).is_empty());
+    }
+
+    /// A drag in Safe mode paints the safe matrix and leaves the working
+    /// scope alone; undoing it (as Esc does) restores the safe it started
+    /// from.
+    #[test]
+    fn safe_drag_paints_the_safe_matrix_not_the_scope() {
+        let (mut state, data, rows) = drag_fixture(ScopeEditMode::Safe);
+        let fader = row_of(&rows, &ParameterPath::Fader);
+        let mute = row_of(&rows, &ParameterPath::Mute);
+        let (i1, i2) = (ChannelId::Input(1), ChannelId::Input(2));
+        // One cell already safed, and a working scope that must not move.
+        state.set_cell(&i2, &ParameterPath::Mute, true);
+        state.edit_mode = ScopeEditMode::Scope;
+        state.set_cell(&i1, &ParameterPath::EqBandGain(1), true);
+        state.edit_mode = ScopeEditMode::Safe;
+        let rev_before = state.safe_rev();
+
+        start_grid_drag(&mut state, data.group, (fader, 0), true);
+        apply_grid_range(&mut state, &data, &rows, (fader, 0), (mute, 0));
+
+        assert!(state.safe().contains(&i1, &ParameterPath::Fader));
+        assert!(state.safe().contains(&i1, &ParameterPath::Mute));
+        assert!(state.safe().contains(&i2, &ParameterPath::Mute));
+        assert_eq!(state.safe_count(), 3);
+        assert_ne!(state.safe_rev(), rev_before, "the engine must hear of it");
+        assert_eq!(state.selection_count(), 1, "the working scope is untouched");
+        assert!(
+            state.channel_paths[&i1].contains(&ParameterPath::EqBandGain(1))
+                && !state.channel_paths[&i1].contains(&ParameterPath::Fader)
+        );
+
+        // What Esc does mid-drag: back to the safe the drag started from.
+        let drag = state.grid_drag.take().expect("a drag is in progress");
+        *state.active_paths_mut() = drag.base_paths;
+        assert_eq!(state.safe_count(), 1);
+        assert!(state.safe().contains(&i2, &ParameterPath::Mute));
     }
 
     fn row_of(rows: &[MatrixRow], want: &ParameterPath) -> usize {

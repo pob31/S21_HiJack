@@ -20,6 +20,7 @@ use crate::model::palette::ChannelPalette;
 use crate::model::parameter::{
     FADER_INF_DB, PaletteKind, ParameterAddress, ParameterPath, ParameterValue, TimingCategory,
 };
+use crate::model::parameter_safe::{ParameterSafe, SharedParameterSafe};
 use crate::model::recall_progress::{RecallKind, RecallProgress};
 use crate::model::snapshot::{Cue, ScopeTemplate, Snapshot};
 use crate::model::state::ConsoleState;
@@ -192,6 +193,14 @@ fn next_last_sent(
     out
 }
 
+/// Drop the values the safe holds back from an owned list of planned sends.
+/// `None` (no active safe) leaves the list as it is.
+fn drop_safed(safe: Option<&ParameterSafe>, values: &mut Vec<(ParameterAddress, ParameterValue)>) {
+    if let Some(safe) = safe {
+        values.retain(|(addr, _)| !safe.blocks(addr));
+    }
+}
+
 /// Map from "console memory row we just fired" → when we fired it. Used
 /// by follow mode to ignore echoes from our own writes. Shared between
 /// the snapshot engine and the follow-mode dispatcher.
@@ -322,6 +331,10 @@ pub struct SnapshotEngine {
     /// stale entry, so it's implicitly safe. `std::sync::Mutex` — only ever
     /// locked for a synchronous read/rebuild, never across an `.await`.
     last_sent_palettes: std::sync::Mutex<HashMap<(ChannelId, PaletteKind), (Uuid, u64)>>,
+    /// The app's own safe: parameters no recall may send, whatever the scope
+    /// says. Read once at the start of each recall. `None` (tests, contexts
+    /// with no show) means nothing is held back.
+    parameter_safe: Option<SharedParameterSafe>,
 }
 
 impl SnapshotEngine {
@@ -362,7 +375,20 @@ impl SnapshotEngine {
             recall_cache: None,
             trigger_dispatcher: None,
             last_sent_palettes: std::sync::Mutex::new(HashMap::new()),
+            parameter_safe: None,
         }
+    }
+
+    /// Attach the show's safe, so recalls leave safed parameters alone.
+    pub fn set_parameter_safe(&mut self, safe: SharedParameterSafe) {
+        self.parameter_safe = Some(safe);
+    }
+
+    /// The safe to apply to a recall starting now, or `None` when there is
+    /// nothing to hold back (no safe attached, switched off, or empty).
+    fn active_safe(&self) -> Option<Arc<ParameterSafe>> {
+        let safe = self.parameter_safe.as_ref()?.get();
+        safe.is_active().then_some(safe)
     }
 
     /// Attach the look-ahead recall cache so recalls can start from
@@ -722,7 +748,7 @@ impl SnapshotEngine {
             // Superseded while queued (rapid GO-GO-GO): send nothing, but
             // contribute our end-values to the successor's snap-through plan
             // so params only THIS recall touches still land.
-            let own: Vec<(ParameterAddress, ParameterValue)> =
+            let mut own: Vec<(ParameterAddress, ParameterValue)> =
                 crate::model::snapshot::resolve_recall_values(
                     snapshot,
                     scope,
@@ -732,6 +758,7 @@ impl SnapshotEngine {
                 .into_iter()
                 .map(|(a, v)| (a, v.clone()))
                 .collect();
+            drop_safed(self.active_safe().as_deref(), &mut own);
             self.merge_superseded_plan(epoch, own);
             debug!(epoch, snapshot = %snapshot.name, "Recall superseded while queued — merged into snap plan");
             return RecallResult {
@@ -898,6 +925,40 @@ impl SnapshotEngine {
         next_last_sent(snapshot, palettes)
     }
 
+    /// Last screening of a recall's resolved values, before anything is
+    /// planned, captured for undo or sent: the palette skip above, then the
+    /// safe. Returns the palette record to commit and how many values the
+    /// safe held back.
+    ///
+    /// A palette slot that loses a parameter to the safe is left out of the
+    /// record: the desk does not hold the whole palette, so a later recall
+    /// (the safe lifted since) must send the slot again instead of skipping
+    /// it as already there.
+    fn screen_resolved<'a>(
+        &self,
+        snapshot: &Snapshot,
+        palettes: &HashMap<Uuid, ChannelPalette>,
+        ignore_scope: bool,
+        safe: Option<&ParameterSafe>,
+        resolved: &mut Vec<(&'a ParameterAddress, &'a ParameterValue)>,
+    ) -> (HashMap<(ChannelId, PaletteKind), (Uuid, u64)>, usize) {
+        let mut next = self.palette_skip_and_next(snapshot, palettes, ignore_scope, resolved);
+        let Some(safe) = safe else {
+            return (next, 0);
+        };
+        let before = resolved.len();
+        resolved.retain(|(addr, _)| {
+            if !safe.blocks(addr) {
+                return true;
+            }
+            if let Some(kind) = addr.parameter.section().palette_kind() {
+                next.remove(&(addr.channel.clone(), kind));
+            }
+            false
+        });
+        (next, before - resolved.len())
+    }
+
     /// Commit or invalidate the palette record depending on how the recall
     /// ended. A cancelled recall's palette sends may be half-applied on the
     /// desk — never claim them; clearing errs toward one redundant re-send,
@@ -978,8 +1039,16 @@ impl SnapshotEngine {
         // unchanged (BEFORE the `skipped` accounting so they're counted as
         // skipped too). The refreshed record is committed only after the send
         // loop actually completes — see `finish_last_sent_palettes`.
-        let next_palettes =
-            self.palette_skip_and_next(snapshot, palettes, ignore_scope, &mut resolved);
+        // Then drop what the show's safe holds back, so a safed parameter is
+        // neither planned, captured for undo nor sent.
+        let safe = self.active_safe();
+        let (next_palettes, safed) = self.screen_resolved(
+            snapshot,
+            palettes,
+            ignore_scope,
+            safe.as_deref(),
+            &mut resolved,
+        );
         skipped += all_len - resolved.len();
 
         // Snap-through handoff: register this recall's end-state as the
@@ -989,7 +1058,9 @@ impl SnapshotEngine {
             .iter()
             .map(|&(a, v)| (a.clone(), v.clone()))
             .collect();
-        let snap_set = self.register_recall_plan(epoch, &own_plan);
+        let mut snap_set = self.register_recall_plan(epoch, &own_plan);
+        // The predecessor planned these before this recall read the safe.
+        drop_safed(safe.as_deref(), &mut snap_set);
 
         // Capture pre-recall live values for undo — best-effort, via TRY_read.
         // This recall runs right after firing a console memory, while the desk
@@ -1074,7 +1145,7 @@ impl SnapshotEngine {
             });
         }
 
-        info!(sent, skipped, cancelled, "Snapshot recall complete");
+        info!(sent, skipped, safed, cancelled, "Snapshot recall complete");
         RecallResult {
             parameters_sent: sent,
             parameters_skipped: skipped,
@@ -1211,7 +1282,7 @@ impl SnapshotEngine {
             // fired — the successor's row supersedes it on the desk.
             if let Some(snap) = snapshot {
                 let effective_scope = cue.scope_override.as_ref().unwrap_or(&snap.scope);
-                let own: Vec<(ParameterAddress, ParameterValue)> =
+                let mut own: Vec<(ParameterAddress, ParameterValue)> =
                     crate::model::snapshot::resolve_recall_values(
                         snap,
                         effective_scope,
@@ -1221,6 +1292,7 @@ impl SnapshotEngine {
                     .into_iter()
                     .map(|(a, v)| (a, v.clone()))
                     .collect();
+                drop_safed(self.active_safe().as_deref(), &mut own);
                 self.merge_superseded_plan(epoch, own);
             }
             debug!(
@@ -1455,8 +1527,16 @@ impl SnapshotEngine {
         // here (before grouping) so the `total_skipped = all_len - resolved.len()`
         // accounting below counts them as skipped. The refreshed record is
         // committed only after the fades complete — see the tail of this fn.
-        let next_palettes =
-            self.palette_skip_and_next(snapshot, palettes, ignore_scope, &mut resolved);
+        // Then drop what the show's safe holds back, so a safed parameter is
+        // neither grouped, captured for undo nor sent.
+        let safe = self.active_safe();
+        let (next_palettes, safed) = self.screen_resolved(
+            snapshot,
+            palettes,
+            ignore_scope,
+            safe.as_deref(),
+            &mut resolved,
+        );
 
         // Snap-through handoff: register this recall's end-state as the
         // current plan; collect the superseded predecessor's leftover
@@ -1466,7 +1546,9 @@ impl SnapshotEngine {
             .iter()
             .map(|&(a, v)| (a.clone(), v.clone()))
             .collect();
-        let snap_set = self.register_recall_plan(epoch, &own_plan);
+        let mut snap_set = self.register_recall_plan(epoch, &own_plan);
+        // The predecessor planned these before this recall read the safe.
+        drop_safed(safe.as_deref(), &mut snap_set);
 
         // Step 2: Diff against live state and group by (channel, category)
         //
@@ -2181,7 +2263,7 @@ impl SnapshotEngine {
 
         info!(
             total_sent,
-            total_skipped, cancelled, "Timed recall complete"
+            total_skipped, safed, cancelled, "Timed recall complete"
         );
         RecallResult {
             parameters_sent: total_sent,
@@ -2225,10 +2307,16 @@ impl SnapshotEngine {
                 let mut sent = 0usize;
                 let mut skipped = 0usize;
                 let pace = self.pace_us.load(Ordering::Relaxed);
+                // A parameter safed since the recall stays as it is now.
+                let safe = self.active_safe();
 
                 for (addr, value) in &undo.previous_values {
                     if cancel.is_cancelled() {
                         break;
+                    }
+                    if safe.as_ref().is_some_and(|s| s.blocks(addr)) {
+                        skipped += 1;
+                        continue;
                     }
                     // Force-send (no live read): like recall, undo must not trust
                     // the lossy live mirror. `send_now` sends unconditionally, so
@@ -3748,6 +3836,341 @@ mod tests {
         assert!(!result.cancelled);
         assert!(result.parameters_sent >= 2, "{result:?}");
         assert!(!dirty.read().await.is_suppressed());
+    }
+
+    // ── The show's safe ─────────────────────────────────────────────────
+
+    fn input_addr(ch: u16, parameter: ParameterPath) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(ch),
+            parameter,
+        }
+    }
+
+    /// A safe (switched on) holding back exactly these parameters.
+    fn safe_of(cells: &[ParameterAddress]) -> ParameterSafe {
+        let mut safe = ParameterSafe::default();
+        for addr in cells {
+            safe.channel_paths
+                .entry(addr.channel.clone())
+                .or_default()
+                .insert(addr.parameter.clone());
+        }
+        safe
+    }
+
+    /// Snapshot storing a fader and a mute on Input 1, both in its scope.
+    fn fader_and_mute_snapshot() -> (Snapshot, ParameterAddress, ParameterAddress) {
+        let fader = input_addr(1, ParameterPath::Fader);
+        let mute = input_addr(1, ParameterPath::Mute);
+        let scope = ScopeTemplate::new(
+            "s".into(),
+            vec![ChannelScope::from_sections(
+                ChannelId::Input(1),
+                HashSet::from([ParameterSection::FaderMutePan]),
+            )],
+        );
+        let values = HashMap::from([
+            (fader.clone(), ParameterValue::Float(-5.0)),
+            (mute.clone(), ParameterValue::Bool(true)),
+        ]);
+        let snapshot = Snapshot::new(
+            "Snap".into(),
+            scope,
+            SnapshotData { values },
+            SnapshotKind::ApplyOnSave,
+        );
+        (snapshot, fader, mute)
+    }
+
+    /// The safe overrides the scope: an in-scope parameter that is safed is
+    /// not sent, and is sent again once the safe is switched off. The engine
+    /// reads the shared handle at each recall, so the switch acts at once.
+    #[tokio::test]
+    async fn recall_leaves_a_safed_parameter_alone() {
+        let (mut engine, state) = setup_test().await;
+        let (snapshot, fader, mute) = fader_and_mute_snapshot();
+        let shared = SharedParameterSafe::new(safe_of(std::slice::from_ref(&mute)));
+        engine.set_parameter_safe(shared.clone());
+
+        let result = engine
+            .recall(&snapshot, &snapshot.scope, &no_palettes(), false)
+            .await;
+        assert_eq!(result.parameters_sent, 1);
+        assert_eq!(
+            result.parameters_skipped, 1,
+            "the safed one counts as skipped"
+        );
+        {
+            let st = state.read().await;
+            assert_eq!(st.get(&fader), Some(&ParameterValue::Float(-5.0)));
+            assert_eq!(st.get(&mute), None, "the safed parameter was not sent");
+        }
+
+        // Switched off: the matrix is kept but nothing is held back.
+        let mut off = safe_of(std::slice::from_ref(&mute));
+        off.enabled = false;
+        shared.set(off);
+        let result = engine
+            .recall(&snapshot, &snapshot.scope, &no_palettes(), false)
+            .await;
+        assert_eq!(result.parameters_sent, 2);
+        assert_eq!(
+            state.read().await.get(&mute),
+            Some(&ParameterValue::Bool(true))
+        );
+    }
+
+    /// "Recall full" ignores the scope, not the safe.
+    #[tokio::test]
+    async fn recall_full_honours_the_safe() {
+        let (mut engine, state) = setup_test().await;
+        let (snapshot, fader, mute) = fader_and_mute_snapshot();
+        engine.set_parameter_safe(SharedParameterSafe::new(safe_of(std::slice::from_ref(
+            &fader,
+        ))));
+
+        let result = engine
+            .recall(&snapshot, &snapshot.scope, &no_palettes(), true)
+            .await;
+        assert_eq!(result.parameters_sent, 1);
+        let st = state.read().await;
+        assert_eq!(st.get(&fader), None);
+        assert_eq!(st.get(&mute), Some(&ParameterValue::Bool(true)));
+    }
+
+    /// A cue recall (instant path) honours the safe too.
+    #[tokio::test]
+    async fn cue_recall_honours_the_safe() {
+        let (mut engine, state) = setup_test().await;
+        let (snapshot, fader, mute) = fader_and_mute_snapshot();
+        engine.set_parameter_safe(SharedParameterSafe::new(safe_of(std::slice::from_ref(
+            &mute,
+        ))));
+        let cue = crate::model::snapshot::Cue::new(1.0, "Cue".into()).with_snapshot_id(snapshot.id);
+
+        let result = engine
+            .recall_cue(&cue, Some(&snapshot), &no_palettes(), false)
+            .await;
+        assert_eq!(result.parameters_sent, 1);
+        let st = state.read().await;
+        assert_eq!(st.get(&fader), Some(&ParameterValue::Float(-5.0)));
+        assert_eq!(st.get(&mute), None);
+    }
+
+    /// The timed path (a scope with a fade) drops safed parameters before it
+    /// groups them, so neither the fade nor the discrete sends touch them.
+    #[tokio::test]
+    async fn timed_cue_recall_honours_the_safe() {
+        use crate::model::snapshot::CategoryTiming;
+
+        let (mut engine, state) = setup_test().await;
+        let fader = input_addr(1, ParameterPath::Fader);
+        let mute = input_addr(1, ParameterPath::Mute);
+        let pan = input_addr(1, ParameterPath::Pan);
+        state
+            .write()
+            .await
+            .update(fader.clone(), ParameterValue::Float(0.0));
+
+        let mut channel_scope = ChannelScope::from_sections(
+            ChannelId::Input(1),
+            HashSet::from([ParameterSection::FaderMutePan]),
+        );
+        channel_scope.category_timings.insert(
+            TimingCategory::Fader,
+            CategoryTiming {
+                pre_wait_secs: 0.0,
+                fade_time_secs: 0.05,
+            },
+        );
+        let scope = ScopeTemplate::new("Timed".into(), vec![channel_scope]);
+        assert!(scope.has_any_category_timing());
+        let values = HashMap::from([
+            (fader.clone(), ParameterValue::Float(-5.0)),
+            (mute.clone(), ParameterValue::Bool(true)),
+            (pan.clone(), ParameterValue::Float(0.25)),
+        ]);
+        let snapshot = Snapshot::new(
+            "Snap".into(),
+            scope,
+            SnapshotData { values },
+            SnapshotKind::ApplyOnSave,
+        );
+        let cue = crate::model::snapshot::Cue::new(1.0, "Cue".into()).with_snapshot_id(snapshot.id);
+        // Safe the faded parameter and one discrete one; the mute goes out.
+        engine.set_parameter_safe(SharedParameterSafe::new(safe_of(&[
+            fader.clone(),
+            pan.clone(),
+        ])));
+
+        let result = engine
+            .recall_cue(&cue, Some(&snapshot), &no_palettes(), false)
+            .await;
+
+        assert!(!result.cancelled);
+        assert_eq!(result.parameters_sent, 1, "{result:?}");
+        let st = state.read().await;
+        assert_eq!(st.get(&mute), Some(&ParameterValue::Bool(true)));
+        assert_eq!(
+            st.get(&fader),
+            Some(&ParameterValue::Float(0.0)),
+            "the safed fader did not fade"
+        );
+        assert_eq!(st.get(&pan), None);
+    }
+
+    /// The look-ahead cache holds values resolved before the safe was read;
+    /// the safe still applies to them.
+    #[tokio::test]
+    async fn cached_recall_honours_the_safe() {
+        let (mut engine, state) = setup_test().await;
+        let cache = Arc::new(crate::console::recall_cache::RecallCache::new());
+        engine.set_recall_cache(cache.clone());
+        let (scope, addr, snapshot) = fader_snapshot();
+        let entry = marker_entry(&snapshot, &scope, cache.generation(), &addr);
+        assert!(cache.replace_all(cache.generation(), vec![entry]));
+        engine.set_parameter_safe(SharedParameterSafe::new(safe_of(std::slice::from_ref(
+            &addr,
+        ))));
+
+        let result = engine
+            .recall(&snapshot, &scope, &no_palettes(), false)
+            .await;
+        assert_eq!(result.parameters_sent, 0);
+        assert_eq!(result.parameters_skipped, 1);
+        assert_eq!(state.read().await.get(&addr), None);
+    }
+
+    /// A value from a linked palette is sent whatever the scope, but not when
+    /// it is safed. And a palette with a safed value is not recorded as being
+    /// on the desk: once the safe is off, the next recall sends it instead of
+    /// skipping the palette as unchanged.
+    #[tokio::test]
+    async fn safed_palette_value_is_held_back_then_sent_once_the_safe_is_off() {
+        let (mut engine, state) = setup_test().await;
+        let channel = ChannelId::Input(5);
+        let palette = eq_palette(channel.clone());
+        let pid = palette.id;
+        let palettes = HashMap::from([(pid, palette)]);
+        let snap = snap_linking(&channel, pid);
+        let gain = input_addr(5, ParameterPath::EqBandGain(1));
+        let enabled = input_addr(5, ParameterPath::EqEnabled);
+        let shared = SharedParameterSafe::new(safe_of(std::slice::from_ref(&gain)));
+        engine.set_parameter_safe(shared.clone());
+
+        let r1 = engine.recall(&snap, &snap.scope, &palettes, false).await;
+        assert_eq!(r1.parameters_sent, 1, "only the palette value not safed");
+        {
+            let st = state.read().await;
+            assert_eq!(st.get(&enabled), Some(&ParameterValue::Bool(true)));
+            assert_eq!(st.get(&gain), None);
+        }
+
+        shared.set(ParameterSafe::default());
+        let r2 = engine.recall(&snap, &snap.scope, &palettes, false).await;
+        assert!(
+            r2.parameters_sent >= 1,
+            "the palette must not be skipped as already on the desk: {r2:?}"
+        );
+        assert_eq!(
+            state.read().await.get(&gain),
+            Some(&ParameterValue::Float(3.0))
+        );
+
+        // With nothing safed the palette is now fully on the desk, and the
+        // usual skip applies again.
+        let r3 = engine.recall(&snap, &snap.scope, &palettes, false).await;
+        assert_eq!(r3.parameters_sent, 0);
+    }
+
+    /// A superseded recall's end-values are handed to its successor. One
+    /// that is safed is left out, whether it was safed before the superseded
+    /// recall planned it or after.
+    #[tokio::test]
+    async fn snap_through_does_not_send_a_safed_parameter() {
+        let (mut engine, state) = setup_test().await;
+        let a_addr = input_addr(1, ParameterPath::Fader);
+        let c_addr = input_addr(3, ParameterPath::Fader);
+        let shared = SharedParameterSafe::new(safe_of(std::slice::from_ref(&a_addr)));
+        engine.set_parameter_safe(shared.clone());
+        let engine = Arc::new(engine);
+
+        // Safed BEFORE planning: recall A queues behind the gate, B supersedes
+        // it, and A's hand-off must not carry its safed fader.
+        let snap_a = fader_snap(1, -5.0);
+        let snap_b = fader_snap(2, -7.0);
+        let gate_guard = engine.recall_gate.clone().lock_owned().await;
+        let e1 = engine.clone();
+        let sa = snap_a.clone();
+        let h1 =
+            tokio::spawn(async move { e1.recall(&sa, &sa.scope, &no_palettes(), false).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let e2 = engine.clone();
+        let sb = snap_b.clone();
+        let h2 =
+            tokio::spawn(async move { e2.recall(&sb, &sb.scope, &no_palettes(), false).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(gate_guard);
+        assert!(h1.await.unwrap().cancelled);
+        let r2 = h2.await.unwrap();
+        assert_eq!(r2.parameters_sent, 1, "only the successor's own fader");
+        assert_eq!(state.read().await.get(&a_addr), None);
+
+        // Safed AFTER planning: a plan left behind holds Input 3's fader, then
+        // it is safed, then the next recall picks the plan up.
+        engine.merge_superseded_plan(99, vec![(c_addr.clone(), ParameterValue::Float(-3.0))]);
+        shared.set(safe_of(std::slice::from_ref(&c_addr)));
+        let r3 = engine
+            .recall(&snap_b, &snap_b.scope, &no_palettes(), false)
+            .await;
+        assert_eq!(r3.parameters_sent, 1);
+        assert_eq!(state.read().await.get(&c_addr), None);
+    }
+
+    /// Undo puts back what the last recall changed, except a parameter safed
+    /// since: that one stays as it is now.
+    #[tokio::test]
+    async fn undo_leaves_a_parameter_safed_since_the_recall() {
+        let (mut engine, state) = setup_test().await;
+        let (snapshot, fader, mute) = fader_and_mute_snapshot();
+        let shared = SharedParameterSafe::default();
+        engine.set_parameter_safe(shared.clone());
+        {
+            let mut st = state.write().await;
+            st.update(fader.clone(), ParameterValue::Float(0.0));
+            st.update(mute.clone(), ParameterValue::Bool(false));
+        }
+
+        let result = engine
+            .recall(&snapshot, &snapshot.scope, &no_palettes(), false)
+            .await;
+        assert_eq!(result.parameters_sent, 2);
+
+        shared.set(safe_of(std::slice::from_ref(&fader)));
+        let undone = engine.undo_recall().await.expect("an undo was stored");
+        assert_eq!(undone.parameters_sent, 1);
+        assert_eq!(undone.parameters_skipped, 1);
+        let st = state.read().await;
+        assert_eq!(st.get(&mute), Some(&ParameterValue::Bool(false)));
+        assert_eq!(
+            st.get(&fader),
+            Some(&ParameterValue::Float(-5.0)),
+            "the safed fader keeps the recalled value"
+        );
+    }
+
+    /// The palette Revert button is not a recall: it sends the palette's
+    /// stored values, safed or not.
+    #[tokio::test]
+    async fn palette_revert_ignores_the_safe() {
+        let (mut engine, _state) = setup_test().await;
+        let palette = eq_palette(ChannelId::Input(5));
+        engine.set_parameter_safe(SharedParameterSafe::new(safe_of(&[input_addr(
+            5,
+            ParameterPath::EqBandGain(1),
+        )])));
+        assert_eq!(engine.reload_palette(&palette).await, 2);
     }
 
     /// A cue's external triggers go out at GO, not once its fades end: a

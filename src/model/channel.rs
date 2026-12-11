@@ -36,6 +36,22 @@ const GP_BUS_COUNT: usize = 24;
 const GP_DEFAULT_AUX_COUNT: usize = 8;
 
 impl ChannelId {
+    /// Sort key that lists channels in desk order: by type, then by number.
+    /// Used wherever per-channel data is written to the show file, so the
+    /// same content always serializes the same way.
+    pub fn desk_order(&self) -> (u8, u16) {
+        match self {
+            ChannelId::Input(n) => (0, *n),
+            ChannelId::Aux(n) => (1, *n),
+            ChannelId::Group(n) => (2, *n),
+            ChannelId::Matrix(n) => (3, *n),
+            ChannelId::ControlGroup(n) => (4, *n),
+            ChannelId::GraphicEq(n) => (5, *n),
+            ChannelId::MatrixInput(n) => (6, *n),
+            ChannelId::Master(n) => (7, *n),
+        }
+    }
+
     /// Convert to the GP OSC unified channel number, assuming the default
     /// 8-aux bus split. See [`Self::to_gp_osc_number_with_config`].
     pub fn to_gp_osc_number(&self) -> Option<u8> {

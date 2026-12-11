@@ -233,6 +233,71 @@ mod tests {
 
     /// Drain any pending packets at the sink and report how many arrived.
     /// 100 ms timeout is plenty for loopback sends with no real network.
+    /// A trigger recall goes through the same engine as every other recall,
+    /// so the show's safe holds its parameters back: nothing reaches the
+    /// console for a snapshot whose only value is safed.
+    #[tokio::test]
+    async fn snapshot_recall_via_dispatch_honours_the_safe() {
+        use crate::model::parameter_safe::{ParameterSafe, SharedParameterSafe};
+
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client = OscClient::new(local, sink.local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let (sender, _rx) = client.into_parts();
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let pace = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut engine = SnapshotEngine::new(state.clone(), sender, pace);
+
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        let mut safe = ParameterSafe::default();
+        safe.channel_paths
+            .entry(addr.channel.clone())
+            .or_default()
+            .insert(addr.parameter.clone());
+        engine.set_parameter_safe(SharedParameterSafe::new(safe));
+        let engine = Arc::new(engine);
+
+        let mut data = SnapshotData::new();
+        data.values
+            .insert(addr.clone(), ParameterValue::Float(-10.0));
+        let scope = ScopeTemplate::new(
+            "S".into(),
+            vec![ChannelScope::from_sections(
+                ChannelId::Input(1),
+                HashSet::from([ParameterSection::FaderMutePan]),
+            )],
+        );
+        let snapshot = Snapshot::new("Verse 1".into(), scope, data, SnapshotKind::ApplyOnRecall);
+        let mut mgr_inner = CueManager::new(CueList::default());
+        mgr_inner.add_snapshot(snapshot);
+        let cue_mgr = Arc::new(RwLock::new(mgr_inner));
+
+        // Scoped and "full" trigger recalls alike.
+        for ignore_scope in [false, true] {
+            handle_trigger_event(
+                TriggerEvent::SnapshotRecall {
+                    identifier: "Verse 1".into(),
+                    ignore_scope,
+                },
+                &cue_mgr,
+                &empty_palette_manager(),
+                &empty_macro_manager(),
+                &empty_macro_engine().await,
+                &engine,
+                None,
+            )
+            .await;
+        }
+
+        assert_eq!(count_packets_on_sink(&sink).await, 0);
+        assert_eq!(state.read().await.get(&addr), None);
+    }
+
     async fn count_packets_on_sink(sink: &UdpSocket) -> usize {
         let mut buf = vec![0u8; 65536];
         let mut count = 0;

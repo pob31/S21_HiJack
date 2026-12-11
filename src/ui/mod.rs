@@ -176,6 +176,15 @@ pub enum UiEvent {
         name: String,
         ok: bool,
     },
+    /// Result of writing the scope editor's cell edits into a snapshot (OK,
+    /// or "Save and close"). `None` means no snapshot with that id was found:
+    /// it was deleted while the editor was open.
+    SnapshotEditsApplied(Option<(String, crate::model::snapshot::CellEditsApplied)>),
+    /// Result of sending one value typed in the scope editor's live entry.
+    LiveValueSent {
+        addr: crate::model::parameter::ParameterAddress,
+        sent: bool,
+    },
     CueRecalled {
         cue_number: f32,
         params_sent: usize,
@@ -225,6 +234,7 @@ pub enum UiEvent {
         save_path: String,
         conn: Option<Box<crate::persistence::show_file::ConnectionSettings>>,
         recall: crate::model::recall_scope::ConsoleRecallConfig,
+        parameter_safe: crate::model::parameter_safe::ParameterSafe,
     },
     /// A save finished. `fingerprint` is the edit fingerprint of what was
     /// written, which becomes the "no unsaved changes" baseline.

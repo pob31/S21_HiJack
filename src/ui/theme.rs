@@ -174,6 +174,31 @@ pub const SCOPE_INACTIVE_RECALLED: egui::Color32 = egui::Color32::from_rgb(0x52,
 /// Earmark color used by Phase C's dirty tracker (golden triangle in cell corner).
 pub const SCOPE_DIRTY: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xB8, 0x00);
 
+// ─── Safe colors ──────────────────────────────────────────────────────
+//
+// The show's safe (parameters no recall sends) is red everywhere: the Safe
+// tab's grid, its tab button, and the SAFE switch on the Snapshots tab. The
+// bright pair means "held back right now"; the muted pair is the same matrix
+// while the safe is switched off.
+
+/// A safed cell, or a header whose cells are all safed.
+pub const SAFE_ACTIVE: egui::Color32 = ACCENT_RED;
+/// A header with some of its cells safed.
+pub const SAFE_PARTIAL: egui::Color32 = egui::Color32::from_rgb(0x5A, 0x00, 0x00);
+/// [`SAFE_ACTIVE`] while the safe is switched off.
+pub const SAFE_OFF_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x3A, 0x3A);
+/// [`SAFE_PARTIAL`] while the safe is switched off.
+pub const SAFE_OFF_PARTIAL: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x34, 0x34);
+/// Corner mark on a scope cell the safe overrides. Brighter than
+/// [`SAFE_ACTIVE`] and outlined, so it reads on the green of a selected cell.
+pub const SAFE_MARK: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x4A, 0x4A);
+pub const SAFE_MARK_OUTLINE: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x00, 0x00);
+/// Corner mark on a scope cell with a value edit waiting for OK. Light and
+/// outlined, so it reads on green, on the blue console-recall tint and on
+/// an unselected cell alike.
+pub const STAGED_MARK: egui::Color32 = egui::Color32::from_rgb(0x6F, 0xE3, 0xFF);
+pub const STAGED_MARK_OUTLINE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x1A, 0x22);
+
 // ─── Text colors ──────────────────────────────────────────────────────
 
 pub const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);

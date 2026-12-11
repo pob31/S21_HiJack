@@ -10,6 +10,7 @@ use crate::model::monitor::MonitorClient;
 use crate::model::operating_mode::OperatingMode;
 use crate::model::palette::ChannelPalette;
 use crate::model::pan_link::PanLinkBindings;
+use crate::model::parameter_safe::ParameterSafe;
 use crate::model::recall_scope::ConsoleRecallConfig;
 use crate::model::sidecar::SidecarConfig;
 use crate::model::snapshot::{CueList, ScopeTemplate, Snapshot};
@@ -304,6 +305,11 @@ pub struct ShowFile {
     /// they were a map that could only be saved while empty.
     #[serde(default)]
     pub console_recall: ConsoleRecallConfig,
+    /// The app's own safe: parameters no recall sends, whatever a snapshot's
+    /// scope says, plus its on/off switch. Not the console's Recall Safe
+    /// above. New in v23; older show files load with nothing safed.
+    #[serde(default)]
+    pub parameter_safe: ParameterSafe,
     /// Pan link bindings: aux-send pans that follow an input's main pan.
     #[serde(default)]
     pub pan_link: PanLinkBindings,
@@ -332,7 +338,7 @@ pub struct ShowFile {
 /// The show file format this build writes, and the newest it opens. Bump it
 /// with every format change; there is one constant so a save path can't stamp
 /// a stale number (audit M5).
-pub const SHOW_FORMAT_VERSION: u32 = 22;
+pub const SHOW_FORMAT_VERSION: u32 = 23;
 
 /// A load error for text that didn't deserialize. A damaged file (not JSON,
 /// or cut short) is `InvalidData`/`UnexpectedEof`, which the UI treats as
@@ -364,6 +370,7 @@ impl ShowFile {
             monitor_clients: Vec::new(),
             gang_groups: Vec::new(),
             console_recall: ConsoleRecallConfig::default(),
+            parameter_safe: ParameterSafe::default(),
             pan_link: PanLinkBindings::default(),
             stream_deck: StreamDeckConfig::default(),
             osc_targets: Vec::new(),
@@ -442,6 +449,7 @@ impl ShowFile {
             by_id(&self.monitor_clients, |c| c.id),
             by_id(&self.gang_groups, |g| g.id),
             &self.console_recall,
+            &self.parameter_safe,
             &self.pan_link,
             &stream_deck,
             by_id(&self.osc_targets, |t| t.id),
@@ -711,6 +719,62 @@ mod tests {
         let safe = &loaded.console_recall.channel_safes[&ChannelId::ControlGroup(1)];
         assert!(safe.safe_blocks.contains(&RecallBlock::Fader));
         assert_eq!(loaded.edit_fingerprint(), show.edit_fingerprint());
+    }
+
+    /// The app's own safe is part of the show: a safed parameter and the
+    /// on/off switch are both edits, and both come back from the file.
+    #[tokio::test]
+    async fn the_parameter_safe_saves_and_loads() {
+        use crate::model::channel::ChannelId;
+        use crate::model::parameter::ParameterPath;
+
+        let mut show = ShowFile::new(ConsoleConfig::default());
+        let empty = show.edit_fingerprint();
+        for (channel, path) in [
+            (ChannelId::Group(4), ParameterPath::Fader),
+            (ChannelId::Input(7), ParameterPath::SendLevel(3)),
+            (ChannelId::Input(7), ParameterPath::Mute),
+        ] {
+            show.parameter_safe
+                .channel_paths
+                .entry(channel)
+                .or_default()
+                .insert(path);
+        }
+        let safed = show.edit_fingerprint();
+        assert_ne!(safed, empty, "a safed parameter is an edit");
+        show.parameter_safe.enabled = false;
+        assert_ne!(show.edit_fingerprint(), safed, "the switch is an edit");
+
+        let dir = std::env::temp_dir().join("s21_hijack_test");
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let path = dir.join("test_show_parameter_safe.json");
+
+        show.save(&path).await.unwrap();
+        let loaded = ShowFile::load(&path).await.unwrap();
+        let _ = tokio::fs::remove_file(&path).await;
+
+        assert_eq!(loaded.parameter_safe, show.parameter_safe);
+        assert!(!loaded.parameter_safe.enabled);
+        assert_eq!(loaded.parameter_safe.count(), 3);
+        assert_eq!(loaded.edit_fingerprint(), show.edit_fingerprint());
+    }
+
+    /// A show from before format 23 has no safe: it loads with nothing held
+    /// back and the switch on.
+    #[test]
+    fn a_show_without_a_parameter_safe_loads_with_none() {
+        let mut older = serde_json::to_value(ShowFile::new(ConsoleConfig::default())).unwrap();
+        older["version"] = serde_json::json!(22);
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("parameter_safe")
+            .expect("a new show writes the safe");
+
+        let loaded = ShowFile::from_json(&older.to_string()).unwrap();
+        assert!(loaded.parameter_safe.is_empty());
+        assert!(loaded.parameter_safe.enabled);
     }
 
     #[tokio::test]

@@ -249,6 +249,7 @@ pub enum HelpKey {
     SnapshotGodotExportConsole,
     CueAdd,
     CueSaveChanges,
+    CueDiscardChanges,
 
     // ── Scope-editor templates ──
     ScopeTemplateLoad,
@@ -276,6 +277,20 @@ pub enum HelpKey {
     ScopeClearAll,
     ScopeClearChanges,
     ScopeClearChangesDisabled,
+    ScopeModeSafe,
+    ScopeSafeToggle,
+    ScopeSafeClearAll,
+    ScopeSafedCell,
+    SnapshotSafeToggle,
+    SnapshotSafeEmpty,
+    ScopeCellEditorValue,
+    ScopeCellEditorSend,
+    ScopeCellEditorTiming,
+    ScopeCellEditorInScope,
+    ScopeCellEditorInScopeAuto,
+    ScopeCloseSave,
+    ScopeCloseDiscard,
+    ScopeEditOpen,
 
     // ── Setup modes / network ──
     UiModeFull,
@@ -1266,6 +1281,10 @@ fn meta(key: HelpKey) -> HelpMeta {
             "Add a new cue to the list from the fields above.",
         ),
         CueSaveChanges => ("cue.save_changes", "Save the edits to the selected cue."),
+        CueDiscardChanges => (
+            "cue.discard_changes",
+            "Drop the unsaved edits to this cue and go where you clicked.",
+        ),
 
         // ── Scope-editor templates ──
         ScopeTemplateLoad => (
@@ -1355,6 +1374,77 @@ fn meta(key: HelpKey) -> HelpMeta {
             "scope.clear_changes_disabled",
             "No unsent changes to clear.",
         ),
+        ScopeModeSafe => (
+            "scope.mode_safe",
+            "Edit the show's safe: parameters that no recall sends, whatever a \
+             snapshot's scope says. One matrix for the whole show, saved with \
+             it, and it acts as you edit it. Saving is not affected: a capture \
+             still stores these parameters. This is the app's own safe, not the \
+             console's Recall Safe.",
+        ),
+        ScopeSafeToggle => (
+            "scope.safe_toggle",
+            "Switch the whole safe on or off. Off keeps the matrix but recalls \
+             ignore it, to compare a recall with and without the safes.",
+        ),
+        ScopeSafeClearAll => (
+            "scope.safe_clear_all",
+            "Un-safe every parameter. The next recall sends them again.",
+        ),
+        ScopeSafedCell => (
+            "scope.safed_cell",
+            "Safed: recalls do not send this parameter, in scope or not (Safe tab).",
+        ),
+        SnapshotSafeToggle => (
+            "snapshot.safe_toggle",
+            "The show's safe holds some parameters back from every recall. \
+             Click to switch it on or off. Choose the parameters in the scope \
+             editor's Safe tab.",
+        ),
+        SnapshotSafeEmpty => (
+            "snapshot.safe_empty",
+            "No parameter is safed. To hold parameters back from every recall, \
+             open Edit Scope… and use the Safe tab.",
+        ),
+        ScopeCellEditorValue => (
+            "scope.cell_editor_value",
+            "The value the selected snapshot stores for this cell. Enter, or a \
+             click elsewhere, keeps the edit; Esc drops it. Nothing is written \
+             to the snapshot until the scope window's OK.",
+        ),
+        ScopeCellEditorSend => (
+            "scope.cell_editor_send",
+            "Send this value to the console now. No snapshot is selected, so \
+             there is nothing to store it in. It acts like a move on the desk \
+             and is not undone by Cancel.",
+        ),
+        ScopeCellEditorTiming => (
+            "scope.cell_editor_timing",
+            "Set this cell's time in seconds, 0 to 30.",
+        ),
+        ScopeCellEditorInScope => (
+            "scope.cell_editor_in_scope",
+            "Put this cell in or out of the scope. With a snapshot selected, OK \
+             also writes this choice to that snapshot's own scope, for this \
+             cell only.",
+        ),
+        ScopeCellEditorInScopeAuto => (
+            "scope.cell_editor_in_scope_auto",
+            "Auto-preselect modified is choosing the scope. Switch it off to \
+             put a cell in or out by hand.",
+        ),
+        ScopeCloseSave => (
+            "scope.close_save",
+            "Keep everything as edited, as OK does: the working scope, \
+             pre-waits, fades and safes stay, and cell edits are written to \
+             their snapshot.",
+        ),
+        ScopeCloseDiscard => (
+            "scope.close_discard",
+            "Put the working scope, pre-waits, fades and safes back as they \
+             were when the window opened, and drop the cell edits.",
+        ),
+        ScopeEditOpen => ("scope.edit_open", "The scope window is already open."),
 
         // ── Setup modes / network ──
         UiModeFull => (
@@ -1489,10 +1579,11 @@ fn meta(key: HelpKey) -> HelpMeta {
         SnapshotEditScope => (
             "snapshot.edit_scope",
             "Open the scope editor, seeded from the selected snapshot's scope. \
-             OK sets the WORKING scope used by the next capture / re-capture — \
-             it never modifies a snapshot. To write a scope onto the selected \
-             snapshot, use 'Apply Scope to Snapshot' in the editor, or \
-             re-capture.",
+             OK sets the WORKING scope used by the next capture / re-capture. \
+             To write a scope onto the selected snapshot, use 'Apply Scope to \
+             Snapshot' in the editor, or re-capture. Right-click a cell in the \
+             editor to change the value the snapshot stores for it; OK saves \
+             those edits.",
         ),
         SnapshotEditExistingScope => (
             "snapshot.edit_existing_scope",
@@ -1523,8 +1614,10 @@ fn meta(key: HelpKey) -> HelpMeta {
         ScopeEditorOk => (
             "scope.editor_ok",
             "Set this as the WORKING scope used by the next capture or \
-             re-capture. Does not modify any snapshot — use 'Apply Scope to \
-             Snapshot' for that.",
+             re-capture. It does not write the scope to a snapshot (use 'Apply \
+             Scope to Snapshot' for that), but it does save the cell edits \
+             made with a right-click: their values, and for those cells their \
+             place in the snapshot's scope.",
         ),
         ScopeEditorApplyToSnapshot => (
             "scope.editor_apply_to_snapshot",
@@ -2185,6 +2278,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SnapshotGodotExportConsole,
     HelpKey::CueAdd,
     HelpKey::CueSaveChanges,
+    HelpKey::CueDiscardChanges,
     HelpKey::ScopeTemplateLoad,
     HelpKey::ScopeTemplateSave,
     HelpKey::MonitorPickerCancel,
@@ -2204,6 +2298,20 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::ScopeClearAll,
     HelpKey::ScopeClearChanges,
     HelpKey::ScopeClearChangesDisabled,
+    HelpKey::ScopeModeSafe,
+    HelpKey::ScopeSafeToggle,
+    HelpKey::ScopeSafeClearAll,
+    HelpKey::ScopeSafedCell,
+    HelpKey::SnapshotSafeToggle,
+    HelpKey::SnapshotSafeEmpty,
+    HelpKey::ScopeCellEditorValue,
+    HelpKey::ScopeCellEditorSend,
+    HelpKey::ScopeCellEditorTiming,
+    HelpKey::ScopeCellEditorInScope,
+    HelpKey::ScopeCellEditorInScopeAuto,
+    HelpKey::ScopeCloseSave,
+    HelpKey::ScopeCloseDiscard,
+    HelpKey::ScopeEditOpen,
     HelpKey::UiModeFull,
     HelpKey::UiModeLiveMusic,
     HelpKey::UiModeTheatre,

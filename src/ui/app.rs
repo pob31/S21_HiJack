@@ -17,6 +17,7 @@ use crate::model::dirty_tracker::DirtyTracker;
 use crate::model::operating_mode::OperatingMode;
 use crate::model::osc_log::OscLog;
 use crate::model::pan_link::PanLinkBindings;
+use crate::model::parameter_safe::SharedParameterSafe;
 use crate::model::recall_progress::ProgressBars;
 use crate::model::snapshot::CueList;
 use crate::model::state::ConsoleState;
@@ -236,6 +237,13 @@ pub struct HiJackApp {
     /// Direction snapshot recalls flow between app and console (Off /
     /// App→Console / Console→App). Mirrored from `ConnectionSettings`.
     pub snapshot_sync_direction: SharedSyncDirection,
+    /// The show's safe as the recall engine reads it: parameters no recall
+    /// may send. The scope editor holds the copy being edited and every
+    /// change is published here (`publish_parameter_safe`). Lives as long as
+    /// the app, so each engine built on connect shares the same one.
+    pub parameter_safe: SharedParameterSafe,
+    /// `ScopeEditorState::safe_rev` of the safe last published.
+    published_safe_rev: u64,
     /// Inter-message pacing (μs) shared between snapshot recall and
     /// macro OSC sends. 0 = no pacing. Owned at the app level so the
     /// Advanced Settings panel and both engines see one consistent
@@ -543,6 +551,8 @@ impl HiJackApp {
             offline_mode: Arc::new(AtomicBool::new(false)),
             auto_update_on_recall: Arc::new(AtomicBool::new(false)),
             snapshot_sync_direction: SharedSyncDirection::default(),
+            parameter_safe: SharedParameterSafe::default(),
+            published_safe_rev: 0,
             send_pace_us: Arc::new(std::sync::atomic::AtomicU64::new(prefs.send_pace_us)),
             progress: ProgressBars::new(),
             progress_ui_in: RecallProgressUi::default(),
@@ -1235,6 +1245,39 @@ impl HiJackApp {
                         format!("Scope not applied — snapshot '{name}' no longer exists").into()
                     });
                 }
+                UiEvent::SnapshotEditsApplied(result) => {
+                    self.snapshots.status_message = Some(match result {
+                        Some((name, applied)) if applied.any() => {
+                            let mut parts: Vec<String> = Vec::new();
+                            if applied.values > 0 {
+                                parts.push(format!(
+                                    "{} value{}",
+                                    applied.values,
+                                    if applied.values == 1 { "" } else { "s" }
+                                ));
+                            }
+                            if applied.scope > 0 {
+                                parts.push(format!(
+                                    "{} scope change{}",
+                                    applied.scope,
+                                    if applied.scope == 1 { "" } else { "s" }
+                                ));
+                            }
+                            format!("Saved {} to '{name}'", parts.join(" and ")).into()
+                        }
+                        Some((name, _)) => {
+                            format!("'{name}' already held those values: nothing to save").into()
+                        }
+                        None => "Cell edits not saved: the snapshot no longer exists".into(),
+                    });
+                }
+                UiEvent::LiveValueSent { addr, sent } => {
+                    self.snapshots.status_message = Some(if sent {
+                        format!("Sent {addr} to the console").into()
+                    } else {
+                        format!("{addr} could not be sent on this connection").into()
+                    });
+                }
                 UiEvent::CueRecalled { .. } => {
                     // The Live tab used to surface a "Cue X.Y recalled
                     // (N params)" line here; now that the transport
@@ -1322,6 +1365,7 @@ impl HiJackApp {
                     save_path,
                     conn,
                     recall,
+                    parameter_safe,
                 } => {
                     let recovered = from != save_path;
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
@@ -1348,6 +1392,13 @@ impl HiJackApp {
                         .sidecar_svc_tx
                         .send(crate::console::sidecar_service::SvcCmd::SyncSurface);
                     self.snapshots.scope_editor.console_recall = recall;
+                    self.snapshots
+                        .scope_editor
+                        .set_safe_from_show(parameter_safe);
+                    self.publish_parameter_safe();
+                    // Cell edits waiting for OK belonged to the old show's
+                    // snapshots.
+                    self.snapshots.scope_editor.drop_staged_edits();
                     self.after_show_switch();
                     if let Some(c) = &conn {
                         self.auto_update_on_recall
@@ -1501,6 +1552,11 @@ impl HiJackApp {
                     self.snapshot_sync_direction
                         .set(defaults.effective_sync_direction());
                     self.snapshots.scope_editor.console_recall = Default::default();
+                    self.snapshots
+                        .scope_editor
+                        .set_safe_from_show(Default::default());
+                    self.publish_parameter_safe();
+                    self.snapshots.scope_editor.drop_staged_edits();
                     // The sidecar's binding table is now empty.
                     let _ = self
                         .sidecar_svc_tx
@@ -1698,6 +1754,7 @@ impl HiJackApp {
                         &self.offline_mode,
                         &self.auto_update_on_recall,
                         &self.snapshot_sync_direction,
+                        &self.parameter_safe,
                         &self.dirty_tracker,
                         &self.last_received,
                         &self.pending_engines,
@@ -1967,6 +2024,80 @@ impl HiJackApp {
         self.streamdeck_target = Some(want);
     }
 
+    /// True if the scope window is open with changes that would be lost,
+    /// in which case its "discard / save and close / stay" question is
+    /// raised. Quit, Open and New wait for the answer: cell edits staged in
+    /// the window are in no show file yet, and the working scope, timings
+    /// and safe would otherwise be kept or dropped without the operator
+    /// being asked.
+    fn scope_window_asks_first(&mut self) -> bool {
+        let editor = &mut self.snapshots.scope_editor;
+        if editor.window_open && editor.has_unsaved_changes() {
+            editor.close_prompt = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Write the scope editor's cell edits into one snapshot (stored values
+    /// and, per cell, its place in the snapshot's own scope). A merge under
+    /// the cue manager's lock; the result comes back as a status message.
+    fn spawn_snapshot_edits(
+        &self,
+        snapshot_id: uuid::Uuid,
+        edits: Vec<crate::model::snapshot::SnapshotCellEdit>,
+        (aux, group, matrix): (u16, u16, u16),
+    ) {
+        let cue_mgr = self.cue_manager.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result =
+                cue_mgr
+                    .write()
+                    .await
+                    .apply_snapshot_edits(snapshot_id, &edits, aux, group, matrix);
+            let _ = tx.send(UiEvent::SnapshotEditsApplied(result));
+        });
+    }
+
+    /// Send one value typed in the scope editor's live entry to the console.
+    /// Returns why not, when it is refused. Refused offline: an offline send
+    /// reports success without sending, and the mirror would then show a
+    /// value the desk never got. The result of a send that does go out comes
+    /// back as `UiEvent::LiveValueSent`.
+    fn send_live_value(
+        &self,
+        addr: crate::model::parameter::ParameterAddress,
+        value: crate::model::parameter::ParameterValue,
+    ) -> Option<&'static str> {
+        if self.offline_mode.load(Ordering::Relaxed) {
+            return Some("Offline mode: nothing was sent");
+        }
+        let Some(link) = self.sidecar_senders_tx.borrow().clone() else {
+            return Some("Not connected: nothing was sent");
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let sent =
+                crate::console::inbound::send_operator_value(&link.tx, &link.daemon, &addr, value)
+                    .await
+                    .is_sent();
+            let _ = tx.send(UiEvent::LiveValueSent { addr, sent });
+        });
+        None
+    }
+
+    /// Hand the editor's safe to the recall engine if it changed since the
+    /// last call. Cheap when nothing changed: one integer compare.
+    fn publish_parameter_safe(&mut self) {
+        let editor = &self.snapshots.scope_editor;
+        if editor.safe_rev() != self.published_safe_rev {
+            self.parameter_safe.set(editor.safe().clone());
+            self.published_safe_rev = editor.safe_rev();
+        }
+    }
+
     /// Tidy up after Open or New has replaced the show (audit M4). The deck
     /// is repainted from the new show's buttons: `sync_streamdeck_target`
     /// only reconnects when the device changes, so the same deck kept the old
@@ -2183,6 +2314,7 @@ impl HiJackApp {
             self.snapshot_sync_direction.get(),
         );
         let console_recall = self.snapshots.scope_editor.console_recall.clone();
+        let parameter_safe = (*self.parameter_safe.get()).clone();
         let baseline = self.saved_fingerprint;
 
         let st = self.state.clone();
@@ -2227,6 +2359,7 @@ impl HiJackApp {
                 &sc,
                 conn,
                 console_recall,
+                parameter_safe,
             )
             .await;
 
@@ -2495,6 +2628,7 @@ impl HiJackApp {
                     self.auto_update_on_recall.load(Ordering::Relaxed),
                     self.snapshot_sync_direction.get(),
                     self.snapshots.scope_editor.console_recall.clone(),
+                    (*self.parameter_safe.get()).clone(),
                     &self.runtime,
                     &self.ui_tx,
                 );
@@ -2767,6 +2901,8 @@ impl HiJackApp {
                 self.snapshot_sync_direction.get(),
             ),
             self.snapshots.scope_editor.console_recall.clone(),
+            // As the recall engine has it, so what is saved is what acts.
+            (*self.parameter_safe.get()).clone(),
         );
         // The timeout is built inside the async block: tokio timers need the
         // runtime as they're created, and the UI thread is not inside it.
@@ -2881,6 +3017,8 @@ impl HiJackApp {
             &self.sidecar_config,
             conn,
             self.snapshots.scope_editor.console_recall.clone(),
+            // As the recall engine has it, so what is saved is what acts.
+            (*self.parameter_safe.get()).clone(),
         );
         // This blocks the UI thread, so it can't wait on the locks for ever.
         // Timeouts are built inside the async blocks (see
@@ -3141,6 +3279,10 @@ impl eframe::App for HiJackApp {
         // nothing to lose — the close proceeds normally.
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
             if self.unsaved_prompt.is_some() || self.confirm_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.scope_window_asks_first() {
+                // The scope window holds changes that are in no show file
+                // yet: settle those first, then quit again.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.has_unsaved_changes() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3877,6 +4019,7 @@ impl eframe::App for HiJackApp {
                         &self.auto_update_on_recall,
                         &self.snapshot_sync_direction,
                         &self.snapshots.scope_editor.console_recall,
+                        &self.parameter_safe,
                         &self.dirty_tracker,
                         &self.last_received,
                         &self.pending_engines,
@@ -4029,9 +4172,11 @@ impl eframe::App for HiJackApp {
         // frame will redraw.
         if self.snapshots.scope_editor.window_open {
             // The editor always edits the WORKING scope (used by the next
-            // capture / re-capture). OK never writes to a snapshot — only the
-            // editor's "Apply Scope to Snapshot" action does, targeting the
-            // currently-SELECTED snapshot. Both the title and the footer group
+            // capture / re-capture). OK never writes that scope to a snapshot:
+            // only the editor's "Apply Scope to Snapshot" action does,
+            // targeting the currently-SELECTED snapshot. (OK does write the
+            // cell edits made with the right-click editor, see
+            // `spawn_snapshot_edits`.) Both the title and the footer group
             // name that target, and the target carries the count of cues whose
             // scope_override would mask a scope edit.
             let apply_target = self.snapshots.selected_snapshot_id.and_then(|id| {
@@ -4051,6 +4196,19 @@ impl eframe::App for HiJackApp {
             };
             if let Ok(state_guard) = self.state.try_read() {
                 let dirty_guard = self.dirty_tracker.try_read().ok();
+                // What the right-click editor works on, and whether a live
+                // value can go to the console right now.
+                let env = super::scope_editor::ScopeWindowEnv {
+                    selected_snapshot: self.snapshots.selected_snapshot_id,
+                    palette_manager: &self.palette_manager,
+                    live: if self.offline_mode.load(Ordering::Relaxed) {
+                        super::scope_editor::LiveLink::Offline
+                    } else if self.sidecar_senders_tx.borrow().is_some() {
+                        super::scope_editor::LiveLink::Ready
+                    } else {
+                        super::scope_editor::LiveLink::Disconnected
+                    },
+                };
                 let outcome = super::scope_editor::draw_scope_window(
                     ctx,
                     &mut self.snapshots.scope_editor,
@@ -4060,9 +4218,35 @@ impl eframe::App for HiJackApp {
                     &self.runtime,
                     &window_title,
                     apply_target.as_ref(),
+                    &env,
+                );
+                // Bus counts, for expanding a legacy scope section when a
+                // cell edit takes one parameter out of it.
+                let counts = (
+                    state_guard.config.aux_output_count,
+                    state_guard.config.group_output_count,
+                    state_guard.config.matrix_input_count,
                 );
                 drop(dirty_guard);
                 drop(state_guard);
+
+                // OK (or "Save and close"): write the cell edits made with
+                // the right-click editor into their snapshots.
+                for (snapshot_id, edits) in outcome.snapshot_edits {
+                    self.spawn_snapshot_edits(snapshot_id, edits, counts);
+                }
+                // A live value confirmed in the right-click editor.
+                if let Some((addr, value)) = outcome.live_send
+                    && let Some(refused) = self.send_live_value(addr, value)
+                {
+                    self.snapshots.status_message = Some(refused.into());
+                }
+
+                // Cancel (or the X) put the safe matrix back: its edits had
+                // been acting on recalls since they were made, so say so.
+                if outcome.safe_reverted {
+                    self.snapshots.status_message = Some("Safe changes discarded (Cancel)".into());
+                }
 
                 // Phase C: the toolbar can request a dirty-tracker clear.
                 // We can only fulfil it after dropping the read borrow, so
@@ -4096,6 +4280,10 @@ impl eframe::App for HiJackApp {
             }
         }
 
+        // The safe acts as it is edited: hand the recall engine every change
+        // made in the scope window or with the Snapshots tab's SAFE switch.
+        self.publish_parameter_safe();
+
         // A show double-clicked in Finder (macOS) opens like Open… does.
         if let Some(path) = super::open_documents::take() {
             self.setup.pending_show_action = Some(super::setup_tab::ShowAction::Open(path));
@@ -4103,7 +4291,10 @@ impl eframe::App for HiJackApp {
 
         // Open / New from the Setup tab: check for unsaved changes first.
         if let Some(action) = self.setup.pending_show_action.take() {
-            if self.has_unsaved_changes() {
+            if self.scope_window_asks_first() {
+                // Dropped, not queued: the operator answers the scope
+                // window's question, then asks for Open or New again.
+            } else if self.has_unsaved_changes() {
                 self.unsaved_prompt = Some(UnsavedPrompt::new(AfterUnsavedPrompt::Show(action)));
             } else {
                 self.carry_out_show_action(action);

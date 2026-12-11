@@ -129,6 +129,29 @@ pub async fn apply_operator_change(
     apply_parameter_change(daemon, addr, value, InboundSource::Sidecar, false).await;
 }
 
+/// Send one value the operator typed in the app (the scope editor's live
+/// entry) to the desk, then run the chain a move on the desk runs: the mirror
+/// follows, the cell is marked changed, a fade on that parameter stops, and
+/// gangs and pan link propagate. The same two steps as a fader-sidecar move.
+///
+/// It does not go through the recall engine, so the show's safe, which holds
+/// parameters back from recalls, does not apply: this is a deliberate change
+/// of one value, not a recall. Returns how the send went; the chain runs
+/// only if it was sent.
+pub async fn send_operator_value(
+    tx: &crate::console::console_tx::ConsoleTx,
+    daemon: &DaemonState,
+    addr: &ParameterAddress,
+    value: ParameterValue,
+) -> crate::console::console_tx::SendOutcome {
+    let value = addr.parameter.clamp_value_with_profile(value, tx.profile());
+    let outcome = tx.send_parameter(addr, &value).await;
+    if outcome.is_sent() {
+        apply_operator_change(daemon, addr, &value).await;
+    }
+    outcome
+}
+
 /// The chain behind [`apply_inbound_parameter`] and [`apply_operator_change`].
 async fn apply_parameter_change(
     daemon: &DaemonState,
@@ -644,5 +667,64 @@ mod tests {
             .expect("the move should finish once state is free")
             .unwrap();
         assert_eq!(daemon.state.read().await.get(&fader(2)), Some(&f(-10.0)));
+    }
+
+    /// A value typed in the scope editor's live entry: it goes to the desk
+    /// (clamped to what the parameter can take) and the mirror follows, as
+    /// for a move on the desk.
+    #[tokio::test]
+    async fn a_typed_live_value_is_sent_and_mirrored() {
+        use crate::console::console_tx::ConsoleTx;
+        use crate::osc::client::OscClient;
+        use std::net::SocketAddr;
+        use tokio::net::UdpSocket;
+
+        let desk = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client = OscClient::new(local, desk.local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let (sender, _rx) = client.into_parts();
+        let tx = ConsoleTx::new(sender);
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+
+        let fader = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        let pan = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Pan,
+        };
+        assert!(
+            send_operator_value(&tx, &daemon, &fader, ParameterValue::Float(-6.0))
+                .await
+                .is_sent()
+        );
+        // Out of range for a pan: held at the end of its travel.
+        assert!(
+            send_operator_value(&tx, &daemon, &pan, ParameterValue::Float(2.0))
+                .await
+                .is_sent()
+        );
+
+        let mirror = state.read().await;
+        assert_eq!(mirror.get(&fader), Some(&ParameterValue::Float(-6.0)));
+        assert_eq!(mirror.get(&pan), Some(&ParameterValue::Float(1.0)));
+        drop(mirror);
+
+        let mut buf = vec![0u8; 2048];
+        let mut packets = 0;
+        while let Ok(Ok(_)) = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            desk.recv_from(&mut buf),
+        )
+        .await
+        {
+            packets += 1;
+        }
+        assert_eq!(packets, 2, "one packet per value");
     }
 }

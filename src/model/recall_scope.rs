@@ -318,20 +318,6 @@ mod channel_safes_serde {
         LegacyMap(HashMap<String, serde::de::IgnoredAny>),
     }
 
-    /// Channel types in desk order, then by number.
-    fn order(channel: &ChannelId) -> (u8, u16) {
-        match channel {
-            ChannelId::Input(n) => (0, *n),
-            ChannelId::Aux(n) => (1, *n),
-            ChannelId::Group(n) => (2, *n),
-            ChannelId::Matrix(n) => (3, *n),
-            ChannelId::ControlGroup(n) => (4, *n),
-            ChannelId::GraphicEq(n) => (5, *n),
-            ChannelId::MatrixInput(n) => (6, *n),
-            ChannelId::Master(n) => (7, *n),
-        }
-    }
-
     pub fn serialize<S>(
         map: &HashMap<ChannelId, ChannelRecallSafe>,
         serializer: S,
@@ -351,7 +337,7 @@ mod channel_safes_serde {
                 }
             })
             .collect();
-        entries.sort_by_key(|e| order(&e.channel));
+        entries.sort_by_key(|e| e.channel.desk_order());
         entries.serialize(serializer)
     }
 

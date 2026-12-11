@@ -423,7 +423,7 @@ fn toggle_value(current: &ParameterValue) -> ParameterValue {
 /// trim and the like past their ends, and send that to the desk (audit M18).
 /// Pan-family limits come from `ParameterPath::clamp_value`; fader-driven
 /// levels stay between off and +10 dB, the top of the fader; the rest use
-/// [`documented_range`].
+/// `ParameterPath::documented_range`.
 fn clamp_relative(
     path: &crate::model::parameter::ParameterPath,
     value: ParameterValue,
@@ -432,53 +432,16 @@ fn clamp_relative(
         ParameterValue::Float(f) if path.is_fader_level() => {
             ParameterValue::Float(f.clamp(crate::model::parameter::FADER_INF_DB, 10.0))
         }
-        ParameterValue::Float(f) => match documented_range(path) {
+        ParameterValue::Float(f) => match path.documented_range() {
             Some((lo, hi)) => ParameterValue::Float(f.clamp(lo, hi)),
             None => ParameterValue::Float(f),
         },
-        ParameterValue::Int(i) => match documented_range(path) {
+        ParameterValue::Int(i) => match path.documented_range() {
             Some((lo, hi)) => ParameterValue::Int(i.clamp(lo as i32, hi as i32)),
             None => ParameterValue::Int(i),
         },
         v => v,
     }
-}
-
-/// A parameter's range as the S-series GP OSC documents it
-/// (Documentation/PRD.md §3.1.3), for the parameters a relative macro step
-/// can push past an end. `None` where there's no documented range.
-fn documented_range(path: &crate::model::parameter::ParameterPath) -> Option<(f32, f32)> {
-    use crate::model::parameter::ParameterPath as P;
-    Some(match path {
-        P::Trim => (-40.0, 40.0),
-        P::DelayTime => (0.0, 0.682),
-        P::DigitubeDrive => (0.1, 50.0),
-        P::DigitubeBias => (0.0, 6.0),
-        P::Polarity => (0.0, 3.0),
-        P::HighpassFrequency
-        | P::LowpassFrequency
-        | P::EqBandFrequency(_)
-        | P::Dyn1CrossoverHigh
-        | P::Dyn1CrossoverLow
-        | P::Dyn2Highpass
-        | P::Dyn2Lowpass => (20.0, 20_000.0),
-        P::EqBandGain(_) => (-18.0, 18.0),
-        P::EqBandQ(_) => (0.1, 20.0),
-        P::EqBandDynThreshold(_) | P::Dyn1Threshold(_) | P::Dyn2Threshold => (-60.0, 0.0),
-        P::EqBandDynRatio(_) => (1.0, 10.0),
-        P::Dyn1Ratio(_) | P::Dyn2Ratio => (1.0, 50.0),
-        P::EqBandDynAttack(_) | P::Dyn1Attack(_) | P::Dyn2Attack => (0.0005, 0.1),
-        P::EqBandDynRelease(_) => (0.01, 10.0),
-        P::Dyn1Release(_) | P::Dyn2Release => (0.005, 5.0),
-        P::Dyn1Gain(_) | P::Dyn2Gain => (0.0, 40.0),
-        P::Dyn2Range => (-90.0, 0.0),
-        P::Dyn2Hold => (0.002, 2.0),
-        P::Dyn1Knee(_) | P::Dyn2Knee => (0.0, 2.0),
-        P::Dyn1Mode => (0.0, 1.0),
-        P::Dyn2Mode => (0.0, 2.0),
-        P::GeqBandGain(_) => (-12.0, 12.0),
-        _ => return None,
-    })
 }
 
 /// Apply a relative offset to a numeric parameter value.

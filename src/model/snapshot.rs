@@ -63,6 +63,60 @@ impl ScopeTemplate {
             .unwrap_or_default()
     }
 
+    /// Put one cell in or out of this scope, leaving every other cell as it
+    /// is. Returns whether the scope changed.
+    ///
+    /// Taking a cell out has to reach every entry that keeps it in: a scope
+    /// can hold several `ChannelScope`s for one channel, and a legacy
+    /// `sections` entry covers the cell without naming it. Such an entry is
+    /// expanded into paths first (hence the aux/group/matrix counts), then
+    /// the one path is removed.
+    pub fn set_cell(
+        &mut self,
+        addr: &ParameterAddress,
+        in_scope: bool,
+        aux_count: u16,
+        group_count: u16,
+        matrix_count: u16,
+    ) -> bool {
+        if self.contains(addr) == in_scope {
+            return false;
+        }
+        if in_scope {
+            match self
+                .channel_scopes
+                .iter_mut()
+                .find(|cs| cs.channel == addr.channel)
+            {
+                Some(cs) => {
+                    cs.paths.insert(addr.parameter.clone());
+                }
+                None => self.channel_scopes.push(ChannelScope::new(
+                    addr.channel.clone(),
+                    HashSet::from([addr.parameter.clone()]),
+                )),
+            }
+        } else {
+            let section = addr.parameter.section();
+            for cs in self
+                .channel_scopes
+                .iter_mut()
+                .filter(|cs| cs.channel == addr.channel)
+            {
+                if cs.sections.contains(&section) {
+                    cs.migrate_sections_to_paths(aux_count, group_count, matrix_count);
+                }
+                cs.paths.remove(&addr.parameter);
+            }
+            // An entry left with nothing in it says nothing; one that still
+            // carries timings is kept for them.
+            self.channel_scopes.retain(|cs| {
+                !(cs.paths.is_empty() && cs.sections.is_empty() && cs.category_timings.is_empty())
+            });
+        }
+        true
+    }
+
     /// Enumerate every concrete `ParameterAddress` this scope selects.
     ///
     /// Legacy `sections` entries are expanded on a clone (via
@@ -225,6 +279,34 @@ impl ChannelScope {
     }
 }
 
+/// One hand edit of a snapshot cell, made in the scope editor and written
+/// when the editor's OK is pressed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotCellEdit {
+    pub addr: ParameterAddress,
+    /// The value to store. `None` leaves the stored value, or its absence,
+    /// as it is.
+    pub value: Option<ParameterValue>,
+    /// Put the cell in (`true`) or out of (`false`) the snapshot's own
+    /// scope. `None` leaves the scope as it is.
+    pub in_scope: Option<bool>,
+}
+
+/// What [`Snapshot::apply_cell_edits`] changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellEditsApplied {
+    /// Stored values written (a value equal to the stored one is not one).
+    pub values: usize,
+    /// Cells put in or out of the scope.
+    pub scope: usize,
+}
+
+impl CellEditsApplied {
+    pub fn any(&self) -> bool {
+        self.values > 0 || self.scope > 0
+    }
+}
+
 /// How the scope interacts with capture and recall.
 ///
 /// Two modes mirroring the WFS-DIY snapshot system:
@@ -313,6 +395,37 @@ impl Snapshot {
         self.palette_refs
             .get(&(addr.channel.clone(), kind))
             .copied()
+    }
+
+    /// Apply hand edits of single cells: a new stored value, a place in or
+    /// out of the snapshot's own scope, or both. Everything else in the
+    /// snapshot is left alone, so this merges with whatever else changed it
+    /// meanwhile. Returns what actually changed; the caller stamps
+    /// `modified_at` (see `CueManager::apply_snapshot_edits`).
+    pub fn apply_cell_edits(
+        &mut self,
+        edits: &[SnapshotCellEdit],
+        aux_count: u16,
+        group_count: u16,
+        matrix_count: u16,
+    ) -> CellEditsApplied {
+        let mut applied = CellEditsApplied::default();
+        for edit in edits {
+            if let Some(value) = &edit.value
+                && self.data.values.get(&edit.addr) != Some(value)
+            {
+                self.data.values.insert(edit.addr.clone(), value.clone());
+                applied.values += 1;
+            }
+            if let Some(in_scope) = edit.in_scope
+                && self
+                    .scope
+                    .set_cell(&edit.addr, in_scope, aux_count, group_count, matrix_count)
+            {
+                applied.scope += 1;
+            }
+        }
+        applied
     }
 
     /// Number of captured values inside the snapshot's own scope: what a
@@ -1551,5 +1664,168 @@ mod tests {
             snap.missing_scope_value_count(&scope, &HashMap::new(), 0, 0, 0),
             2
         );
+    }
+
+    // ── Hand edits of single cells ──────────────────────────────────
+
+    fn cell(ch: u16, parameter: ParameterPath) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(ch),
+            parameter,
+        }
+    }
+
+    #[test]
+    fn set_cell_adds_to_an_existing_or_a_new_channel_scope() {
+        let mut scope = ScopeTemplate::new(
+            "s".into(),
+            vec![ChannelScope::new(
+                ChannelId::Input(1),
+                HashSet::from([ParameterPath::Fader]),
+            )],
+        );
+        let id = scope.id;
+
+        assert!(scope.set_cell(&cell(1, ParameterPath::Mute), true, 8, 16, 8));
+        assert!(scope.set_cell(&cell(2, ParameterPath::Pan), true, 8, 16, 8));
+        // Already in: nothing to do.
+        assert!(!scope.set_cell(&cell(1, ParameterPath::Fader), true, 8, 16, 8));
+        // Already out: nothing to do.
+        assert!(!scope.set_cell(&cell(3, ParameterPath::Fader), false, 8, 16, 8));
+
+        assert_eq!(scope.channel_scopes.len(), 2);
+        assert!(scope.contains(&cell(1, ParameterPath::Fader)));
+        assert!(scope.contains(&cell(1, ParameterPath::Mute)));
+        assert!(scope.contains(&cell(2, ParameterPath::Pan)));
+        assert!(!scope.contains(&cell(2, ParameterPath::Fader)));
+        assert_eq!(scope.id, id, "the scope keeps its identity");
+    }
+
+    /// A legacy section entry covers a cell without naming it, and a scope
+    /// can list a channel twice: taking the cell out must beat both, and
+    /// leave the section's other parameters in.
+    #[test]
+    fn set_cell_removes_through_a_legacy_section_and_duplicate_entries() {
+        let mut timed =
+            ChannelScope::new(ChannelId::Input(1), HashSet::from([ParameterPath::Mute]));
+        timed.category_timings.insert(
+            TimingCategory::Fader,
+            CategoryTiming {
+                pre_wait_secs: 0.0,
+                fade_time_secs: 2.0,
+            },
+        );
+        let mut scope = ScopeTemplate::new(
+            "s".into(),
+            vec![
+                ChannelScope::from_sections(
+                    ChannelId::Input(1),
+                    HashSet::from([ParameterSection::FaderMutePan]),
+                ),
+                timed,
+                ChannelScope::new(ChannelId::Input(2), HashSet::from([ParameterPath::Mute])),
+            ],
+        );
+
+        assert!(scope.set_cell(&cell(1, ParameterPath::Mute), false, 8, 16, 8));
+
+        assert!(!scope.contains(&cell(1, ParameterPath::Mute)));
+        assert!(
+            scope.contains(&cell(1, ParameterPath::Fader)),
+            "rest of the section stays"
+        );
+        assert!(scope.contains(&cell(1, ParameterPath::Pan)));
+        assert!(
+            scope.contains(&cell(2, ParameterPath::Mute)),
+            "other channels untouched"
+        );
+        // The entry emptied of paths is kept for its fade.
+        assert_eq!(
+            scope
+                .timing_for(&ChannelId::Input(1), TimingCategory::Fader)
+                .fade_time_secs,
+            0.0,
+            "timing lookup reads the first entry for the channel"
+        );
+        assert!(scope.has_any_category_timing());
+
+        // Removing the last cell of an entry with nothing else drops it.
+        assert!(scope.set_cell(&cell(2, ParameterPath::Mute), false, 8, 16, 8));
+        assert!(
+            scope
+                .channel_scopes
+                .iter()
+                .all(|cs| cs.channel != ChannelId::Input(2))
+        );
+    }
+
+    #[test]
+    fn apply_cell_edits_writes_values_and_scope_and_counts_real_changes() {
+        let scope = ScopeTemplate::new(
+            "s".into(),
+            vec![ChannelScope::new(
+                ChannelId::Input(1),
+                HashSet::from([ParameterPath::Fader, ParameterPath::Mute]),
+            )],
+        );
+        let mut data = SnapshotData::new();
+        data.values
+            .insert(cell(1, ParameterPath::Fader), ParameterValue::Float(-5.0));
+        data.values
+            .insert(cell(1, ParameterPath::Mute), ParameterValue::Bool(false));
+        let mut snap = Snapshot::new("Snap".into(), scope, data, SnapshotKind::ApplyOnSave);
+
+        let edits = [
+            // New value for a stored cell.
+            SnapshotCellEdit {
+                addr: cell(1, ParameterPath::Fader),
+                value: Some(ParameterValue::Float(-12.0)),
+                in_scope: None,
+            },
+            // A cell the snapshot never held: value and scope together.
+            SnapshotCellEdit {
+                addr: cell(1, ParameterPath::SendLevel(3)),
+                value: Some(ParameterValue::Float(-20.0)),
+                in_scope: Some(true),
+            },
+            // Scope only: out, the stored value stays.
+            SnapshotCellEdit {
+                addr: cell(1, ParameterPath::Mute),
+                value: None,
+                in_scope: Some(false),
+            },
+        ];
+        let applied = snap.apply_cell_edits(&edits, 8, 16, 8);
+        assert_eq!(
+            applied,
+            CellEditsApplied {
+                values: 2,
+                scope: 2
+            }
+        );
+
+        assert_eq!(
+            snap.data.values[&cell(1, ParameterPath::Fader)],
+            ParameterValue::Float(-12.0)
+        );
+        assert_eq!(
+            snap.data.values[&cell(1, ParameterPath::SendLevel(3))],
+            ParameterValue::Float(-20.0)
+        );
+        assert!(snap.scope.contains(&cell(1, ParameterPath::SendLevel(3))));
+        assert!(!snap.scope.contains(&cell(1, ParameterPath::Mute)));
+        assert_eq!(
+            snap.data.values[&cell(1, ParameterPath::Mute)],
+            ParameterValue::Bool(false),
+            "taking a cell out of scope keeps its stored value"
+        );
+        // What a scoped recall now sends: the fader and the new send.
+        let palettes = HashMap::new();
+        let sent = resolve_recall_values(&snap, &snap.scope, &palettes, false);
+        assert_eq!(sent.len(), 2);
+
+        // The same edits again change nothing.
+        let again = snap.apply_cell_edits(&edits, 8, 16, 8);
+        assert!(!again.any());
     }
 }

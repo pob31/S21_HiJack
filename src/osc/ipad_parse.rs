@@ -941,4 +941,45 @@ mod quirk_round_trip_tests {
             "an unprefixed address must not parse on the /sd/ surface"
         );
     }
+
+    /// `ParameterPath::value_kind` (what a hand-entered value must be) has to
+    /// say what this decoder produces, for every grid parameter the iPad
+    /// protocol carries: sends go out in the stored variant.
+    #[test]
+    fn value_kind_matches_what_this_decoder_produces() {
+        use crate::model::channel::ChannelId;
+        use crate::model::value_text::ValueKind;
+
+        let wire = PadWire::S21;
+        let mut checked = 0;
+        for channel in [
+            ChannelId::Input(1),
+            ChannelId::Aux(1),
+            ChannelId::Group(1),
+            ChannelId::Master(1),
+            ChannelId::Matrix(1),
+            ChannelId::ControlGroup(1),
+            ChannelId::GraphicEq(1),
+            ChannelId::MatrixInput(1),
+        ] {
+            for path in ParameterPath::applicable_to(&channel, 8, 16, 8) {
+                // Only what this protocol carries in both directions.
+                let Some(suffix) = path.to_pad_suffix(&wire.quirks) else {
+                    continue;
+                };
+                if ParameterPath::from_pad_suffix(&suffix, &wire.quirks).as_ref() != Some(&path) {
+                    continue;
+                }
+                let probe = if path == ParameterPath::Name {
+                    OscType::String("x".into())
+                } else {
+                    OscType::Int(1)
+                };
+                let decoded = extract_value(&path, &[probe], &wire).expect("a decodable probe");
+                assert_eq!(ValueKind::of(&decoded), path.value_kind(), "{path:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "only {checked} parameters checked");
+    }
 }

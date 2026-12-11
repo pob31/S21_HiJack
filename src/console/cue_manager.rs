@@ -396,6 +396,37 @@ impl CueManager {
         }
     }
 
+    /// Write hand edits of single cells into a snapshot: stored values and,
+    /// per cell, its place in or out of the snapshot's own scope (see
+    /// `Snapshot::apply_cell_edits`). A merge, done under this manager's
+    /// lock, so an auto-save or re-capture that ran while the scope editor
+    /// was open is kept. `modified_at` moves only if something changed, so
+    /// confirming edits that change nothing does not make the show unsaved.
+    ///
+    /// Returns the snapshot's name and what changed, or `None` when no
+    /// snapshot with that id exists (deleted while the editor was open).
+    pub fn apply_snapshot_edits(
+        &mut self,
+        id: Uuid,
+        edits: &[crate::model::snapshot::SnapshotCellEdit],
+        aux_count: u16,
+        group_count: u16,
+        matrix_count: u16,
+    ) -> Option<(String, crate::model::snapshot::CellEditsApplied)> {
+        let Some(snapshot) = self.snapshots.get_mut(&id) else {
+            warn!(%id, "Snapshot not found for cell edits");
+            return None;
+        };
+        let applied = snapshot.apply_cell_edits(edits, aux_count, group_count, matrix_count);
+        let name = snapshot.name.clone();
+        if applied.any() {
+            snapshot.modified_at = chrono::Utc::now();
+            info!(%name, %id, values = applied.values, scope = applied.scope, "Applied cell edits");
+            self.bump_model_gen();
+        }
+        Some((name, applied))
+    }
+
     /// Switch a snapshot between `ApplyOnSave` and `ApplyOnRecall`. Only
     /// meaningful together with fresh data captured under the new kind (see
     /// re-capture): an `ApplyOnSave` snapshot holds only its scoped
@@ -920,5 +951,58 @@ mod tests {
         let resolved = mgr.resolve_snapshot(&target_id.to_string()).unwrap();
         assert_eq!(resolved.id, target_id);
         assert_eq!(resolved.name, "Real");
+    }
+
+    #[test]
+    fn apply_snapshot_edits_merges_and_stamps_only_real_changes() {
+        use crate::model::channel::ChannelId;
+        use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
+        use crate::model::snapshot::SnapshotCellEdit;
+
+        let mut mgr = CueManager::new(CueList::default());
+        let cache = Arc::new(RecallCache::new());
+        mgr.set_model_gen(cache.clone());
+        let snap = make_snapshot("Verse 1");
+        let id = snap.id;
+        mgr.add_snapshot(snap);
+        let stamp = mgr.get_snapshot(&id).unwrap().modified_at;
+        let generation = cache.generation();
+
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        let edits = [SnapshotCellEdit {
+            addr: addr.clone(),
+            value: Some(ParameterValue::Float(-6.0)),
+            in_scope: Some(true),
+        }];
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (name, applied) = mgr.apply_snapshot_edits(id, &edits, 8, 16, 8).unwrap();
+        assert_eq!(name, "Verse 1");
+        assert_eq!((applied.values, applied.scope), (1, 1));
+        let snap = mgr.get_snapshot(&id).unwrap();
+        assert_eq!(snap.data.values[&addr], ParameterValue::Float(-6.0));
+        assert!(snap.scope.contains(&addr));
+        assert!(snap.modified_at > stamp, "an edit is a modification");
+        assert!(
+            cache.generation() > generation,
+            "pre-resolved recalls are stale"
+        );
+
+        // The same edits again: nothing changes, so nothing is stamped.
+        let stamp = snap.modified_at;
+        let generation = cache.generation();
+        let (_, applied) = mgr.apply_snapshot_edits(id, &edits, 8, 16, 8).unwrap();
+        assert!(!applied.any());
+        assert_eq!(mgr.get_snapshot(&id).unwrap().modified_at, stamp);
+        assert_eq!(cache.generation(), generation);
+
+        // A snapshot deleted while the editor was open.
+        assert!(
+            mgr.apply_snapshot_edits(Uuid::new_v4(), &edits, 8, 16, 8)
+                .is_none()
+        );
     }
 }
