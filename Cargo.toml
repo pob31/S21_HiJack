@@ -1,6 +1,6 @@
 [package]
 name = "s21_hijack"
-version = "0.3.11"
+version = "0.3.12"
 edition = "2024"
 rust-version = "1.89"
 description = "DiGiCo S21/S31 snapshot manager daemon"
