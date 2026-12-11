@@ -82,10 +82,10 @@ impl From<std::io::Error> for GoDotError {
 }
 
 /// Go.dot's address from the Setup fields: the IP trimmed, empty meaning
-/// this machine, IPv4 or IPv6.
+/// this machine (as does `localhost`), IPv4 or IPv6.
 pub fn godot_addr(ip: &str, port: u16) -> Result<SocketAddr, GoDotError> {
     let ip = ip.trim();
-    let ip: IpAddr = if ip.is_empty() {
+    let ip: IpAddr = if ip.is_empty() || ip.eq_ignore_ascii_case("localhost") {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
         ip.parse().map_err(|e| {

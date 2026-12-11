@@ -53,6 +53,10 @@ pub struct SetupTabState {
     pub trigger_port: String,
     pub show_file_path: String,
     pub status_message: Option<StatusMessage>,
+    /// Outcome of the last Save / Open, shown as a toast over every tab: the
+    /// Setup status line sits at the bottom of a scrolling tab, where a save
+    /// could succeed or fail without the operator seeing it.
+    pub show_file_toast: Option<ShowFileToast>,
     pub operating_mode: OperatingMode,
     /// iPad IP (for Mode 3: real iPad's IP for forwarding responses)
     pub ipad_ip: String,
@@ -222,6 +226,7 @@ impl SetupTabState {
             trigger_port: trigger_port.to_string(),
             show_file_path: String::new(),
             status_message: None,
+            show_file_toast: None,
             operating_mode,
             ipad_ip: ipad_ip.unwrap_or("").to_string(),
             ipad_console_port: if ipad_send_port > 0 {
@@ -2803,6 +2808,7 @@ pub(crate) fn start_connection(
         // map populated by `SnapshotEngine::fire_console_memory_if_needed`.
         if let Some(rx) = snap_event_rx.take() {
             let follow_engine = engine.clone();
+            let follow_dispatcher = trigger_dispatcher.clone();
             let follow_cue_mgr = cue_mgr.clone();
             let follow_palette_mgr = pmgr_arc.clone();
             let follow_dir_clone = follow_dir.clone();
@@ -2869,14 +2875,29 @@ pub(crate) fn start_connection(
                         follow_cue_mgr.write().await.set_current_cue_id(id);
                     }
 
+                    let Some(mut cue) = hit.cue else {
+                        debug!(row, "Follow: no cue matches this row");
+                        continue;
+                    };
+                    // The desk already loaded its own memory: don't re-fire
+                    // the row. The cue's external triggers DO fire — a GO on
+                    // the desk is a GO, and QLab / MIDI gear must follow it.
+                    cue.console_snapshot = None;
                     let Some(snapshot) = hit.snapshot else {
-                        if hit.matched_cue_id.is_some() {
+                        // Row-only cue: nothing to recall, the pointer moved
+                        // above; its triggers still go out.
+                        if cue.triggers.is_empty() {
                             debug!(
                                 row,
                                 "Follow: matched row-only cue (no overlay); pointer moved"
                             );
                         } else {
-                            debug!(row, "Follow: no cue matches this row");
+                            info!(
+                                row,
+                                triggers = cue.triggers.len(),
+                                "Follow: row-only cue, firing its external triggers"
+                            );
+                            follow_dispatcher.fire_for(&cue.triggers, None).await;
                         }
                         continue;
                     };
@@ -2888,14 +2909,7 @@ pub(crate) fn start_connection(
                     // Recall through the CUE path so per-category pre-wait /
                     // fade timing (and the cue's scope override) apply — the
                     // plain `recall` is instant, so a desk GO used to jump
-                    // every timed fader. The desk already loaded its own
-                    // memory (don't re-fire the row), and external triggers
-                    // stay off on follow, as before.
-                    let Some(mut cue) = hit.cue else {
-                        continue;
-                    };
-                    cue.console_snapshot = None;
-                    cue.triggers.clear();
+                    // every timed fader. It fires the cue's triggers as well.
                     let result = follow_engine
                         .recall_cue(&cue, Some(&snapshot), &palettes, false)
                         .await;
@@ -3707,6 +3721,43 @@ async fn apply_show(
     (show.connection, show.console_recall)
 }
 
+/// What the show-file toast says. See [`SetupTabState::show_file_toast`].
+#[derive(Clone, Debug)]
+pub struct ShowFileToast {
+    pub text: String,
+    pub kind: ShowFileToastKind,
+    pub since: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowFileToastKind {
+    /// A save in progress: stays until it ends.
+    Busy,
+    /// Done: fades after a few seconds.
+    Done,
+    /// Failed: stays until dismissed.
+    Failed,
+}
+
+impl ShowFileToast {
+    fn new(text: String, kind: ShowFileToastKind) -> Self {
+        Self {
+            text,
+            kind,
+            since: std::time::Instant::now(),
+        }
+    }
+    pub fn busy(text: String) -> Self {
+        Self::new(text, ShowFileToastKind::Busy)
+    }
+    pub fn done(text: String) -> Self {
+        Self::new(text, ShowFileToastKind::Done)
+    }
+    pub fn failed(text: String) -> Self {
+        Self::new(text, ShowFileToastKind::Failed)
+    }
+}
+
 /// Open the show at `path`. `save_path` is where saves go afterwards: `path`
 /// itself, or for a backup being recovered, the original show's path. The
 /// Setup tab's path changes only once the load succeeds; after a failed load
@@ -3900,6 +3951,7 @@ pub(crate) fn save_show_file(
     // Capture connection settings from current UI state
     let conn_settings =
         connection_settings_from_setup(setup, auto_update_on_recall, sync_direction);
+    setup.show_file_toast = Some(ShowFileToast::busy(format!("Saving {path_str}…")));
 
     let task = runtime.spawn(async move {
         let show = build_show_file(

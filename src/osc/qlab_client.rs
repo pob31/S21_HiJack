@@ -109,14 +109,15 @@ impl QLabClient {
     /// address. Defaults to `127.0.0.1:53000` semantics — pass the live
     /// values from `ConnectionSettings::qlab_ip` / `qlab_port`.
     pub async fn new(qlab_ip: &str, qlab_port: u16) -> Result<Self, QLabError> {
-        let dest_str = format!("{qlab_ip}:{qlab_port}");
-        let dest: SocketAddr = dest_str.parse().map_err(|e| {
-            QLabError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid QLab address '{dest_str}': {e}"),
-            ))
-        })?;
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let dest = crate::osc::resolve_udp_target(qlab_ip, qlab_port)
+            .await
+            .map_err(|e| {
+                QLabError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid QLab address '{qlab_ip}:{qlab_port}': {e}"),
+                ))
+            })?;
+        let socket = UdpSocket::bind(crate::osc::unspecified_bind_for(&dest)).await?;
         Ok(Self {
             socket,
             dest,

@@ -94,14 +94,16 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"
 # Full screen that stays on the current Space (`ui::fake_fullscreen`): an
-# app-wide hook on -[NSWindow toggleFullScreen:]. Already in the tree via
-# winit/rfd; only the AppKit/Foundation classes the hook touches.
+# app-wide hook on -[NSWindow toggleFullScreen:]; and the Finder "open
+# documents" Apple Event (`ui::open_documents`). Already in the tree via
+# winit/rfd; only the AppKit/Foundation classes the hooks touch.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "block2", "NSApplication", "NSEvent", "NSResponder", "NSScreen", "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "block2", "NSArray", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSString",
+    "std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSGeometry",
+    "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL",
 ] }
 block2 = "0.6"
 

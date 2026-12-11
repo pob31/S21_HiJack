@@ -307,7 +307,7 @@ pub struct SnapshotEngine {
     /// contexts without the precompute loop (tests, trigger dispatch).
     recall_cache: Option<Arc<RecallCache>>,
     /// Optional external-trigger dispatcher. When set, a cue's `triggers`
-    /// (OSC to QLab/LiveProfessor/custom, MIDI) fire at the end of `recall_cue`.
+    /// (OSC to QLab/LiveProfessor/custom, MIDI) fire when `recall_cue` starts.
     /// `None` in tests/contexts without external trigger support → no-op.
     trigger_dispatcher: Option<Arc<crate::console::trigger_dispatcher::TriggerDispatcher>>,
     /// Per-`(channel, kind)` record of the palette (UUID + content revision) we
@@ -1235,15 +1235,11 @@ impl SnapshotEngine {
             };
             // External triggers still fire — the operator DID fire this cue,
             // and QLab/MIDI chases must not silently drop it.
-            if !cue.triggers.is_empty() {
-                if let Some(dispatcher) = &self.trigger_dispatcher {
-                    let godot_cue_id = snapshot.and_then(|s| s.godot_cue_id.as_deref());
-                    dispatcher.fire_for(&cue.triggers, godot_cue_id).await;
-                }
-            }
+            self.spawn_triggers(cue, snapshot);
             return result;
         }
         self.recall_in_flight.store(epoch, Ordering::Relaxed);
+        self.spawn_triggers(cue, snapshot);
 
         // Auto-update only applies when there's a snapshot overlay — there's
         // nothing to compare a "previous snapshot's scope" against otherwise.
@@ -1301,19 +1297,29 @@ impl SnapshotEngine {
             self.recall_in_flight
                 .compare_exchange(epoch, 0, Ordering::Relaxed, Ordering::Relaxed);
 
-        // Fire external triggers (QLab / LiveProfessor / MIDI) LAST — after the
-        // console row + overlay are applied and outside the dirty-suppression
-        // window. Best-effort: a failed send logs and never affects `result`.
-        if !cue.triggers.is_empty() {
-            if let Some(dispatcher) = &self.trigger_dispatcher {
-                // "This snapshot's cue" for the Go.dot triggers: the snapshot
-                // as it was read for this recall.
-                let godot_cue_id = snapshot.and_then(|s| s.godot_cue_id.as_deref());
-                dispatcher.fire_for(&cue.triggers, godot_cue_id).await;
-            }
-        }
-
         result
+    }
+
+    /// Fire the cue's external triggers (QLab / LiveProfessor / MIDI / Go.dot)
+    /// on their own task, so they go out at GO time. They used to go after the
+    /// recall returned, which for a timed cue is after its last fade: a 10 s
+    /// fade sent QLab its GO 10 s late. Best-effort: a failed send is logged.
+    fn spawn_triggers(&self, cue: &Cue, snapshot: Option<&Snapshot>) {
+        if cue.triggers.is_empty() {
+            return;
+        }
+        let Some(dispatcher) = self.trigger_dispatcher.clone() else {
+            return;
+        };
+        let triggers = cue.triggers.clone();
+        // "This snapshot's cue" for the Go.dot triggers: the snapshot as it
+        // was read for this recall.
+        let godot_cue_id = snapshot.and_then(|s| s.godot_cue_id.clone());
+        tokio::spawn(async move {
+            dispatcher
+                .fire_for(&triggers, godot_cue_id.as_deref())
+                .await;
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3742,6 +3748,82 @@ mod tests {
         assert!(!result.cancelled);
         assert!(result.parameters_sent >= 2, "{result:?}");
         assert!(!dirty.read().await.is_suppressed());
+    }
+
+    /// A cue's external triggers go out at GO, not once its fades end: a
+    /// 2 s fade used to hold QLab's GO back for the whole 2 s.
+    #[tokio::test]
+    async fn timed_cue_fires_its_triggers_at_go() {
+        use crate::model::cue_trigger::{CueTrigger, TriggerAction};
+        use crate::model::snapshot::CategoryTiming;
+
+        let (mut engine, state) = setup_test().await;
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let cue_mgr = Arc::new(RwLock::new(crate::console::cue_manager::CueManager::new(
+            Default::default(),
+        )));
+        engine.set_trigger_dispatcher(crate::console::trigger_dispatcher::TriggerDispatcher::new(
+            crate::console::midi_engine::MidiEngine::new(),
+            cue_mgr,
+            None,
+        ));
+        let engine = Arc::new(engine);
+
+        let fader = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        state
+            .write()
+            .await
+            .update(fader.clone(), ParameterValue::Float(0.0));
+        let mut channel_scope = ChannelScope::from_sections(
+            ChannelId::Input(1),
+            HashSet::from([ParameterSection::FaderMutePan]),
+        );
+        channel_scope.category_timings.insert(
+            TimingCategory::Fader,
+            CategoryTiming {
+                pre_wait_secs: 0.0,
+                fade_time_secs: 2.0,
+            },
+        );
+        let scope = ScopeTemplate::new("Timed".into(), vec![channel_scope]);
+        let snapshot = Snapshot::new(
+            "Snap".into(),
+            scope,
+            SnapshotData {
+                values: HashMap::from([(fader, ParameterValue::Float(-10.0))]),
+            },
+            SnapshotKind::ApplyOnSave,
+        );
+        let mut cue =
+            crate::model::snapshot::Cue::new(1.0, "Cue".into()).with_snapshot_id(snapshot.id);
+        cue.triggers.push(CueTrigger::new(TriggerAction::Osc {
+            target_id: None,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            path: "/go".into(),
+            args: vec![],
+        }));
+
+        let started = std::time::Instant::now();
+        let recall = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                engine
+                    .recall_cue(&cue, Some(&snapshot), &no_palettes(), false)
+                    .await
+            })
+        };
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(std::time::Duration::from_secs(1), sink.recv(&mut buf))
+            .await
+            .expect("the trigger arrives before the 2 s fade ends")
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!recall.await.unwrap().cancelled);
     }
 
     // ── Integration tests: trigger → resolve → recall ──────────────

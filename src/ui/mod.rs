@@ -13,6 +13,7 @@ pub mod macros_tab;
 pub mod monitor_channel_picker;
 pub mod monitor_tab;
 pub mod net_interfaces;
+pub mod open_documents;
 pub mod osc_log_tab;
 pub mod palettes_ui;
 pub mod pan_link_tab;
@@ -130,6 +131,12 @@ pub mod show_switch {
 /// Events sent from async tasks back to the UI thread.
 #[derive(Debug)]
 pub enum UiEvent {
+    /// A cue-editor trigger row's Test finished: `Ok` = what went out,
+    /// `Err` = why nothing did.
+    TriggerTested {
+        row_id: uuid::Uuid,
+        result: Result<String, String>,
+    },
     /// Carries its connection's token: the UI ignores the event if that
     /// connection has been cancelled since (audit M1/M2).
     ConnectionEstablished {

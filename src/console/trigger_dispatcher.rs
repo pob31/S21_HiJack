@@ -3,9 +3,9 @@
 //! Fires a cue's [`CueTrigger`]s when it is recalled — fire-and-forget OSC to
 //! QLab / LiveProfessor / custom targets, and MIDI out the active port. It is
 //! attached to the [`SnapshotEngine`](crate::console::snapshot_engine) via
-//! `set_trigger_dispatcher` and invoked at the very end of `recall_cue`, after
-//! the console memory row + snapshot overlay have been applied — external I/O
-//! must never delay or interfere with the cue's primary effect.
+//! `set_trigger_dispatcher` and fired by `recall_cue` on a task of its own at
+//! GO time, so the sends neither wait for the cue's fades nor delay them.
+//! The desk-follow path (a GO pressed on the desk) fires them too.
 //!
 //! Each send is independent and best-effort: a failed OSC/MIDI send is logged
 //! and skipped, never propagated, so one dead target can't abort the recall or
@@ -16,16 +16,18 @@
 //! address). The dispatcher binds its own ephemeral UDP socket per send — the
 //! same fire-and-forget pattern as [`crate::osc::qlab_client`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rosc::{OscMessage, OscPacket};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::console::cue_manager::CueManager;
 use crate::console::midi_engine::MidiEngine;
-use crate::model::cue_trigger::{CueTrigger, TriggerAction, format_osc_args};
+use crate::model::cue_trigger::{CueTrigger, OscTarget, TriggerAction, format_osc_args};
 use crate::model::osc_log::OscLog;
 use crate::osc::godot_cue_builder;
 
@@ -90,83 +92,107 @@ impl TriggerDispatcher {
         let targets = self.cue_manager.read().await.osc_targets.clone();
 
         for trig in triggers.iter().filter(|t| t.enabled) {
-            match &trig.action {
-                TriggerAction::Osc {
-                    target_id,
-                    host,
-                    port,
-                    path,
-                    args,
-                } => {
-                    // Resolve destination: named target wins, else inline.
-                    let dest = match target_id {
-                        Some(id) => targets.get(id).map(|t| (t.host.clone(), t.port)),
-                        None => match (host, port) {
-                            (Some(h), Some(p)) => Some((h.clone(), *p)),
-                            _ => None,
-                        },
-                    };
-                    let Some((host, port)) = dest else {
-                        warn!(
-                            label = %trig.label,
-                            "External OSC trigger has no resolvable destination — skipped"
+            match self.send_one(trig, &targets, snapshot_cue_id).await {
+                Ok(sent) => debug!(label = %trig.label, "Fired trigger: {sent}"),
+                Err(why) => warn!(label = %trig.label, "External trigger not sent: {why}"),
+            }
+        }
+    }
+
+    /// Send one trigger now, enabled or not: the cue editor's Test button.
+    /// `Ok` describes what went out, `Err` why nothing did.
+    pub async fn test(
+        &self,
+        trig: &CueTrigger,
+        snapshot_cue_id: Option<&str>,
+    ) -> Result<String, String> {
+        let targets = self.cue_manager.read().await.osc_targets.clone();
+        let result = self.send_one(trig, &targets, snapshot_cue_id).await;
+        match &result {
+            Ok(sent) => info!(label = %trig.label, "Trigger test: {sent}"),
+            Err(why) => warn!(label = %trig.label, "Trigger test: not sent: {why}"),
+        }
+        result
+    }
+
+    async fn send_one(
+        &self,
+        trig: &CueTrigger,
+        targets: &HashMap<Uuid, OscTarget>,
+        snapshot_cue_id: Option<&str>,
+    ) -> Result<String, String> {
+        match &trig.action {
+            TriggerAction::Osc {
+                target_id,
+                host,
+                port,
+                path,
+                args,
+            } => {
+                // Resolve destination: named target wins, else inline.
+                let dest = match target_id {
+                    Some(id) => targets.get(id).map(|t| (t.host.clone(), t.port)),
+                    None => match (host, port) {
+                        (Some(h), Some(p)) => Some((h.clone(), *p)),
+                        _ => None,
+                    },
+                };
+                let Some((host, port)) = dest else {
+                    return Err(match target_id {
+                        Some(_) => "its OSC target no longer exists".into(),
+                        None => "no host and port".into(),
+                    });
+                };
+                let rosc_args = args.iter().map(|a| a.to_osc()).collect();
+                send_osc(&host, port, path, rosc_args)
+                    .await
+                    .map_err(|e| format!("OSC {path} to {host}:{port} failed: {e}"))?;
+                if let Some(log) = &self.osc_log {
+                    log.log_external_out(path, &format_osc_args(args));
+                }
+                let shown = format_osc_args(args);
+                Ok(if shown.is_empty() {
+                    format!("OSC {path} to {host}:{port}")
+                } else {
+                    format!("OSC {path} {shown} to {host}:{port}")
+                })
+            }
+            TriggerAction::Midi { message } => {
+                if !self.midi.is_connected() {
+                    return Err(match self.midi.last_error() {
+                        Some(e) => format!("MIDI output not connected ({e})"),
+                        None => "MIDI output not connected: turn it on and pick a port in \
+                                 Advanced Settings"
+                            .into(),
+                    });
+                }
+                self.midi.send(message.to_bytes());
+                if let Some(log) = &self.osc_log {
+                    log.log_external_out("MIDI", &message.describe());
+                }
+                let port = self.midi.connected_port().unwrap_or_default();
+                Ok(format!("MIDI {} to {port}", message.describe()))
+            }
+            TriggerAction::GoDot { verb } => {
+                let Some((host, port)) = self.godot_target() else {
+                    return Err("Go.dot triggers need a connection with Go.dot as the \
+                                show's cueing system"
+                        .into());
+                };
+                let msgs = godot_cue_builder::verb_messages(verb, snapshot_cue_id)
+                    .map_err(|why| format!("Go.dot: {why}"))?;
+                send_godot(&host, port, &msgs)
+                    .await
+                    .map_err(|e| format!("Go.dot at {host}:{port} failed: {e}"))?;
+                if let Some(log) = &self.osc_log {
+                    for msg in &msgs {
+                        log.log_external_out(
+                            &msg.addr,
+                            &godot_cue_builder::atoms_of(&msg.args).unwrap_or_default(),
                         );
-                        continue;
-                    };
-                    let rosc_args = args.iter().map(|a| a.to_osc()).collect();
-                    match send_osc(&host, port, path, rosc_args).await {
-                        Ok(()) => {
-                            if let Some(log) = &self.osc_log {
-                                log.log_external_out(path, &format_osc_args(args));
-                            }
-                            debug!(label = %trig.label, %host, port, path, "Fired OSC trigger");
-                        }
-                        Err(e) => warn!(
-                            label = %trig.label, %host, port, path,
-                            "External OSC trigger send failed: {e}"
-                        ),
                     }
                 }
-                TriggerAction::Midi { message } => {
-                    self.midi.send(message.to_bytes());
-                    if let Some(log) = &self.osc_log {
-                        log.log_external_out("MIDI", &message.describe());
-                    }
-                    debug!(label = %trig.label, msg = %message.describe(), "Fired MIDI trigger");
-                }
-                TriggerAction::GoDot { verb } => {
-                    let Some((host, port)) = self.godot_target() else {
-                        warn!(
-                            label = %trig.label,
-                            "Go.dot trigger skipped: Go.dot is not this show's cueing system"
-                        );
-                        continue;
-                    };
-                    let msgs = match godot_cue_builder::verb_messages(verb, snapshot_cue_id) {
-                        Ok(msgs) => msgs,
-                        Err(why) => {
-                            warn!(label = %trig.label, "Go.dot trigger: {why}");
-                            continue;
-                        }
-                    };
-                    match send_godot(&host, port, &msgs).await {
-                        Ok(()) => {
-                            if let Some(log) = &self.osc_log {
-                                for msg in &msgs {
-                                    log.log_external_out(
-                                        &msg.addr,
-                                        &godot_cue_builder::atoms_of(&msg.args).unwrap_or_default(),
-                                    );
-                                }
-                            }
-                            debug!(label = %trig.label, %host, port, verb = %verb.describe(), "Fired Go.dot trigger");
-                        }
-                        Err(e) => warn!(
-                            label = %trig.label, %host, port,
-                            "Go.dot trigger send failed: {e}"
-                        ),
-                    }
-                }
+                Ok(format!("Go.dot {} to {host}:{port}", verb.describe()))
             }
         }
     }
@@ -186,21 +212,23 @@ async fn send_godot(
 }
 
 /// Bind an ephemeral UDP socket and send a single OSC message, fire-and-forget.
+/// The socket's family follows the destination's, so `localhost` and IPv6
+/// targets work (see [`crate::osc::resolve_udp_target`]).
 async fn send_osc(
     host: &str,
     port: u16,
     path: &str,
     args: Vec<rosc::OscType>,
 ) -> std::io::Result<()> {
-    let dest = format!("{host}:{port}");
     let packet = OscPacket::Message(OscMessage {
         addr: path.to_string(),
         args,
     });
     let buf = rosc::encoder::encode(&packet)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e}")))?;
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.send_to(&buf, &dest).await?;
+    let dest = crate::osc::resolve_udp_target(host, port).await?;
+    let socket = UdpSocket::bind(crate::osc::unspecified_bind_for(&dest)).await?;
+    socket.send_to(&buf, dest).await?;
     Ok(())
 }
 
@@ -427,9 +455,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn midi_trigger_logs_without_panicking() {
-        // No MIDI port connected → send is a logged no-op; fire must not panic
-        // and should still record the External log line.
+    async fn midi_trigger_without_a_port_is_not_logged_as_sent() {
+        // No MIDI port connected: fire must not panic, and the OSC log must
+        // not show a send that went nowhere. Test says why.
         let cue_mgr = Arc::new(RwLock::new(CueManager::new(CueList::default())));
         let log = OscLog::new();
         let disp = dispatcher_with(cue_mgr, Some(log.clone()));
@@ -439,7 +467,58 @@ mod tests {
                 program: 5,
             },
         });
-        disp.fire(&[trig]).await;
-        assert_eq!(log.len(), 1);
+        disp.fire(std::slice::from_ref(&trig)).await;
+        assert_eq!(log.len(), 0);
+        let why = disp.test(&trig, None).await.unwrap_err();
+        assert!(why.contains("MIDI output not connected"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn osc_trigger_reaches_localhost() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let cue_mgr = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let disp = dispatcher_with(cue_mgr, None);
+        let trig = CueTrigger::new(TriggerAction::Osc {
+            target_id: None,
+            host: Some("localhost".into()),
+            port: Some(port),
+            path: "/go".into(),
+            args: vec![],
+        });
+        let sent = disp.test(&trig, None).await.unwrap();
+        assert_eq!(sent, format!("OSC /go to localhost:{port}"));
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .expect("the packet arrives")
+            .unwrap();
+        let (_, packet) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+        match packet {
+            OscPacket::Message(m) => assert_eq!(m.addr, "/go"),
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sends_a_disabled_trigger() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let cue_mgr = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let disp = dispatcher_with(cue_mgr, None);
+        let mut trig = CueTrigger::new(TriggerAction::Osc {
+            target_id: None,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            path: "/go".into(),
+            args: vec![],
+        });
+        trig.enabled = false;
+        disp.test(&trig, None).await.unwrap();
+        let mut buf = [0u8; 256];
+        tokio::time::timeout(std::time::Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .expect("the packet arrives")
+            .unwrap();
     }
 }

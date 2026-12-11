@@ -43,6 +43,48 @@ pub fn strip_s21_root(path: &str) -> &str {
     }
 }
 
+// ─── Outbound UDP destinations ──────────────────────────────────────
+
+/// Resolve an operator-typed destination (`127.0.0.1`, `::1`, `localhost`, a
+/// host name) to one socket address, IPv4 first. `localhost` resolves to `::1`
+/// before `127.0.0.1` on macOS and Windows, and apps such as QLab may listen
+/// on IPv4 only, so taking the resolver's first answer sent to the wrong one.
+pub async fn resolve_udp_target(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no host given",
+        ));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("'{host}' has no address"),
+            )
+        })
+}
+
+/// The local wildcard address to bind for sending to `dest`: an IPv4 socket
+/// can't send to an IPv6 address, nor the other way round.
+pub fn unspecified_bind_for(dest: &std::net::SocketAddr) -> std::net::SocketAddr {
+    if dest.is_ipv6() {
+        std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0)
+    } else {
+        std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
+    }
+}
+
 // ─── Go.dot's authoring protocol ────────────────────────────────────
 //
 // The contract is `docs/godot-authoring-protocol-0.1.md` in the Go.dot
@@ -203,6 +245,32 @@ fn starts_a_type_tag(data: &[u8]) -> bool {
     // `ipad_client::parse_digico_packet`.
     let type_tag_start = (null + 4) & !3;
     matches!(data.get(type_tag_start), Some(b','))
+}
+
+#[cfg(test)]
+mod udp_target_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn localhost_resolves_to_ipv4_loopback() {
+        let a = resolve_udp_target("localhost", 53000).await.unwrap();
+        assert_eq!(a, "127.0.0.1:53000".parse().unwrap());
+        assert!(unspecified_bind_for(&a).is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn literal_addresses_pass_through() {
+        let v4 = resolve_udp_target(" 10.0.0.9 ", 53000).await.unwrap();
+        assert_eq!(v4, "10.0.0.9:53000".parse().unwrap());
+        let v6 = resolve_udp_target("[::1]", 9000).await.unwrap();
+        assert_eq!(v6, "[::1]:9000".parse().unwrap());
+        assert!(unspecified_bind_for(&v6).is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn empty_host_is_an_error() {
+        assert!(resolve_udp_target("  ", 53000).await.is_err());
+    }
 }
 
 #[cfg(test)]

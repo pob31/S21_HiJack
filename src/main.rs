@@ -993,10 +993,16 @@ fn run_ui(args: Args) {
     // Keep runtime alive — it's dropped after run_native returns (window closed)
     let _runtime_guard = runtime;
 
+    // macOS: a show double-clicked in Finder arrives as an Apple Event, not
+    // as an argument; take it over before the event loop starts. No-op
+    // elsewhere, where `show_file` above carries it.
+    ui::open_documents::install();
+
     eframe::run_native(
         "S21 HiJack",
         native_options,
-        Box::new(|_cc| {
+        Box::new(|cc| {
+            ui::open_documents::set_repaint_context(&cc.egui_ctx);
             // macOS: full screen stays on the current Space instead of moving
             // the window to its own (main thread, NSApp up). No-op elsewhere.
             ui::fake_fullscreen::install();

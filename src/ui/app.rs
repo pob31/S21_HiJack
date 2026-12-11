@@ -1324,6 +1324,9 @@ impl HiJackApp {
                     recall,
                 } => {
                     let recovered = from != save_path;
+                    self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
+                        format!("Opened {from}"),
+                    ));
                     self.setup.status_message = Some(
                         if from == save_path {
                             format!("Loaded: {from}")
@@ -1472,8 +1475,17 @@ impl HiJackApp {
                         self.take_saved_baseline();
                     }
                 }
+                UiEvent::TriggerTested { row_id, result } => {
+                    if self.snapshots.trigger_test_pending == Some(row_id) {
+                        self.snapshots.trigger_test_pending = None;
+                    }
+                    self.snapshots.trigger_test_result = Some((row_id, result));
+                }
                 UiEvent::ShowFileSaved { path, fingerprint } => {
                     self.setup.status_message = Some(format!("Saved: {path}").into());
+                    self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
+                        format!("Saved {path}"),
+                    ));
                     // Only now does a Save As move the show to its new path.
                     self.setup.show_file_path = path;
                     self.saved_fingerprint = Some(fingerprint);
@@ -1497,6 +1509,8 @@ impl HiJackApp {
                     self.take_saved_baseline();
                 }
                 UiEvent::ShowFileError(msg) => {
+                    self.setup.show_file_toast =
+                        Some(super::setup_tab::ShowFileToast::failed(msg.clone()));
                     self.setup.status_message = Some(StatusMessage::with_help(
                         msg,
                         HelpKey::SetupWarnShowFileError,
@@ -1529,6 +1543,9 @@ impl HiJackApp {
                     }
                 }
                 UiEvent::ShowFileCorrupt { path, candidates } => {
+                    self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::failed(
+                        format!("{path} appears corrupt: choose a recovery candidate"),
+                    ));
                     self.setup.status_message = Some(StatusMessage::with_help(
                         "Show file appears corrupt — choose a recovery candidate",
                         HelpKey::SetupWarnShowCorrupt,
@@ -2289,6 +2306,60 @@ impl HiJackApp {
 
     /// Render the corruption-recovery modal, if open, and act on the
     /// operator's choice.
+    /// The show-file toast: bottom centre, over every tab. "Saved" fades after
+    /// a few seconds, a failure stays until dismissed, and a save still
+    /// running after 10 s says so.
+    fn draw_show_file_toast(&mut self, ctx: &egui::Context) {
+        use super::setup_tab::ShowFileToastKind;
+        const DONE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+        const SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let Some(toast) = &self.setup.show_file_toast else {
+            return;
+        };
+        let age = toast.since.elapsed();
+        if toast.kind == ShowFileToastKind::Done && age >= DONE_FOR {
+            self.setup.show_file_toast = None;
+            return;
+        }
+        let (text, colour) = match toast.kind {
+            ShowFileToastKind::Busy if age >= SLOW_AFTER => (
+                format!(
+                    "{} still saving after {} s: the disk or folder may be waiting \
+                     for a permission prompt",
+                    toast.text,
+                    age.as_secs()
+                ),
+                super::theme::TEXT_WARNING,
+            ),
+            ShowFileToastKind::Busy => (toast.text.clone(), super::theme::label_color()),
+            ShowFileToastKind::Done => (format!("✔ {}", toast.text), super::theme::ACCENT_GREEN),
+            ShowFileToastKind::Failed => (format!("✖ {}", toast.text), super::theme::TEXT_WARNING),
+        };
+        let failed = toast.kind == ShowFileToastKind::Failed;
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("show_file_toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0])
+            .order(egui::Order::Foreground)
+            .interactable(failed)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(text).color(colour));
+                        if failed && ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.setup.show_file_toast = None;
+        } else if !failed {
+            // Keep frames coming to fade "Saved" and update the slow notice.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
     fn draw_recovery_dialog(&mut self, ctx: &egui::Context) {
         if self.recovery_dialog.is_none() {
             return;
@@ -3854,6 +3925,7 @@ impl eframe::App for HiJackApp {
                         self.setup.operating_mode,
                         &cueing,
                         &self.connected,
+                        &self.trigger_dispatcher,
                         &self.runtime,
                         &self.ui_tx,
                     );
@@ -4024,6 +4096,11 @@ impl eframe::App for HiJackApp {
             }
         }
 
+        // A show double-clicked in Finder (macOS) opens like Open… does.
+        if let Some(path) = super::open_documents::take() {
+            self.setup.pending_show_action = Some(super::setup_tab::ShowAction::Open(path));
+        }
+
         // Open / New from the Setup tab: check for unsaved changes first.
         if let Some(action) = self.setup.pending_show_action.take() {
             if self.has_unsaved_changes() {
@@ -4043,6 +4120,9 @@ impl eframe::App for HiJackApp {
 
         // Corruption-recovery modal (when a load failed on a bad file).
         self.draw_recovery_dialog(ctx);
+
+        // Save / Open outcome, over every tab.
+        self.draw_show_file_toast(ctx);
 
         // Confirmation modal for quitting while connected to the console.
         self.draw_close_confirm(ctx);

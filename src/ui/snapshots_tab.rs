@@ -37,6 +37,11 @@ const LIST_BOTTOM_RESERVE: f32 = 40.0;
 /// Minimum snapshot-list height on short windows; the outer column ScrollArea
 /// takes over scrolling below this.
 const LIST_MIN_HEIGHT: f32 = 120.0;
+/// Column height the Cue Editor's trigger rows leave for what follows them:
+/// the Add row and the Cue List card (heading, column header, a few cues).
+const TRIGGERS_KEEP_FOR_CUE_LIST: f32 = 300.0;
+/// The trigger rows never shrink below this: one OSC row and its test result.
+const TRIGGER_ROWS_MIN_HEIGHT: f32 = 150.0;
 
 /// State for the Snapshots tab.
 pub struct SnapshotsTabState {
@@ -58,6 +63,10 @@ pub struct SnapshotsTabState {
     /// UI-side editor rows for the selected cue's external triggers. Built from
     /// `cue.triggers` on selection change, converted back on save.
     pub editing_triggers: Vec<TriggerEditRow>,
+    /// The trigger row whose Test is in flight, and the last Test's outcome
+    /// (`Ok` = what went out, `Err` = why nothing did), keyed by row id.
+    pub trigger_test_pending: Option<Uuid>,
+    pub trigger_test_result: Option<(Uuid, Result<String, String>)>,
 
     // Snapshot management
     pub new_snapshot_name: String,
@@ -144,6 +153,8 @@ impl Default for SnapshotsTabState {
             editing_scope_template_id: None,
             editing_cue_notes: String::new(),
             editing_triggers: Vec::new(),
+            trigger_test_pending: None,
+            trigger_test_result: None,
             new_snapshot_name: String::new(),
             selected_snapshot_id: None,
             name_field_snapshot: None,
@@ -178,6 +189,7 @@ fn clear_cue_editor(snap_state: &mut SnapshotsTabState) {
     snap_state.editing_scope_template_id = None;
     snap_state.editing_cue_notes.clear();
     snap_state.editing_triggers.clear();
+    snap_state.trigger_test_result = None;
     snap_state.cue_editor_snap_filter.clear();
 }
 
@@ -278,6 +290,7 @@ pub fn draw_snapshots_tab(
     _operating_mode: crate::model::operating_mode::OperatingMode,
     cueing: &CueingTarget<'_>,
     connected: &Arc<AtomicBool>,
+    trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
@@ -1256,17 +1269,45 @@ pub fn draw_snapshots_tab(
                                 mgr.osc_targets.values().cloned().collect();
                             let user_templates: Vec<TriggerTemplate> =
                                 mgr.trigger_templates.values().cloned().collect();
-                            if let Some(tmpl) = draw_external_triggers(
+                            // Cap the trigger rows so a long list scrolls in
+                            // place instead of pushing the Cue List below
+                            // off the screen.
+                            let rows_max_h = (ui.available_height() - TRIGGERS_KEEP_FOR_CUE_LIST)
+                                .max(TRIGGER_ROWS_MIN_HEIGHT);
+                            let actions = draw_external_triggers(
                                 ui,
                                 &mut snap_state.editing_triggers,
                                 &targets,
                                 &user_templates,
-                            ) {
+                                rows_max_h,
+                                snap_state.trigger_test_pending,
+                                snap_state.trigger_test_result.as_ref(),
+                            );
+                            if let Some(tmpl) = actions.save_template {
                                 let cue_mgr = cue_manager.clone();
                                 runtime.spawn(async move {
                                     cue_mgr.write().await.add_trigger_template(tmpl);
                                 });
                                 snap_state.status_message = Some("Saved trigger template".into());
+                            }
+                            if let Some((row_id, trig)) = actions.test {
+                                // "This snapshot's cue" for a Go.dot test: the
+                                // local snapshot picked in the form.
+                                let godot_cue_id = snap_state
+                                    .editing_local_snapshot
+                                    .and_then(|id| mgr.snapshots.get(&id))
+                                    .and_then(|snap| snap.godot_cue_id.clone());
+                                snap_state.trigger_test_pending = Some(row_id);
+                                snap_state.trigger_test_result = None;
+                                let dispatcher = trigger_dispatcher.clone();
+                                let tx = ui_tx.clone();
+                                let repaint = ui.ctx().clone();
+                                runtime.spawn(async move {
+                                    let result =
+                                        dispatcher.test(&trig, godot_cue_id.as_deref()).await;
+                                    let _ = tx.send(UiEvent::TriggerTested { row_id, result });
+                                    repaint.request_repaint();
+                                });
                             }
                         }
 
@@ -2380,15 +2421,28 @@ fn parse_osc_args(s: &str) -> Vec<OscArg> {
         .collect()
 }
 
+/// What the operator asked for in the External Triggers sub-section.
+#[derive(Default)]
+struct TriggerPanelActions {
+    /// "Save as template" on a row: the caller persists it.
+    save_template: Option<TriggerTemplate>,
+    /// "Test" on a row: the row's id and the trigger as it stands in the form.
+    test: Option<(Uuid, CueTrigger)>,
+}
+
 /// Draw the cue editor's External Triggers sub-section, editing `rows` in place.
-/// Returns `Some(template)` when the operator clicked "save as template" on a
-/// row, so the caller can persist it to the cue manager.
+/// The rows scroll within `rows_max_h`. `test_pending` / `test_result` show a
+/// row's Test in flight and its outcome.
+#[allow(clippy::too_many_arguments)]
 fn draw_external_triggers(
     ui: &mut egui::Ui,
     rows: &mut Vec<TriggerEditRow>,
     targets: &[OscTarget],
     user_templates: &[TriggerTemplate],
-) -> Option<TriggerTemplate> {
+    rows_max_h: f32,
+    test_pending: Option<Uuid>,
+    test_result: Option<&(Uuid, Result<String, String>)>,
+) -> TriggerPanelActions {
     ui.add_space(6.0);
     ui.separator();
     ui.label(
@@ -2400,197 +2454,249 @@ fn draw_external_triggers(
     let mut delete_idx: Option<usize> = None;
     let mut move_up: Option<usize> = None;
     let mut move_down: Option<usize> = None;
-    let mut save_template: Option<TriggerTemplate> = None;
+    let mut actions = TriggerPanelActions::default();
     let len = rows.len();
+    // Set when a row is added, so the next frame scrolls it into view.
+    let scroll_to_end_id = egui::Id::new("cue_triggers_scroll_to_end");
+    let scroll_to_end: bool = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp(scroll_to_end_id))
+        .unwrap_or(false);
 
-    for (i, row) in rows.iter_mut().enumerate() {
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut row.enabled, "")
-                    .on_hover_text("Enable/disable this trigger without deleting it");
-                ui.add(
-                    egui::TextEdit::singleline(&mut row.label)
-                        .desired_width(170.0)
-                        .hint_text("label"),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("✕")
-                        .on_hover_text("Remove trigger")
-                        .clicked()
-                    {
-                        delete_idx = Some(i);
+    egui::ScrollArea::vertical()
+        .id_salt("cue_triggers_scroll")
+        .max_height(rows_max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let group = ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut row.enabled, "")
+                            .on_hover_text("Enable/disable this trigger without deleting it");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut row.label)
+                                .desired_width(170.0)
+                                .hint_text("label"),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Remove trigger")
+                                .clicked()
+                            {
+                                delete_idx = Some(i);
+                            }
+                            if ui
+                                .add_enabled(i + 1 < len, egui::Button::new("▼").small())
+                                .clicked()
+                            {
+                                move_down = Some(i);
+                            }
+                            if ui
+                                .add_enabled(i > 0, egui::Button::new("▲").small())
+                                .clicked()
+                            {
+                                move_up = Some(i);
+                            }
+                            if ui
+                                .small_button("★")
+                                .on_hover_text("Save this trigger as a reusable template")
+                                .clicked()
+                            {
+                                let trig = row.to_trigger();
+                                actions.save_template =
+                                    Some(TriggerTemplate::user(row.label.clone(), trig.action));
+                            }
+                            let testing = test_pending == Some(row.id);
+                            if ui
+                                .add_enabled(!testing, egui::Button::new("Test").small())
+                                .on_hover_text(
+                                    "Send this trigger now, as it stands in the form \
+                                     (even unticked or unsaved), to check it reaches \
+                                     QLab, the MIDI device or Go.dot.",
+                                )
+                                .clicked()
+                            {
+                                actions.test = Some((row.id, row.to_trigger()));
+                            }
+                        });
+                    });
+
+                    match &mut row.kind {
+                        TriggerEditKind::Osc {
+                            target_id,
+                            host,
+                            port,
+                            path,
+                            args_text,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.label("OSC →");
+                                let sel_name = target_id
+                                    .and_then(|id| targets.iter().find(|t| t.id == id))
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_else(|| "(inline host)".into());
+                                egui::ComboBox::from_id_salt(("trig_target", i))
+                                    .selected_text(sel_name)
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(target_id.is_none(), "(inline host)")
+                                            .clicked()
+                                        {
+                                            *target_id = None;
+                                        }
+                                        for t in targets {
+                                            if ui
+                                                .selectable_label(
+                                                    *target_id == Some(t.id),
+                                                    format!("{} ({}:{})", t.name, t.host, t.port),
+                                                )
+                                                .clicked()
+                                            {
+                                                *target_id = Some(t.id);
+                                            }
+                                        }
+                                    });
+                            });
+                            if target_id.is_none() {
+                                ui.horizontal(|ui| {
+                                    ui.label("host:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(host)
+                                            .desired_width(120.0)
+                                            .hint_text("127.0.0.1"),
+                                    );
+                                    ui.label("port:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(port)
+                                            .desired_width(56.0)
+                                            .hint_text("53000"),
+                                    );
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("path:");
+                                ui.add(
+                                    egui::TextEdit::singleline(path)
+                                        .desired_width(200.0)
+                                        .hint_text("/go"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("args:");
+                                ui.add(
+                                    egui::TextEdit::singleline(args_text)
+                                        .desired_width(200.0)
+                                        .hint_text("e.g. 12 \"Q3\" 0.5"),
+                                )
+                                .on_hover_text(
+                                    "Space-separated. Bare integers → int, decimals → float, \
+                                     true/false → bool, \"quoted\"/other → string.",
+                                );
+                            });
+                        }
+                        TriggerEditKind::Midi {
+                            msg_type,
+                            channel,
+                            d1,
+                            d2,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.label("MIDI:");
+                                egui::ComboBox::from_id_salt(("trig_midi", i))
+                                    .selected_text(msg_type.label())
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for k in [
+                                            MidiKind::Cc,
+                                            MidiKind::NoteOn,
+                                            MidiKind::NoteOff,
+                                            MidiKind::Pc,
+                                        ] {
+                                            if ui.selectable_label(*msg_type == k, k.label()).clicked() {
+                                                *msg_type = k;
+                                            }
+                                        }
+                                    });
+                                ui.label("ch:");
+                                ui.add(egui::TextEdit::singleline(channel).desired_width(36.0));
+                            });
+                            ui.horizontal(|ui| {
+                                let (l1, l2) = msg_type.field_labels();
+                                ui.label(l1);
+                                ui.add(egui::TextEdit::singleline(d1).desired_width(44.0));
+                                if let Some(l2) = l2 {
+                                    ui.label(l2);
+                                    ui.add(egui::TextEdit::singleline(d2).desired_width(44.0));
+                                }
+                            });
+                        }
+                        TriggerEditKind::GoDot { verb, number } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Go.dot:");
+                                egui::ComboBox::from_id_salt(("trig_godot", i))
+                                    .selected_text(verb.name())
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for choice in GoDotVerb::all(number) {
+                                            if ui
+                                                .selectable_label(verb.same_kind(&choice), choice.name())
+                                                .clicked()
+                                            {
+                                                *verb = choice;
+                                            }
+                                        }
+                                    });
+                            })
+                            .response
+                            .on_hover_text(
+                                "Sent to the Go.dot address in Setup when this cue is recalled; \
+                                 \"this snapshot's cue\" is the cue its snapshot was captured into.",
+                            );
+                            if verb.number().is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.label("cue number:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(number)
+                                            .desired_width(70.0)
+                                            .hint_text("12"),
+                                    )
+                                    .on_hover_text("Go.dot's cue number, as exact text: 12 is not 12.0.");
+                                });
+                            }
+                        }
                     }
-                    if ui
-                        .add_enabled(i + 1 < len, egui::Button::new("▼").small())
-                        .clicked()
+
+                    // This row's Test: in flight, or its outcome.
+                    if test_pending == Some(row.id) {
+                        ui.label(
+                            egui::RichText::new("Sending…")
+                                .small()
+                                .color(theme::label_weak()),
+                        );
+                    } else if let Some((id, result)) = test_result
+                        && *id == row.id
                     {
-                        move_down = Some(i);
-                    }
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new("▲").small())
-                        .clicked()
-                    {
-                        move_up = Some(i);
-                    }
-                    if ui
-                        .small_button("★")
-                        .on_hover_text("Save this trigger as a reusable template")
-                        .clicked()
-                    {
-                        let trig = row.to_trigger();
-                        save_template = Some(TriggerTemplate::user(row.label.clone(), trig.action));
+                        match result {
+                            Ok(sent) => ui.label(
+                                egui::RichText::new(format!("✔ Sent: {sent}"))
+                                    .small()
+                                    .color(theme::ACCENT_GREEN),
+                            ),
+                            Err(why) => ui.label(
+                                egui::RichText::new(format!("✖ Not sent: {why}"))
+                                    .small()
+                                    .color(theme::TEXT_WARNING),
+                            ),
+                        };
                     }
                 });
-            });
-
-            match &mut row.kind {
-                TriggerEditKind::Osc {
-                    target_id,
-                    host,
-                    port,
-                    path,
-                    args_text,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.label("OSC →");
-                        let sel_name = target_id
-                            .and_then(|id| targets.iter().find(|t| t.id == id))
-                            .map(|t| t.name.clone())
-                            .unwrap_or_else(|| "(inline host)".into());
-                        egui::ComboBox::from_id_salt(("trig_target", i))
-                            .selected_text(sel_name)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(target_id.is_none(), "(inline host)")
-                                    .clicked()
-                                {
-                                    *target_id = None;
-                                }
-                                for t in targets {
-                                    if ui
-                                        .selectable_label(
-                                            *target_id == Some(t.id),
-                                            format!("{} ({}:{})", t.name, t.host, t.port),
-                                        )
-                                        .clicked()
-                                    {
-                                        *target_id = Some(t.id);
-                                    }
-                                }
-                            });
-                    });
-                    if target_id.is_none() {
-                        ui.horizontal(|ui| {
-                            ui.label("host:");
-                            ui.add(
-                                egui::TextEdit::singleline(host)
-                                    .desired_width(120.0)
-                                    .hint_text("127.0.0.1"),
-                            );
-                            ui.label("port:");
-                            ui.add(
-                                egui::TextEdit::singleline(port)
-                                    .desired_width(56.0)
-                                    .hint_text("53000"),
-                            );
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("path:");
-                        ui.add(
-                            egui::TextEdit::singleline(path)
-                                .desired_width(200.0)
-                                .hint_text("/go"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("args:");
-                        ui.add(
-                            egui::TextEdit::singleline(args_text)
-                                .desired_width(200.0)
-                                .hint_text("e.g. 12 \"Q3\" 0.5"),
-                        )
-                        .on_hover_text(
-                            "Space-separated. Bare integers → int, decimals → float, \
-                             true/false → bool, \"quoted\"/other → string.",
-                        );
-                    });
-                }
-                TriggerEditKind::Midi {
-                    msg_type,
-                    channel,
-                    d1,
-                    d2,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.label("MIDI:");
-                        egui::ComboBox::from_id_salt(("trig_midi", i))
-                            .selected_text(msg_type.label())
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for k in [
-                                    MidiKind::Cc,
-                                    MidiKind::NoteOn,
-                                    MidiKind::NoteOff,
-                                    MidiKind::Pc,
-                                ] {
-                                    if ui.selectable_label(*msg_type == k, k.label()).clicked() {
-                                        *msg_type = k;
-                                    }
-                                }
-                            });
-                        ui.label("ch:");
-                        ui.add(egui::TextEdit::singleline(channel).desired_width(36.0));
-                    });
-                    ui.horizontal(|ui| {
-                        let (l1, l2) = msg_type.field_labels();
-                        ui.label(l1);
-                        ui.add(egui::TextEdit::singleline(d1).desired_width(44.0));
-                        if let Some(l2) = l2 {
-                            ui.label(l2);
-                            ui.add(egui::TextEdit::singleline(d2).desired_width(44.0));
-                        }
-                    });
-                }
-                TriggerEditKind::GoDot { verb, number } => {
-                    ui.horizontal(|ui| {
-                        ui.label("Go.dot:");
-                        egui::ComboBox::from_id_salt(("trig_godot", i))
-                            .selected_text(verb.name())
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for choice in GoDotVerb::all(number) {
-                                    if ui
-                                        .selectable_label(verb.same_kind(&choice), choice.name())
-                                        .clicked()
-                                    {
-                                        *verb = choice;
-                                    }
-                                }
-                            });
-                    })
-                    .response
-                    .on_hover_text(
-                        "Sent to the Go.dot address in Setup when this cue is recalled; \
-                         \"this snapshot's cue\" is the cue its snapshot was captured into.",
-                    );
-                    if verb.number().is_some() {
-                        ui.horizontal(|ui| {
-                            ui.label("cue number:");
-                            ui.add(
-                                egui::TextEdit::singleline(number)
-                                    .desired_width(70.0)
-                                    .hint_text("12"),
-                            )
-                            .on_hover_text("Go.dot's cue number, as exact text: 12 is not 12.0.");
-                        });
-                    }
+                if scroll_to_end && i + 1 == len {
+                    group.response.scroll_to_me(Some(egui::Align::Max));
                 }
             }
         });
-    }
 
     if let Some(i) = delete_idx {
         rows.remove(i);
@@ -2604,6 +2710,7 @@ fn draw_external_triggers(
 
     // All three controls pinned to ROW_H (row_action_button / row_combo) so the
     // Add row lines up instead of the combo towering over the buttons.
+    let count_before_add = rows.len();
     ui.horizontal(|ui| {
         if theme::row_action_button(
             ui,
@@ -2652,7 +2759,12 @@ fn draw_external_triggers(
         });
     });
 
-    save_template
+    // A new row lands at the bottom of the capped list: bring it into view.
+    if rows.len() > count_before_add {
+        ui.ctx().data_mut(|d| d.insert_temp(scroll_to_end_id, true));
+    }
+
+    actions
 }
 
 fn capture_snapshot(
