@@ -617,9 +617,9 @@ pub fn draw_snapshots_tab(
                             // snapshot's scope when one is selected — so you can
                             // tweak that snapshot's scope — otherwise from the
                             // current working scope. OK never writes that
-                            // scope to a snapshot; apply it deliberately via
-                            // the editor's "Apply Scope to Snapshot" button or
-                            // by recapturing. (OK does save cell values edited
+                            // scope to a snapshot; save it deliberately via
+                            // the editor's "Save scope to '<snapshot>'" button
+                            // or by recapturing. (OK does save cell values edited
                             // with a right-click in the editor.)
                             // Not while the window is open: it keeps its
                             // session (and what Cancel goes back to) until
@@ -3874,7 +3874,10 @@ mod tests {
             popup.left() >= column_left && popup.right() <= SCREEN.x,
             "the popup {popup:?} sits on the cue column"
         );
-        assert!((popup.center().x - SCREEN.x * 5.0 / 6.0).abs() < 12.0, "{popup:?}");
+        assert!(
+            (popup.center().x - SCREEN.x * 5.0 / 6.0).abs() < 12.0,
+            "{popup:?}"
+        );
 
         // A click outside it (here on the list behind) reaches nothing and
         // means keep editing.

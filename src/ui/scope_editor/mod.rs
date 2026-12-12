@@ -29,7 +29,7 @@
 //! safe (Safe). The safe is a separate, show-wide matrix on the same grid,
 //! drawn in red: a safed parameter is never sent by a recall, whatever a
 //! snapshot's scope says. It is not part of the working scope, so templates
-//! and "Apply Scope to Snapshot" leave it alone, and it acts as it is edited.
+//! and "Save scope to snapshot" leave it alone, and it acts as it is edited.
 //! It is the app's own safe, unrelated to the console Recall Safe mirrored by
 //! the footer buttons.
 //!
@@ -86,9 +86,10 @@ pub struct ScopeWindowOutcome {
     /// True if the operator clicked "Clear changes" — the caller should
     /// acquire a write lock on the dirty tracker and call `clear()`.
     pub clear_dirty_requested: bool,
-    /// True if the operator clicked "Apply to selected" — the caller should
-    /// write the current scope (`to_scope_template`) into the selected
-    /// snapshot's scope (data untouched). The window stays open.
+    /// True if the operator clicked "Save scope to '<snapshot>'" — the caller
+    /// should write the current scope (`begin_scope_save`) into the selected
+    /// snapshot's scope (data untouched) and report the result with
+    /// `finish_scope_save`. The window stays open.
     pub apply_to_selected_requested: bool,
     /// True if Cancel (or the X) put the safe matrix back as it was when the
     /// window opened. Safe edits act as they are made, so the caller tells
@@ -124,7 +125,7 @@ pub struct ScopeWindowEnv<'a> {
     pub live: LiveLink,
 }
 
-/// The snapshot the editor's "Apply Scope to Snapshot" action targets — the
+/// The snapshot the editor's "Save scope to '<snapshot>'" button targets — the
 /// currently-selected snapshot. Assembled by the caller (app.rs) from one
 /// `cue_manager` read per frame so the editor closure never holds the guard.
 pub struct ScopeApplyTarget {
@@ -164,9 +165,9 @@ pub fn draw_scope_window(
     cue_manager: &Arc<RwLock<CueManager>>,
     runtime: &tokio::runtime::Handle,
     window_title: &str,
-    // The currently-selected snapshot, if any. Enables the "Apply Scope to
-    // Snapshot" action (which writes this scope into that snapshot) and drives
-    // its name/kind badge and scope-override warning.
+    // The currently-selected snapshot, if any. Puts the "Save scope to
+    // '<snapshot>'" button in the footer (it writes this scope into that
+    // snapshot) and drives its scope-override warning.
     apply_target: Option<&ScopeApplyTarget>,
     env: &ScopeWindowEnv,
 ) -> ScopeWindowOutcome {
@@ -308,6 +309,12 @@ pub fn draw_scope_window(
         .resizable(true)
         .default_pos(screen.left_top() + egui::vec2(8.0, 40.0))
         .default_size([screen.width() - 16.0, (screen.height() - 80.0).max(400.0)])
+        // The window's size is remembered, so one sized on a large screen
+        // comes back on a smaller one (or after the app window is shrunk).
+        // egui then caps its contents at the screen's width and draws the
+        // frame around them, which left it 14 px wider than the screen. Cap
+        // the contents at the default width, which leaves room for the frame.
+        .max_width(screen.width() - 16.0)
         .open(&mut still_open)
         .show(ctx, |ui| {
             theme::hold_window_still(ui);
@@ -975,7 +982,10 @@ pub fn draw_scope_window(
                         )
                         .fill(theme::btn_neutral())
                         .min_size(egui::Vec2::new(72.0, 24.0));
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn);
+                        #[cfg(test)]
+                        note_rect(ui, "console_recall", resp.rect);
+                        if resp.clicked() {
                             state.recall_popup.open = Some(kind);
                             state.recall_popup.selected_channel = 1;
                         }
@@ -984,10 +994,13 @@ pub fn draw_scope_window(
 
                 // OK / Cancel (right side). OK commits the WORKING scope used
                 // by the next capture; it does not write that scope to a
-                // snapshot (the Apply-to-snapshot action lives in its own
-                // group below so the distinction is unmistakable). It does
+                // snapshot ("Save scope to …", beside Cancel, does). It does
                 // save the cell edits made with the right-click editor.
                 // Cancel asks first when something would be lost.
+                //
+                // Everything the window offers at the bottom is on this one
+                // row: the scroll area above leaves room for one row only,
+                // and a second one ends up below the bottom of the screen.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ok_btn = theme::action_button(
                         "OK",
@@ -1010,6 +1023,15 @@ pub fn draw_scope_window(
                     if ui.add(cancel_btn).clicked() {
                         cancel_or_ask(state, &mut outcome);
                     }
+                    // Save this scope into the selected snapshot. Only there
+                    // when a snapshot is selected, and named after it. The
+                    // window stays open.
+                    if let Some(target) = apply_target {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        draw_save_scope_button(ui, state, target, &mut outcome);
+                    }
                     // Value edits made with the right-click editor, waiting
                     // for OK.
                     let staged = state.staged_count();
@@ -1022,75 +1044,6 @@ pub fn draw_scope_window(
                                 if staged == 1 { "" } else { "s" }
                             ),
                             theme::ACCENT_BLUE,
-                        );
-                    }
-                });
-            });
-
-            // ─ Apply this (working) scope onto the selected snapshot ─
-            // Scope only; captured data untouched. For editing a snapshot's
-            // scope offline, with no live desk to re-capture from. The window
-            // stays open. Kept in its own framed group, distinct from OK/Cancel,
-            // because this is the ONLY footer action that changes a snapshot.
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                // This writes the working scope, never the safe.
-                if state.edit_mode == ScopeEditMode::Safe {
-                    ui.disable();
-                }
-                ui.horizontal(|ui| match apply_target {
-                    Some(target) => {
-                        ui.label(
-                            egui::RichText::new("Apply scope to snapshot:")
-                                .color(theme::label_weak())
-                                .size(theme::FONT_SIZE_TINY),
-                        );
-                        ui.label(
-                            egui::RichText::new(&target.name)
-                                .strong()
-                                .color(theme::label_color()),
-                        );
-                        let (kind_label, kind_color) = match target.kind {
-                            SnapshotKind::ApplyOnSave => ("scope: save", theme::btn_neutral()),
-                            SnapshotKind::ApplyOnRecall => ("scope: recall", theme::ACCENT_BLUE),
-                        };
-                        theme::colored_badge(ui, kind_label, kind_color);
-
-                        let apply_label = format!("Apply Scope to '{}'", target.name);
-                        let apply_btn = theme::action_button(
-                            &apply_label,
-                            theme::ACCENT_BLUE,
-                            egui::Vec2::new(190.0, 28.0),
-                        );
-                        if ui
-                            .add(apply_btn)
-                            .on_hover_text(help(HelpKey::ScopeEditorApplyToSnapshot))
-                            .clicked()
-                        {
-                            outcome.apply_to_selected_requested = true;
-                        }
-
-                        if target.override_cue_count > 0 {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "⚠ {} cue(s) recall this snapshot with a scope \
-                                     override — this scope won't affect those recalls",
-                                    target.override_cue_count
-                                ))
-                                .color(theme::ACCENT_AMBER)
-                                .size(theme::FONT_SIZE_TINY),
-                            )
-                            .on_hover_text(help(HelpKey::ScopeOverrideMasksEdit));
-                        }
-                    }
-                    None => {
-                        let apply_btn = theme::action_button(
-                            "Apply Scope to Snapshot",
-                            theme::ACCENT_BLUE,
-                            egui::Vec2::new(190.0, 28.0),
-                        );
-                        ui.add_enabled(false, apply_btn).on_hover_text(
-                            "Select a snapshot in the Snapshots tab first to apply \
-                             this scope to it",
                         );
                     }
                 });
@@ -1119,6 +1072,86 @@ pub fn draw_scope_window(
     );
 
     outcome
+}
+
+// ── Save scope to the selected snapshot ──────────────────────────────
+
+/// Longest snapshot name the footer's save button spells out; a longer one
+/// is cut, and the button's hover gives it in full.
+const SAVE_SCOPE_NAME_CHARS: usize = 18;
+
+/// "Save scope to 'Verse 1'", with a long name cut to fit the footer.
+fn save_scope_label(name: &str) -> String {
+    if name.chars().count() <= SAVE_SCOPE_NAME_CHARS {
+        format!("Save scope to '{name}'")
+    } else {
+        let cut: String = name.chars().take(SAVE_SCOPE_NAME_CHARS - 1).collect();
+        format!("Save scope to '{}…'", cut.trim_end())
+    }
+}
+
+/// The footer's "Save scope to '<snapshot>'" button: writes the working
+/// scope, with its pre-waits and fades, into the selected snapshot. The
+/// values the snapshot stores are untouched and the window stays open. Drawn
+/// in the footer's right-to-left row, so the warning that follows it in the
+/// code sits to its left.
+fn draw_save_scope_button(
+    ui: &mut egui::Ui,
+    state: &ScopeEditorState,
+    target: &ScopeApplyTarget,
+    outcome: &mut ScopeWindowOutcome,
+) {
+    // This saves the working scope, never the safe: not offered while the
+    // grid shows the safe matrix.
+    let enabled = state.edit_mode != ScopeEditMode::Safe;
+    let kind = match target.kind {
+        SnapshotKind::ApplyOnSave => "On save",
+        SnapshotKind::ApplyOnRecall => "On recall",
+    };
+    let hover = format!(
+        "{}\n\nSnapshot: '{}' (scope applied: {kind}).",
+        help(HelpKey::ScopeEditorApplyToSnapshot),
+        target.name
+    );
+    let label = save_scope_label(&target.name);
+    let button = theme::action_button(&label, theme::ACCENT_BLUE, egui::Vec2::new(150.0, 28.0));
+    let resp = ui.add_enabled(enabled, button);
+    #[cfg(test)]
+    note_rect(ui, "save_scope", resp.rect);
+    if resp
+        .on_hover_text(hover)
+        .on_disabled_hover_text(help(HelpKey::ScopeEditorSaveScopeInSafeMode))
+        .clicked()
+    {
+        outcome.apply_to_selected_requested = true;
+    }
+
+    if target.override_cue_count > 0 {
+        // Spelled out where the row has room, a bare sign otherwise; the
+        // hover explains either.
+        let n = target.override_cue_count;
+        let text = if ui.available_width() >= 420.0 {
+            format!("⚠ {n} cue override{}", if n == 1 { "" } else { "s" })
+        } else {
+            "⚠".to_string()
+        };
+        ui.add_space(4.0);
+        let resp = ui.label(
+            egui::RichText::new(text)
+                .color(theme::ACCENT_AMBER)
+                .size(theme::FONT_SIZE_BADGE),
+        );
+        #[cfg(test)]
+        note_rect(ui, "override_warning", resp.rect);
+        resp.on_hover_text(help(HelpKey::ScopeOverrideMasksEdit));
+    }
+}
+
+/// Where a footer widget landed this frame, for the layout tests.
+#[cfg(test)]
+fn note_rect(ui: &egui::Ui, what: &'static str, rect: egui::Rect) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("scope_window_rect", what)), rect));
 }
 
 // ── OK, Cancel and the close confirmation ────────────────────────────
@@ -1764,6 +1797,9 @@ mod tests {
         state: ScopeEditorState,
         selected: Option<Uuid>,
         live: LiveLink,
+        screen: egui::Vec2,
+        /// Cues said to recall the selected snapshot with a scope override.
+        override_cues: usize,
     }
 
     impl Rig {
@@ -1779,6 +1815,8 @@ mod tests {
                 state: ScopeEditorState::default(),
                 selected: None,
                 live: LiveLink::Ready,
+                screen: egui::vec2(1600.0, 1000.0),
+                override_cues: 0,
             };
             rig.state
                 .open(&ScopeTemplate::new("empty".into(), vec![]), 8, 8, 10);
@@ -1794,13 +1832,20 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>) -> ScopeWindowOutcome {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1600.0, 1000.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
                 events,
                 ..Default::default()
             };
+            // The selected snapshot as the app hands it to the window.
+            let target = self.selected.and_then(|id| {
+                let mgr = self.cue_manager.blocking_read();
+                mgr.get_snapshot(&id).map(|s| ScopeApplyTarget {
+                    id,
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    override_cue_count: self.override_cues,
+                })
+            });
             let env = ScopeWindowEnv {
                 selected_snapshot: self.selected,
                 palette_manager: &self.palette_manager,
@@ -1816,11 +1861,17 @@ mod tests {
                     &self.cue_manager,
                     self.runtime.handle(),
                     "t",
-                    None,
+                    target.as_ref(),
                     &env,
                 );
             });
             outcome
+        }
+
+        /// Where a footer widget was drawn in the last frame, if it was.
+        fn rect_of(&self, what: &'static str) -> Option<egui::Rect> {
+            self.ctx
+                .data(|d| d.get_temp(egui::Id::new(("scope_window_rect", what))))
         }
 
         /// Where a Scope-tab cell is on screen: open the editor on it through
@@ -1902,6 +1953,114 @@ mod tests {
             self.selected = Some(id);
             id
         }
+    }
+
+    /// The footer is one row, and all of it is on screen: the save button
+    /// used to sit on a second row that ended up below the bottom edge.
+    /// Checked with everything the row can hold: a long snapshot name, the
+    /// scope-override warning and a staged cell edit. The second pass shrinks
+    /// the screen under a window sized for the first one, which used to
+    /// leave the window wider than the screen.
+    #[test]
+    fn the_save_scope_button_is_on_screen_and_asks_for_the_save() {
+        let rig = Rig::new();
+        // No snapshot selected: no button.
+        assert_eq!(rig.rect_of("save_scope"), None);
+
+        for screen in [egui::vec2(1600.0, 1000.0), egui::vec2(1280.0, 720.0)] {
+            let mut rig = Rig::new();
+            rig.screen = screen;
+            let id = rig.select_snapshot_with_fader();
+            rig.cue_manager
+                .blocking_write()
+                .snapshots
+                .get_mut(&id)
+                .unwrap()
+                .name = "A snapshot with quite a long name".into();
+            rig.override_cues = 12;
+            let (ch, path) = input_fader(1);
+            rig.state.open_param_editor(
+                &ch,
+                &path,
+                state::ParamCellInfo {
+                    snapshot: Some(id),
+                    stored: Some(ParameterValue::Float(-5.0)),
+                    snapshot_in_scope: Some(true),
+                    ..Default::default()
+                },
+            );
+            rig.state.set_editor_in_scope(false);
+            rig.state.close_cell_editor();
+            assert_eq!(rig.state.staged_count(), 1);
+            for _ in 0..6 {
+                rig.frame(vec![]);
+            }
+
+            let on_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+            let window = rig
+                .ctx
+                .memory(|m| m.area_rect(egui::Id::new("snapshot_scope_window_full")))
+                .expect("the window is open");
+            assert!(on_screen.contains_rect(window), "{screen:?}: {window:?}");
+            let button = rig.rect_of("save_scope").expect("the button is drawn");
+            let warning = rig
+                .rect_of("override_warning")
+                .expect("the warning is drawn");
+            let recall = rig.rect_of("console_recall").expect("the recall buttons");
+            assert!(on_screen.contains_rect(button), "{screen:?}: {button:?}");
+            assert!(on_screen.contains_rect(warning), "{screen:?}: {warning:?}");
+            assert!(
+                warning.left() > recall.right(),
+                "{screen:?}: the right side runs into the Console Recall buttons \
+                 ({warning:?} / {recall:?})"
+            );
+
+            // A click asks the app for the save and leaves the window open.
+            let pos = button.center();
+            let mut asked = false;
+            rig.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                asked |= rig
+                    .frame(vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }])
+                    .apply_to_selected_requested;
+            }
+            assert!(asked, "{screen:?}");
+            assert!(rig.state.window_open);
+
+            // Not offered on the Safe tab: it saves the scope, not the safe.
+            rig.state.set_edit_mode(ScopeEditMode::Safe);
+            rig.frame(vec![]);
+            let mut asked = false;
+            for pressed in [true, false] {
+                asked |= rig
+                    .frame(vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }])
+                    .apply_to_selected_requested;
+            }
+            assert!(!asked, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_snapshot_name_is_cut_on_the_save_button() {
+        assert_eq!(save_scope_label("Verse 1"), "Save scope to 'Verse 1'");
+        assert_eq!(
+            save_scope_label("Eighteen chars ok!"),
+            "Save scope to 'Eighteen chars ok!'"
+        );
+        assert_eq!(
+            save_scope_label("A snapshot with quite a long name"),
+            "Save scope to 'A snapshot with q…'"
+        );
     }
 
     fn input_fader(ch: u16) -> (ChannelId, ParameterPath) {

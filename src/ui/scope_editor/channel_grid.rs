@@ -34,7 +34,7 @@ use crate::ui::help::{HelpKey, help};
 use crate::ui::theme;
 
 /// Where a cell's hover bubble reads its values: the live desk mirror and the
-/// selected snapshot (the editor's apply target). The snapshot is looked up
+/// selected snapshot (the one the editor's save button targets). The snapshot is looked up
 /// only while a cell is hovered, so the grid holds no `cue_manager` guard and
 /// copies no snapshot data per frame.
 pub(super) struct CellInfoSource<'a> {

@@ -163,9 +163,9 @@ pub struct CaptureConfirm {
     pub seen_gen_base: Option<u64>,
 }
 
-/// In-flight "Apply Scope to Snapshot" from the scope editor.
+/// In-flight "Save scope to '<snapshot>'" from the scope editor.
 ///
-/// The apply is deferred through this small state machine so the widen check —
+/// The write is deferred through this small state machine so the widen check —
 /// which needs uncontended reads of the snapshot and console config — can retry
 /// across frames, and so widening an apply-on-save snapshot past its captured
 /// data can raise a confirm modal before the async write is spawned. Runtime-only.
@@ -375,7 +375,7 @@ pub struct HiJackApp {
     /// The "unsaved changes" modal, while it is up. Runtime-only.
     unsaved_prompt: Option<UnsavedPrompt>,
 
-    /// In-flight "Apply Scope to Snapshot" request from the scope editor, if
+    /// In-flight "Save scope to '<snapshot>'" request from the scope editor, if
     /// any. Driven each frame by `process_scope_apply`. Runtime-only.
     scope_apply_pending: Option<PendingScopeApply>,
 
@@ -1239,10 +1239,12 @@ impl HiJackApp {
                         Some(format!("Recalled '{name}' ({params_sent} params sent)").into());
                 }
                 UiEvent::SnapshotScopeApplied { name, ok } => {
+                    // Saved: the scope window no longer counts it as unsaved.
+                    self.snapshots.scope_editor.finish_scope_save(ok);
                     self.snapshots.status_message = Some(if ok {
-                        format!("Applied scope to '{name}'").into()
+                        format!("Saved scope to '{name}'").into()
                     } else {
-                        format!("Scope not applied — snapshot '{name}' no longer exists").into()
+                        format!("Scope not saved — snapshot '{name}' no longer exists").into()
                     });
                 }
                 UiEvent::SnapshotEditsApplied(result) => {
@@ -2637,7 +2639,7 @@ impl HiJackApp {
         }
     }
 
-    /// Drive the deferred "Apply Scope to Snapshot" state machine one frame.
+    /// Drive the deferred "Save scope to '<snapshot>'" state machine one frame.
     ///
     /// `Evaluate` runs the widen check on uncontended `try_read`s (retrying next
     /// frame on lock contention). An apply-on-save snapshot whose new scope
@@ -2661,8 +2663,9 @@ impl HiJackApp {
                 let Some(snap) = mgr.get_snapshot(&snapshot_id) else {
                     // Deleted while the editor was open — report honestly.
                     drop(mgr);
+                    self.snapshots.scope_editor.finish_scope_save(false);
                     self.snapshots.status_message =
-                        Some("Scope not applied — snapshot no longer exists".into());
+                        Some("Scope not saved — snapshot no longer exists".into());
                     return;
                 };
                 let name = snap.name.clone();
@@ -2729,7 +2732,7 @@ impl HiJackApp {
                 egui::Modal::new(egui::Id::new("scope_widen_confirm_modal")).show(ctx, |ui| {
                     ui.set_min_width(400.0);
                     ui.label(
-                        egui::RichText::new("Apply scope with un-captured parameters?")
+                        egui::RichText::new("Save scope with un-captured parameters?")
                             .strong()
                             .size(super::theme::FONT_SIZE_SECTION)
                             .color(super::theme::ACCENT_AMBER),
@@ -2738,13 +2741,13 @@ impl HiJackApp {
                     ui.label(format!(
                         "{missing} parameter(s) in this scope have no captured value \
                          in '{name}' — they will be skipped at recall until you \
-                         re-capture to fill them. Apply anyway?"
+                         re-capture to fill them. Save anyway?"
                     ));
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add(super::theme::action_button(
-                                "Apply anyway",
+                                "Save anyway",
                                 super::theme::ACCENT_AMBER,
                                 egui::Vec2::new(140.0, 28.0),
                             ))
@@ -2776,8 +2779,9 @@ impl HiJackApp {
                     }
                     Choice::Apply => self.spawn_scope_apply(snapshot_id, scope, name),
                     Choice::Cancel => {
+                        self.snapshots.scope_editor.finish_scope_save(false);
                         self.snapshots.status_message =
-                            Some(format!("Scope not applied to '{name}'").into());
+                            Some(format!("Scope not saved to '{name}'").into());
                     }
                 }
             }
@@ -4173,11 +4177,11 @@ impl eframe::App for HiJackApp {
         if self.snapshots.scope_editor.window_open {
             // The editor always edits the WORKING scope (used by the next
             // capture / re-capture). OK never writes that scope to a snapshot:
-            // only the editor's "Apply Scope to Snapshot" action does,
+            // only the editor's "Save scope to '<snapshot>'" button does,
             // targeting the currently-SELECTED snapshot. (OK does write the
             // cell edits made with the right-click editor, see
-            // `spawn_snapshot_edits`.) Both the title and the footer group
-            // name that target, and the target carries the count of cues whose
+            // `spawn_snapshot_edits`.) Both the title and that button name the
+            // target, and the target carries the count of cues whose
             // scope_override would mask a scope edit.
             let apply_target = self.snapshots.selected_snapshot_id.and_then(|id| {
                 self.cue_manager.try_read().ok().and_then(|m| {
@@ -4191,8 +4195,8 @@ impl eframe::App for HiJackApp {
                 })
             });
             let window_title = match &apply_target {
-                Some(t) => format!("Edit Working Scope  ·  apply target: {}", t.name),
-                None => "Edit Working Scope".to_string(),
+                Some(t) => format!("Edit Scope  ·  selected snapshot: {}", t.name),
+                None => "Edit Scope  ·  working scope (no snapshot selected)".to_string(),
             };
             if let Ok(state_guard) = self.state.try_read() {
                 let dirty_guard = self.dirty_tracker.try_read().ok();
@@ -4258,7 +4262,7 @@ impl eframe::App for HiJackApp {
                     });
                 }
 
-                // "Apply Scope to Snapshot": write the current (working) scope
+                // "Save scope to '<snapshot>'": write the current (working) scope
                 // into the selected snapshot's scope — captured data untouched.
                 // Deferred through `scope_apply_pending` so the widen check can
                 // run on uncontended reads (raising a confirm modal for an
@@ -4271,7 +4275,9 @@ impl eframe::App for HiJackApp {
                         .as_ref()
                         .map(|t| t.name.clone())
                         .unwrap_or_default();
-                    let scope = self.snapshots.scope_editor.to_scope_template(name);
+                    // Remembered by the editor until the write reports
+                    // back (`finish_scope_save`).
+                    let scope = self.snapshots.scope_editor.begin_scope_save(name);
                     self.scope_apply_pending = Some(PendingScopeApply::Evaluate {
                         snapshot_id: id,
                         scope,

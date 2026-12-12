@@ -347,6 +347,7 @@ pub enum HelpKey {
     SnapshotScopeOverrideTemplate,
     ScopeEditorOk,
     ScopeEditorApplyToSnapshot,
+    ScopeEditorSaveScopeInSafeMode,
     ScopeOverrideMasksEdit,
     SnapshotPicker,
     ShiftApply,
@@ -1442,7 +1443,9 @@ fn meta(key: HelpKey) -> HelpMeta {
         ScopeCloseDiscard => (
             "scope.close_discard",
             "Put the working scope, pre-waits, fades and safes back as they \
-             were when the window opened, and drop the cell edits.",
+             were when the window opened, and drop the cell edits. A scope \
+             already saved with 'Save scope to …' stays in its snapshot, and \
+             is what the working scope goes back to.",
         ),
         ScopeEditOpen => ("scope.edit_open", "The scope window is already open."),
 
@@ -1578,12 +1581,12 @@ fn meta(key: HelpKey) -> HelpMeta {
         // ── Snapshots / cues (secondary) ──
         SnapshotEditScope => (
             "snapshot.edit_scope",
-            "Open the scope editor, seeded from the selected snapshot's scope. \
-             OK sets the WORKING scope used by the next capture / re-capture. \
-             To write a scope onto the selected snapshot, use 'Apply Scope to \
-             Snapshot' in the editor, or re-capture. Right-click a cell in the \
-             editor to change the value the snapshot stores for it; OK saves \
-             those edits.",
+            "Open the scope editor on the selected snapshot's scope, or with no \
+             snapshot selected on the working scope. OK keeps the result as the \
+             working scope, used by the next capture or re-capture. To save it \
+             into the selected snapshot, use 'Save scope to …' at the bottom of \
+             the editor, or re-capture. Right-click a cell in the editor to \
+             change the value the snapshot stores for it; OK saves those edits.",
         ),
         SnapshotEditExistingScope => (
             "snapshot.edit_existing_scope",
@@ -1613,17 +1616,24 @@ fn meta(key: HelpKey) -> HelpMeta {
         ),
         ScopeEditorOk => (
             "scope.editor_ok",
-            "Set this as the WORKING scope used by the next capture or \
-             re-capture. It does not write the scope to a snapshot (use 'Apply \
-             Scope to Snapshot' for that), but it does save the cell edits \
-             made with a right-click: their values, and for those cells their \
-             place in the snapshot's scope.",
+            "Close the window and keep this scope as the working scope, used by \
+             the next capture or re-capture. Also saves the cells edited with a \
+             right-click into their snapshot: their values, and for those cells \
+             their place in its scope. The rest of the scope is not written to \
+             a snapshot: with a snapshot selected, 'Save scope to …' beside \
+             Cancel does that.",
         ),
         ScopeEditorApplyToSnapshot => (
             "scope.editor_apply_to_snapshot",
-            "Write this scope into the selected snapshot (its captured data is \
-             unchanged). On an apply-on-save snapshot, parameters you add \
+            "Save this scope, with its pre-waits and fades, into the selected \
+             snapshot. The values the snapshot stores are not changed, and the \
+             window stays open. On an 'On save' snapshot, parameters added \
              beyond what was captured recall nothing until you re-capture.",
+        ),
+        ScopeEditorSaveScopeInSafeMode => (
+            "scope.editor_save_scope_in_safe_mode",
+            "This saves the scope, not the safe. Switch to Scope, Pre-wait or \
+             Fade to use it.",
         ),
         ScopeOverrideMasksEdit => (
             "scope.override_masks_edit",
@@ -2354,6 +2364,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SnapshotScopeOverrideTemplate,
     HelpKey::ScopeEditorOk,
     HelpKey::ScopeEditorApplyToSnapshot,
+    HelpKey::ScopeEditorSaveScopeInSafeMode,
     HelpKey::ScopeOverrideMasksEdit,
     HelpKey::SnapshotPicker,
     HelpKey::ShiftApply,

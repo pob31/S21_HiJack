@@ -200,7 +200,7 @@ pub struct ScopeEditorState {
     pub grid_drag: Option<GridDrag>,
     /// The show's safe: parameters no recall sends, plus its on/off switch.
     /// Edited in `Safe` mode. Not part of the working scope: templates,
-    /// captures and "Apply Scope to Snapshot" never see it. Private so every
+    /// captures and "Save scope to snapshot" never see it. Private so every
     /// change goes through a method that bumps `safe_rev`.
     safe: ParameterSafe,
     /// The safe matrix as it was when the window opened, for Cancel. The
@@ -225,7 +225,16 @@ pub struct ScopeEditorState {
     /// the snapshot it was made on.
     staged: HashMap<Uuid, StagedCells>,
     live_sends: usize,
+    /// The working scope and timings handed over by "Save scope to
+    /// snapshot", until the write reports back (`finish_scope_save`).
+    pending_scope_save: Option<SavedScope>,
 }
+
+/// A working scope and its timings, as handed over for saving.
+type SavedScope = (
+    HashMap<ChannelId, HashSet<ParameterPath>>,
+    HashMap<(ChannelId, TimingCategory), CategoryTiming>,
+);
 
 /// A drag-to-select range in progress on one group's grid. Rows index the
 /// group's display row list (section headers, timing rows and path rows, in
@@ -281,6 +290,7 @@ impl Default for ScopeEditorState {
             editor_serial: 0,
             staged: HashMap::new(),
             live_sends: 0,
+            pending_scope_save: None,
         }
     }
 }
@@ -343,6 +353,7 @@ impl ScopeEditorState {
         self.open_timings = normalised_timings(&self.channel_timings);
         self.close_prompt = false;
         self.live_sends = 0;
+        self.pending_scope_save = None;
         self.drop_staged_edits();
         self.edit_mode = ScopeEditMode::Scope;
         self.window_open = true;
@@ -1275,6 +1286,34 @@ impl ScopeEditorState {
             ));
         }
         out
+    }
+
+    /// "Save scope to snapshot" was clicked: the scope to write into the
+    /// snapshot, named `name`. What is handed over is remembered until the
+    /// write reports back through [`Self::finish_scope_save`].
+    pub fn begin_scope_save(&mut self, name: String) -> ScopeTemplate {
+        self.pending_scope_save = Some((self.channel_paths.clone(), self.channel_timings.clone()));
+        self.to_scope_template(name)
+    }
+
+    /// The write asked for by [`Self::begin_scope_save`] ended. If it went
+    /// into the snapshot (`saved`), that scope is the saved state from here
+    /// on: closing no longer asks about it, and Cancel goes back to it, not
+    /// to the working scope from before the window opened. Otherwise the
+    /// working scope would differ from the snapshot it was just saved into,
+    /// and a Re-capture would write the old one back. Scope cells and
+    /// timings changed after the click still count as unsaved.
+    pub fn finish_scope_save(&mut self, saved: bool) {
+        let Some((paths, timings)) = self.pending_scope_save.take() else {
+            return;
+        };
+        if !saved || !self.window_open {
+            return;
+        }
+        self.open_paths = normalised_paths(&paths);
+        self.open_timings = normalised_timings(&timings);
+        self.backup = Some(paths);
+        self.timing_backup = Some(timings);
     }
 
     /// The working scope was just rewritten by the editor itself, not by the
@@ -2687,6 +2726,59 @@ mod tests {
 
     /// "Auto-preselect modified" rewrites the scope by itself; closing the
     /// window must not ask about that.
+    /// Saving the scope into a snapshot makes it the saved state: closing
+    /// does not ask about it, and Cancel goes back to it. A save that did
+    /// not go through changes nothing.
+    #[test]
+    fn a_scope_saved_into_a_snapshot_is_no_longer_unsaved() {
+        let mut s = ScopeEditorState::default();
+        let (ch, path) = fader(1);
+        let (ch2, _) = fader(2);
+        // The working scope from before the window opened.
+        s.toggle_cell(&ch2, &path);
+        open_empty(&mut s);
+        s.toggle_cell(&ch, &path);
+        s.set_edit_mode(ScopeEditMode::Fade);
+        s.toggle_timing_cell(&ch, TimingCategory::Fader);
+        s.apply_timing_value_to_selection(ScopeEditMode::Fade, 2.0);
+        s.clear_timing_selection();
+        assert_eq!(s.unsaved_summary().len(), 2);
+
+        // Refused (the snapshot is gone, or the operator said no).
+        let scope = s.begin_scope_save("Verse".into());
+        assert_eq!(scope.channel_scopes.len(), 1);
+        s.finish_scope_save(false);
+        assert!(s.has_unsaved_changes());
+
+        // Saved.
+        s.begin_scope_save("Verse".into());
+        // A cell changed between the click and the write reporting back is
+        // not part of what was saved.
+        s.toggle_cell(&ch2, &path);
+        s.finish_scope_save(true);
+        assert_eq!(s.unsaved_summary(), vec!["scope changes".to_string()]);
+        s.toggle_cell(&ch2, &path);
+        assert!(!s.has_unsaved_changes());
+
+        // Cancel closes without asking and keeps the saved scope as the
+        // working scope, with its timing.
+        assert_eq!(s.request_close(), Some(false));
+        assert!(!s.window_open);
+        assert!(s.is_cell_selected(&ch, &path));
+        assert!(!s.is_cell_selected(&ch2, &path));
+        assert_eq!(
+            s.channel_timings[&(ch.clone(), TimingCategory::Fader)].fade_time_secs,
+            2.0
+        );
+
+        // A report that arrives after the window closed is dropped.
+        open_empty(&mut s);
+        s.begin_scope_save("Verse".into());
+        s.cancel();
+        s.finish_scope_save(true);
+        assert!(s.is_cell_selected(&ch, &path), "Cancel's restore stands");
+    }
+
     #[test]
     fn the_editors_own_scope_rewrite_is_not_an_unsaved_change() {
         let mut s = ScopeEditorState::default();
