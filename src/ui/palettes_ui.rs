@@ -130,7 +130,9 @@ impl Default for PalettesUiState {
             selected_palette_id: None,
             new_palette_name: String::new(),
             capture_channel_type: ChannelTypeChoice::Input,
-            capture_channel_number: "1".into(),
+            // Empty, not "1": the number also filters the palette list, and a
+            // blank field lists every palette of the chosen type at startup.
+            capture_channel_number: String::new(),
             capture_kinds: [true, true, true],
             rename_draft: None,
             autofill_select: false,
