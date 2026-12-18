@@ -46,7 +46,11 @@ pub fn draw_cue_list_popup(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    // The current cue the list last scrolled to. Cleared while the popup is
+    // closed so reopening it scrolls to the current cue again.
+    let follow_id = egui::Id::new("cue_list_popup_followed");
     if !*open {
+        ctx.data_mut(|d| d.remove::<Option<Uuid>>(follow_id));
         return;
     }
 
@@ -118,6 +122,9 @@ pub fn draw_cue_list_popup(
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Screen-space top of the current cue's row, for the
+                    // follow-scroll after the loop.
+                    let mut current_top: Option<f32> = None;
                     for row in rows.iter() {
                         let bg = if row.is_current {
                             theme::cue_current_bg()
@@ -130,7 +137,7 @@ pub fn draw_cue_list_popup(
                             egui::Stroke::NONE
                         };
                         let mut row_clicked = false;
-                        egui::Frame::new()
+                        let row_frame = egui::Frame::new()
                             .fill(bg)
                             .stroke(stroke)
                             .corner_radius(4.0)
@@ -274,10 +281,41 @@ pub fn draw_cue_list_popup(
                                     ui.add_space(2.0);
                                 }
                             });
+                        if row.is_current {
+                            current_top = Some(row_frame.response.rect.top());
+                        }
                         if row_clicked {
                             select_id = Some(row.id);
                         }
                         ui.add_space(2.0);
+                    }
+
+                    // Follow the current cue: when it changes (or the popup
+                    // opens), scroll so its row sits a third of the way down
+                    // the list, clamped at either end. Only on a change, so
+                    // the operator can still scroll freely between cues.
+                    let current_id = rows.iter().find(|r| r.is_current).map(|r| r.id);
+                    let followed = ctx.data(|d| d.get_temp::<Option<Uuid>>(follow_id));
+                    if let Some(top) = current_top
+                        && followed != Some(current_id)
+                        && !ui.is_sizing_pass()
+                    {
+                        let content = ui.min_rect();
+                        let view_h = ui.clip_rect().height();
+                        let max_offset = (content.height() - view_h).max(0.0);
+                        let offset = (top - content.top() - view_h / 3.0).clamp(0.0, max_offset);
+                        // Align::Min puts the rect's top at the viewport's top,
+                        // less one item spacing, which the rect adds back.
+                        let y = content.top() + offset + ui.spacing().item_spacing.y;
+                        let target = egui::Rect::from_x_y_ranges(content.x_range(), y..=y + view_h);
+                        // Jump straight there on open; glide on a cue change.
+                        let animation = if followed.is_none() {
+                            egui::style::ScrollAnimation::none()
+                        } else {
+                            ui.style().scroll_animation
+                        };
+                        ui.scroll_to_rect_animation(target, Some(egui::Align::Min), animation);
+                        ctx.data_mut(|d| d.insert_temp(follow_id, current_id));
                     }
                 });
         });
