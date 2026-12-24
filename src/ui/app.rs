@@ -1368,6 +1368,7 @@ impl HiJackApp {
                     conn,
                     recall,
                     parameter_safe,
+                    cue_list_window,
                 } => {
                     let recovered = from != save_path;
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
@@ -1383,6 +1384,7 @@ impl HiJackApp {
                     );
                     // Only now does the path change (audit M6).
                     self.setup.show_file_path = save_path;
+                    self.setup.cue_list_window.set_from_show(cue_list_window);
                     // If this load resolved a recovery, flag it so the dialog
                     // can offer to repair the original path.
                     if let Some(rd) = &mut self.recovery_dialog {
@@ -1553,6 +1555,7 @@ impl HiJackApp {
                         .store(defaults.auto_update_on_recall, Ordering::Relaxed);
                     self.snapshot_sync_direction
                         .set(defaults.effective_sync_direction());
+                    self.setup.cue_list_window.set_from_show(None);
                     self.snapshots.scope_editor.console_recall = Default::default();
                     self.snapshots
                         .scope_editor
@@ -2317,6 +2320,7 @@ impl HiJackApp {
         );
         let console_recall = self.snapshots.scope_editor.console_recall.clone();
         let parameter_safe = (*self.parameter_safe.get()).clone();
+        let cue_list_window = self.setup.cue_list_window.placement();
         let baseline = self.saved_fingerprint;
 
         let st = self.state.clone();
@@ -2362,6 +2366,7 @@ impl HiJackApp {
                 conn,
                 console_recall,
                 parameter_safe,
+                cue_list_window,
             )
             .await;
 
@@ -2907,6 +2912,7 @@ impl HiJackApp {
             self.snapshots.scope_editor.console_recall.clone(),
             // As the recall engine has it, so what is saved is what acts.
             (*self.parameter_safe.get()).clone(),
+            self.setup.cue_list_window.placement(),
         );
         // The timeout is built inside the async block: tokio timers need the
         // runtime as they're created, and the UI thread is not inside it.
@@ -3023,6 +3029,7 @@ impl HiJackApp {
             self.snapshots.scope_editor.console_recall.clone(),
             // As the recall engine has it, so what is saved is what acts.
             (*self.parameter_safe.get()).clone(),
+            self.setup.cue_list_window.placement(),
         );
         // This blocks the UI thread, so it can't wait on the locks for ever.
         // Timeouts are built inside the async blocks (see
@@ -4331,6 +4338,7 @@ impl eframe::App for HiJackApp {
         super::cue_list_popup::draw_cue_list_popup(
             ctx,
             &mut self.show_cue_list_popup,
+            &mut self.setup.cue_list_window,
             &self.cue_manager,
             &self.palette_manager,
             &self.snapshot_engine,

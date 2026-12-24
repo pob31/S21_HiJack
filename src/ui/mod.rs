@@ -235,6 +235,7 @@ pub enum UiEvent {
         conn: Option<Box<crate::persistence::show_file::ConnectionSettings>>,
         recall: crate::model::recall_scope::ConsoleRecallConfig,
         parameter_safe: crate::model::parameter_safe::ParameterSafe,
+        cue_list_window: Option<crate::persistence::show_file::WindowPlacement>,
     },
     /// A save finished. `fingerprint` is the edit fingerprint of what was
     /// written, which becomes the "no unsaved changes" baseline.

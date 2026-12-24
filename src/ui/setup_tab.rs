@@ -40,7 +40,7 @@ use crate::osc::ipad_client::{IpadClient, IpadSender};
 use crate::osc::monitor_server::MonitorServer;
 use crate::osc::trigger_listener::TriggerListener;
 use crate::persistence::preferences::AppPreferences;
-use crate::persistence::show_file::{ConnectionSettings, CueingSystem, ShowFile};
+use crate::persistence::show_file::{ConnectionSettings, CueingSystem, ShowFile, WindowPlacement};
 
 /// State for the Setup tab.
 pub struct SetupTabState {
@@ -110,6 +110,9 @@ pub struct SetupTabState {
     /// first frame reports a size.
     pub window_size: Option<[f32; 2]>,
     pub window_pos: Option<[f32; 2]>,
+    /// Where the Cue List window goes. Kept in the show file, not in the
+    /// app preferences.
+    pub cue_list_window: super::cue_list_popup::CueListWindow,
     /// Last directory a show file was opened from or saved to. Mirrors
     /// `AppPreferences::last_open_dir`; seeded at startup, updated whenever a
     /// file dialog picks a file, and persisted via `save_app_preferences` so
@@ -261,6 +264,7 @@ impl SetupTabState {
             help_language: prefs.help_language.clone(),
             window_size: prefs.window_size,
             window_pos: prefs.window_pos,
+            cue_list_window: Default::default(),
             last_open_dir: prefs.last_open_dir.clone(),
             midi: prefs.midi.clone(),
             sidecar_midi: prefs.sidecar_midi.clone(),
@@ -3560,6 +3564,7 @@ pub(crate) async fn build_show_file(
     connection: ConnectionSettings,
     console_recall: ConsoleRecallConfig,
     parameter_safe: ParameterSafe,
+    cue_list_window: Option<WindowPlacement>,
 ) -> ShowFile {
     let console_config = state.read().await.config.clone();
     let (scope_templates, snapshots, cue_list, osc_targets, trigger_templates) = {
@@ -3617,6 +3622,7 @@ pub(crate) async fn build_show_file(
         osc_targets,
         trigger_templates,
         sidecar,
+        cue_list_window,
     }
 }
 
@@ -3645,7 +3651,12 @@ async fn apply_show(
     show: ShowFile,
     t: &ShowTargets,
     take_console_config: bool,
-) -> (ConnectionSettings, ConsoleRecallConfig, ParameterSafe) {
+) -> (
+    ConnectionSettings,
+    ConsoleRecallConfig,
+    ParameterSafe,
+    Option<WindowPlacement>,
+) {
     let mut mgr = t.cue_manager.write().await;
     mgr.replace_cue_list(show.cue_list);
     mgr.snapshots.clear();
@@ -3733,7 +3744,12 @@ async fn apply_show(
         s.config = show.console_config.clone();
     }
 
-    (show.connection, show.console_recall, show.parameter_safe)
+    (
+        show.connection,
+        show.console_recall,
+        show.parameter_safe,
+        show.cue_list_window,
+    )
 }
 
 /// What the show-file toast says. See [`SetupTabState::show_file_toast`].
@@ -3828,7 +3844,7 @@ async fn load_and_apply(
 ) {
     match ShowFile::load(path).await {
         Ok(show) => {
-            let (conn, recall, parameter_safe) =
+            let (conn, recall, parameter_safe, cue_list_window) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
 
             info!("Show file loaded: {path_str}");
@@ -3861,6 +3877,7 @@ async fn load_and_apply(
                 conn: Some(Box::new(conn)),
                 recall,
                 parameter_safe,
+                cue_list_window,
             });
         }
         Err(e) => {
@@ -3968,6 +3985,7 @@ pub(crate) fn save_show_file(
     // Capture connection settings from current UI state
     let conn_settings =
         connection_settings_from_setup(setup, auto_update_on_recall, sync_direction);
+    let cue_list_window = setup.cue_list_window.placement();
     setup.show_file_toast = Some(ShowFileToast::busy(format!("Saving {path_str}…")));
 
     let task = runtime.spawn(async move {
@@ -3984,6 +4002,7 @@ pub(crate) fn save_show_file(
             conn_settings,
             console_recall,
             parameter_safe,
+            cue_list_window,
         )
         .await;
         let fingerprint = show.edit_fingerprint();
@@ -4400,6 +4419,7 @@ mod tests {
                 conn,
                 ConsoleRecallConfig::default(),
                 ParameterSafe::default(),
+                None,
             )
             .await
             .edit_fingerprint()

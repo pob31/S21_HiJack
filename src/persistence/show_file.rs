@@ -261,6 +261,15 @@ impl Default for ConnectionSettings {
     }
 }
 
+/// Where the operator left a floating window, in logical points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlacement {
+    /// Top-left corner of the window.
+    pub pos: [f32; 2],
+    /// Size of the window's contents, without its title bar and margins.
+    pub size: [f32; 2],
+}
+
 /// Top-level show file — the persistent state of the daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShowFile {
@@ -333,12 +342,16 @@ pub struct ShowFile {
     /// disabled and no bindings.
     #[serde(default)]
     pub sidecar: SidecarConfig,
+    /// Where the operator put the Cue List window. `None` until they move or
+    /// resize it: the window then opens at its default place. New in v24.
+    #[serde(default)]
+    pub cue_list_window: Option<WindowPlacement>,
 }
 
 /// The show file format this build writes, and the newest it opens. Bump it
 /// with every format change; there is one constant so a save path can't stamp
 /// a stale number (audit M5).
-pub const SHOW_FORMAT_VERSION: u32 = 23;
+pub const SHOW_FORMAT_VERSION: u32 = 24;
 
 /// A load error for text that didn't deserialize. A damaged file (not JSON,
 /// or cut short) is `InvalidData`/`UnexpectedEof`, which the UI treats as
@@ -376,6 +389,7 @@ impl ShowFile {
             osc_targets: Vec::new(),
             trigger_templates: Vec::new(),
             sidecar: SidecarConfig::default(),
+            cue_list_window: None,
         }
     }
 
@@ -455,6 +469,8 @@ impl ShowFile {
             by_id(&self.osc_targets, |t| t.id),
             by_id(&self.trigger_templates, |t| t.id),
             &self.sidecar,
+            // Kept only in the show, so moving the window is an edit too.
+            &self.cue_list_window,
         );
 
         /// Feeds serialized bytes straight into the hasher, so a large show
@@ -629,6 +645,32 @@ mod tests {
         let mut allowlisted = show.clone();
         allowlisted.connection.trigger_allow_cidrs = vec!["10.0.0.0/8".into()];
         assert_ne!(allowlisted.edit_fingerprint(), saved);
+        let mut window_moved = show.clone();
+        window_moved.cue_list_window = Some(WindowPlacement {
+            pos: [40.0, 60.0],
+            size: [500.0, 700.0],
+        });
+        assert_ne!(window_moved.edit_fingerprint(), saved);
+    }
+
+    /// The Cue List window's place survives a save, and a show from before
+    /// format 24 loads without one.
+    #[test]
+    fn cue_list_window_round_trips_and_defaults_to_none() {
+        let mut show = show_with_two_snapshots();
+        show.cue_list_window = Some(WindowPlacement {
+            pos: [40.0, 60.0],
+            size: [500.0, 700.0],
+        });
+        let mut json = serde_json::to_value(&show).unwrap();
+        let back = ShowFile::from_json(&json.to_string()).unwrap();
+        assert_eq!(back.cue_list_window, show.cue_list_window);
+        assert_eq!(back.edit_fingerprint(), show.edit_fingerprint());
+
+        json["version"] = 23.into();
+        json.as_object_mut().unwrap().remove("cue_list_window");
+        let old = ShowFile::from_json(&json.to_string()).unwrap();
+        assert_eq!(old.cue_list_window, None);
     }
 
     /// Audit M14: an allowlist fails closed. An empty list lets every host
