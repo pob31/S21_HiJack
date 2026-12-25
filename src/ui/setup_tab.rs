@@ -2466,7 +2466,10 @@ pub(crate) fn start_connection(
         }
     };
     let local_addr = SocketAddr::new(bind_ip, local_port);
-    let trigger_addr = SocketAddr::new(bind_ip, trigger_port);
+    // On every interface, whichever one is picked for the desk: QLab or Go.dot
+    // on this computer sends to 127.0.0.1, and their answers come here too
+    // (audit 2026-12-25, osc-integration-1). The allowlist limits the sources.
+    let trigger_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), trigger_port);
 
     setup.status_message = Some("Connecting...".into());
 
@@ -2973,7 +2976,7 @@ pub(crate) fn start_connection(
             TriggerListener::start_with_cancel(
                 trigger_addr,
                 token.clone(),
-                iface_name.as_deref(),
+                None,
                 trigger_allowlist?,
             )
             .await
@@ -5031,6 +5034,135 @@ mod tests {
             real.is_some(),
             "memory 2 put EQ gain -6 on the desk and B links the +3 palette, but the app \
              did not send it within 2 s ({real:?}); with the record cleared: {control:?}"
+        );
+    }
+
+    /// Connect with the GUI's `start_connection`, send `/cue/go` from this
+    /// machine to `cue_dest` at the trigger port, and say whether it moved the
+    /// cue pointer. `nic`: what picking an entry in the interface list stores.
+    async fn go_reaches_the_app(
+        nic: Option<&net_interfaces::NetInterface>,
+        cue_dest: IpAddr,
+    ) -> bool {
+        use crate::console::midi_engine::MidiEngine;
+        use crate::console::trigger_dispatcher::TriggerDispatcher;
+        use crate::model::snapshot::Cue;
+        use tokio::net::UdpSocket;
+
+        let cues = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        cues.write().await.add_cue(Cue::new(1.0, "one".into()));
+
+        let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let trigger_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut setup = SetupTabState::new(
+            "127.0.0.1",
+            9, // no desk needed
+            0,
+            trigger_port,
+            OperatingMode::Mode1,
+            None,
+            0,
+            0,
+            0,
+            &crate::persistence::preferences::AppPreferences::default(),
+        );
+        setup.web_port.clear();
+        if let Some(nic) = nic {
+            setup.local_ip = nic.ip.to_string();
+            setup.interface_name = Some(nic.name.clone());
+            setup.console_ip = nic.ip.to_string();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cancel = None;
+        start_connection(
+            &mut setup,
+            &Arc::new(RwLock::new(ConsoleState::new(Default::default()))),
+            &cues,
+            &Arc::new(RwLock::new(MacroManager::new())),
+            &Arc::new(RwLock::new(MonitorManager::new())),
+            &Arc::new(RwLock::new(PaletteManager::new())),
+            &Arc::new(RwLock::new(GangManager::new())),
+            &Arc::new(RwLock::new(PanLinkBindings::default())),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+            &Default::default(),
+            &Default::default(),
+            &Arc::new(RwLock::new(DirtyTracker::new())),
+            &Arc::new(RwLock::new(None)),
+            &Arc::new(std::sync::Mutex::new(None)),
+            &TriggerDispatcher::new(MidiEngine::new(), cues.clone(), None),
+            &Arc::new(AtomicBool::new(false)),
+            &mut cancel,
+            &OscLog::new(),
+            &Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            &ProgressBars::new(),
+            &tokio::runtime::Handle::current(),
+            &tx,
+            &Arc::new(std::sync::OnceLock::new()),
+        );
+        // Up, and without an error about the listener.
+        tokio::task::spawn_blocking(move || {
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(UiEvent::ConnectionEstablished { .. }) => break,
+                    Ok(
+                        e @ (UiEvent::TriggerListenerFailed(_) | UiEvent::ConnectionFailed { .. }),
+                    ) => {
+                        panic!("setup: {e:?}")
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("setup: not connected: {e}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // As GoDotClient and QLab do: an unspecified-source socket.
+        let peer = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let go = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: "/cue/go".into(),
+            args: vec![],
+        }))
+        .unwrap();
+        peer.send_to(&go, (cue_dest, trigger_port)).await.unwrap();
+        let mut moved = false;
+        for _ in 0..40 {
+            moved = cues.read().await.current_cue_number() == Some(1.0);
+            if moved {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        cancel.unwrap().cancel();
+        moved
+    }
+
+    /// Audit osc-integration-1: a cue from QLab or Go.dot on this computer
+    /// (the default address, 127.0.0.1) arrives whichever interface is picked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_cues_arrive_with_an_interface_picked() {
+        // Where the app talks to Go.dot by default.
+        let local = crate::osc::godot_client::godot_addr("", 8010).unwrap().ip();
+        assert_eq!(local, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let nics = net_interfaces::list_interfaces();
+        let Some(nic) = nics.first() else {
+            return; // no network on this machine
+        };
+
+        assert!(
+            go_reaches_the_app(None, local).await,
+            "control: All interfaces"
+        );
+        let own_ip = go_reaches_the_app(Some(nic), IpAddr::V4(nic.ip)).await;
+        assert!(own_ip, "control: the picked address");
+        let on_loopback = go_reaches_the_app(Some(nic), local).await;
+        assert!(
+            on_loopback,
+            "/cue/go to {local} was lost with {} picked",
+            nic.label()
         );
     }
 }

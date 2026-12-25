@@ -16,6 +16,8 @@
 #   scripts/build-linux-release.sh           # native arch, full release build
 #   SKIP_BUILD=1 scripts/build-linux-release.sh   # repackage an existing
 #                                                 # target/release/s21_hijack
+#   MAX_GLIBC=2.35 scripts/build-linux-release.sh # fail if the binary needs a
+#                                                 # newer glibc than this
 #
 # Build requirements: a Rust toolchain plus libudev-dev + pkg-config (the
 # hidapi Stream Deck driver links against libudev). Packaging uses tar,
@@ -53,6 +55,28 @@ if [ ! -f "$BIN" ]; then
     echo "error: release binary not found at $BIN" >&2
     echo "       run without SKIP_BUILD=1, or 'cargo build --release' first." >&2
     exit 1
+fi
+
+# ── Oldest system it runs on ──────────────────────────────────────────────
+# The binary refuses to start where glibc is older than the newest symbol
+# version it asks for, which follows from the system it was built on.
+if ! command -v objdump >/dev/null 2>&1; then
+    if [ -n "${MAX_GLIBC:-}" ]; then
+        echo "error: MAX_GLIBC is set but objdump (binutils) is missing" >&2
+        exit 1
+    fi
+else
+    GLIBC="$(objdump -p "$BIN" | sed -n 's/.*GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -uV | tail -n1)"
+    if [ -z "$GLIBC" ]; then
+        echo "error: could not read the glibc version $BIN needs" >&2
+        exit 1
+    fi
+    echo "==> Needs glibc ${GLIBC} or newer"
+    if [ -n "${MAX_GLIBC:-}" ] &&
+        [ "$(printf '%s\n' "$GLIBC" "$MAX_GLIBC" | sort -V | tail -n1)" != "$MAX_GLIBC" ]; then
+        echo "error: that is newer than the ${MAX_GLIBC} this release promises" >&2
+        exit 1
+    fi
 fi
 
 # ── Stage the package tree ────────────────────────────────────────────────

@@ -1851,41 +1851,35 @@ impl HiJackApp {
                     palette_id,
                     channel,
                 } => {
-                    // Palette apply path — surface a status message
-                    // and defer the actual write to a runtime task
-                    // that locates the palette and applies its
-                    // values to the channel via the snapshot engine.
                     let pmgr = self.palette_manager.clone();
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
                     self.runtime.spawn(async move {
-                        let Some(_engine) = engine else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(
-                                "Macro: palette recall — engine not available".into(),
-                            ));
-                            return;
+                        let palette = pmgr.read().await.palettes.get(&palette_id).cloned();
+                        let problem = match (engine, palette) {
+                            (None, _) => "not connected".to_string(),
+                            (_, None) => "the palette no longer exists".to_string(),
+                            (Some(engine), Some(palette)) => {
+                                let name = &palette.name;
+                                match engine.apply_palette(&palette, &channel).await {
+                                    (0, _) if engine.is_offline() => {
+                                        format!("'{name}' not sent: Offline mode is on")
+                                    }
+                                    (0, _) => format!(
+                                        "'{name}' not sent: {channel} takes none of its values, \
+                                         or the show's safe holds them back"
+                                    ),
+                                    (_, 0) => return,
+                                    (_, skipped) => format!(
+                                        "'{name}' on {channel}: {skipped} value(s) left out (not \
+                                         on this channel, or safed)"
+                                    ),
+                                }
+                            }
                         };
-                        let mgr = pmgr.read().await;
-                        let palette = mgr.palettes.get(&palette_id).cloned();
-                        drop(mgr);
-                        match palette {
-                            Some(p) => {
-                                let _ = tx.send(UiEvent::PaletteUpdated {
-                                    name: p.name.clone(),
-                                    affected_count: 1,
-                                });
-                                tracing::info!(
-                                    palette = %p.name,
-                                    %channel,
-                                    "Macro: palette recall queued (apply not yet implemented)"
-                                );
-                            }
-                            None => {
-                                let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                                    "Macro: palette recall — id {palette_id} not found"
-                                )));
-                            }
-                        }
+                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
+                            "Recall Palette: {problem}"
+                        )));
                     });
                 }
                 UiEvent::MacroQLabSend {
@@ -4536,5 +4530,162 @@ mod scale_tests {
         // ... but the final result is clamped both ways.
         approx(compute_target_ppp(1.0, Some(110.0), 100.0), MAX_PPP);
         approx(compute_target_ppp(1.0, Some(110.0), 0.001), MIN_PPP);
+    }
+}
+
+#[cfg(test)]
+mod macro_step_tests {
+    use super::*;
+    use crate::model::channel::ChannelId;
+    use crate::model::macro_def::{MacroDef, MacroStep, MacroStepKind};
+    use crate::model::palette::ChannelPalette;
+    use crate::model::parameter::{PaletteKind, ParameterAddress, ParameterPath, ParameterValue};
+    use crate::model::snapshot::{ChannelScope, ScopeTemplate, Snapshot, SnapshotData};
+
+    /// The app without its launch update check: that is a blocking task, and
+    /// the only blocking thread of the runtime it is given is kept busy until
+    /// that runtime has been shut down.
+    fn offline_app(rt: &tokio::runtime::Runtime) -> HiJackApp {
+        let launch = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        launch.spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let mut app = HiJackApp::new(
+            "127.0.0.1",
+            1,
+            0,
+            0,
+            OperatingMode::default(),
+            None,
+            0,
+            0,
+            0,
+            AppPreferences::default(),
+            launch.handle().clone(),
+            None,
+        );
+        launch.shutdown_background();
+        drop(release);
+        app.runtime = rt.handle().clone();
+        app
+    }
+
+    /// A "Recall Palette" step puts the palette on the channel it names,
+    /// which need not be the palette's own, or says why not.
+    #[test]
+    fn a_recall_palette_step_reaches_the_channel_it_names() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let desk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(std::time::Duration::from_millis(1000)))
+            .unwrap();
+        // `into_parts` spawns the receive loop, so it needs the runtime too.
+        let _in_runtime = rt.enter();
+        let (sender, _rx) = rt
+            .block_on(crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            ))
+            .unwrap()
+            .into_parts();
+        app.snapshot_engine = Some(Arc::new(SnapshotEngine::new(
+            app.state.clone(),
+            sender.clone(),
+            app.send_pace_us.clone(),
+        )));
+        let engine = MacroEngine::new(
+            app.state.clone(),
+            sender,
+            app.macro_manager.clone(),
+            app.ui_tx.clone(),
+            app.send_pace_us.clone(),
+        );
+
+        // The same EQ gain in a palette and in a snapshot, for Input 5.
+        let channel = ChannelId::Input(5);
+        let gain = ParameterPath::EqBandGain(1);
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            channel.clone(),
+            &[PaletteKind::Eq],
+            std::collections::HashMap::from([(gain.clone(), ParameterValue::Float(6.0))]),
+        );
+        let palette_id = palette.id;
+        app.palette_manager
+            .blocking_write()
+            .palettes
+            .insert(palette_id, palette);
+        let mut data = SnapshotData::new();
+        data.values.insert(
+            ParameterAddress {
+                channel: channel.clone(),
+                parameter: gain.clone(),
+            },
+            ParameterValue::Float(6.0),
+        );
+        let snap = Snapshot::new(
+            "Vox snapshot".into(),
+            ScopeTemplate::new(
+                "s".into(),
+                vec![ChannelScope::new(
+                    channel.clone(),
+                    std::collections::HashSet::from([gain]),
+                )],
+            ),
+            data,
+            crate::model::snapshot::SnapshotKind::ApplyOnRecall,
+        );
+        let snap_id = snap.id;
+        app.cue_manager.blocking_write().add_snapshot(snap);
+
+        // Run a one-step macro and let the app handle what it emits: the
+        // engine's (executed, skipped), and what the desk received.
+        let run = |app: &mut HiJackApp, kind: MacroStepKind| {
+            app.macros.status_message = None;
+            app.palettes_ui.status_message = None;
+            let result = rt.block_on(engine.execute(&MacroDef::new(
+                "M".into(),
+                vec![MacroStep { kind, delay_ms: 0 }],
+            )));
+            let mut heard = Vec::new();
+            let mut buf = [0u8; 512];
+            app.drain_events();
+            while let Ok((n, _)) = desk.recv_from(&mut buf) {
+                let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+                heard.push(format!("{p:?}"));
+            }
+            app.drain_events();
+            (result.steps_executed, result.steps_skipped, heard)
+        };
+
+        let (_, _, heard) = run(&mut app, MacroStepKind::RecallSnapshot { id: snap_id });
+        assert!(
+            heard.iter().any(|m| m.contains("/channel/5/eq/0/gain")),
+            "control: the snapshot step reaches the desk; heard {heard:?}"
+        );
+
+        let palette_on = |channel| MacroStepKind::RecallPalette {
+            id: palette_id,
+            channel,
+        };
+        let failure = |app: &HiJackApp| app.macros.status_message.as_ref().map(|m| m.text.clone());
+        for n in [5, 7] {
+            let (_, _, heard) = run(&mut app, palette_on(ChannelId::Input(n)));
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(heard[0].contains(&format!("/channel/{n}/eq/0/gain")));
+            assert_eq!(failure(&app), None);
+        }
+
+        // A control group has no EQ.
+        let (_, _, heard) = run(&mut app, palette_on(ChannelId::ControlGroup(1)));
+        assert_eq!(heard, Vec::<String>::new());
+        assert!(failure(&app).is_some_and(|m| m.contains("'Vox EQ' not sent")));
     }
 }

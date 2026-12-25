@@ -389,6 +389,9 @@ pub struct SnapshotEngine {
     /// stale entry, so it's implicitly safe. `std::sync::Mutex` — only ever
     /// locked for a synchronous read/rebuild, never across an `.await`.
     last_sent_palettes: std::sync::Mutex<HashMap<(ChannelId, PaletteKind), (Uuid, u64)>>,
+    /// Slots a macro has put a palette on since the current recall began. Its
+    /// record, stored when its last fade ends, must not claim them.
+    slots_taken: std::sync::Mutex<std::collections::HashSet<(ChannelId, PaletteKind)>>,
     /// `console_load_suppression` as it was when `last_sent_palettes` was last
     /// checked. Any other value means the desk loaded a snapshot of its own or
     /// the mirror was read again since, so the palettes may be gone.
@@ -438,6 +441,7 @@ impl SnapshotEngine {
             recall_cache: None,
             trigger_dispatcher: None,
             last_sent_palettes: std::sync::Mutex::new(HashMap::new()),
+            slots_taken: Default::default(),
             desk_change_seen: AtomicU64::new(0),
             parameter_safe: None,
         }
@@ -1103,6 +1107,7 @@ impl SnapshotEngine {
                 self.clear_last_sent_palettes();
             }
         }
+        self.slots_taken.lock().unwrap().clear();
         let skip_slots = {
             let last = self.last_sent_palettes.lock().unwrap();
             if ignore_scope {
@@ -1166,7 +1171,7 @@ impl SnapshotEngine {
         &self,
         epoch: u64,
         cancel: &CancellationToken,
-        next: HashMap<(ChannelId, PaletteKind), (Uuid, u64)>,
+        mut next: HashMap<(ChannelId, PaletteKind), (Uuid, u64)>,
     ) {
         if self.recall_epoch.load(Ordering::Relaxed) != epoch {
             return;
@@ -1174,6 +1179,8 @@ impl SnapshotEngine {
         if cancel.is_cancelled() || self.tx.is_offline() {
             self.clear_last_sent_palettes();
         } else {
+            let taken = self.slots_taken.lock().unwrap();
+            next.retain(|slot, _| !taken.contains(slot));
             *self.last_sent_palettes.lock().unwrap() = next;
         }
     }
@@ -1456,6 +1463,67 @@ impl SnapshotEngine {
         }
         info!(palette = %palette.name, sent, "Palette revert: reloaded stored values");
         sent
+    }
+
+    /// Put a palette on `channel`, which need not be the one it was captured
+    /// from: the macro step "Recall Palette". Sends the values a cue linking
+    /// it would, live tweaks included, except what the show's safe holds back
+    /// and what this kind of channel doesn't have. Returns how many were sent
+    /// and how many were left out.
+    ///
+    /// Like any macro step it takes the controls over from a running fade, but
+    /// doesn't end the cue.
+    pub async fn apply_palette(
+        &self,
+        palette: &ChannelPalette,
+        channel: &ChannelId,
+    ) -> (usize, usize) {
+        let _gate = self.recall_gate.clone().lock_owned().await;
+        let kinds = palette.kinds();
+        // Earlier tweaks on these slots are gone from the desk. Left marked as
+        // changed, they would have this palette's values absorbed into the one
+        // the current snapshot links.
+        let _suppressed = match &self.dirty_tracker {
+            Some(dirty) => {
+                let mut dirty = dirty.write().await;
+                for kind in &kinds {
+                    dirty.clear_channel_section(channel, kind.section());
+                }
+                Some(dirty.suppress())
+            }
+            None => None,
+        };
+        let safe = self.active_safe();
+        let pace = self.pace_us.load(Ordering::Relaxed);
+        let mut sent = 0usize;
+        let mut skipped = 0usize;
+        for (path, value) in palette.iter_effective() {
+            let addr = ParameterAddress {
+                channel: channel.clone(),
+                parameter: path.clone(),
+            };
+            if !path.available_for_channel(channel)
+                || safe.as_ref().is_some_and(|s| s.blocks(&addr))
+            {
+                skipped += 1;
+                continue;
+            }
+            self.automation_override.release(&addr);
+            if self.send_now(&addr, value, &mut sent, &mut skipped).await && pace > 0 {
+                tokio::time::sleep(Duration::from_micros(pace)).await;
+            }
+        }
+        // Whatever a cue put on these slots is no longer what the desk holds.
+        let mut taken = self.slots_taken.lock().unwrap();
+        let mut last_sent = self.last_sent_palettes.lock().unwrap();
+        for kind in kinds {
+            let slot = (channel.clone(), kind);
+            last_sent.remove(&slot);
+            taken.insert(slot);
+        }
+        drop((taken, last_sent));
+        info!(palette = %palette.name, %channel, sent, skipped, "Palette applied");
+        (sent, skipped)
     }
 
     /// Recall a cue — resolves effective scope and delegates to recall().
@@ -5657,5 +5725,98 @@ mod tests {
             (ParameterValue::Float(-4.0), ParameterValue::Float(0.5)),
             "scene 1 as saved: (In2 fader, ganged to In1; In3 aux 1 send pan, linked to its pan)"
         );
+    }
+
+    /// A palette put on a channel by a macro leaves out what is safed, and the
+    /// next cue doesn't take its own palette for still being there.
+    #[tokio::test]
+    async fn an_applied_palette_heeds_the_safe_and_is_replaced_by_the_next_cue() {
+        let (engine, _state, log) = recorded_engine().await;
+        let ch = ChannelId::Input(5);
+        let eq = |name: &str, db| {
+            let values = [1, 2].map(|b| (ParameterPath::EqBandGain(b), ParameterValue::Float(db)));
+            ChannelPalette::new(name.into(), ch.clone(), &[PaletteKind::Eq], values.into())
+        };
+        let (cue_eq, macro_eq) = (eq("Cue", 3.0), eq("Macro", -6.0));
+        let snap = snap_linking(&ch, cue_eq.id);
+        let palettes = HashMap::from([(cue_eq.id, cue_eq)]);
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let shared = SharedParameterSafe::default();
+        engine.set_parameter_safe(shared.clone());
+        engine.recall(&snap, &snap.scope, &palettes, false).await;
+
+        let mut safe = ParameterSafe {
+            enabled: true,
+            ..Default::default()
+        };
+        safe.channel_paths
+            .insert(ch.clone(), HashSet::from([ParameterPath::EqBandGain(2)]));
+        shared.set(safe);
+        assert_eq!(engine.apply_palette(&macro_eq, &ch).await, (1, 1));
+        shared.set(ParameterSafe::default());
+
+        // Let the packets sent so far be logged.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        log.lock().unwrap().clear();
+        engine.recall(&snap, &snap.scope, &palettes, false).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(log.lock().unwrap().len(), 2, "the cue's palette is back");
+    }
+
+    /// A macro puts a palette on a channel whose own is linked by the cue still
+    /// fading: the next cue linking that one sends it again, and the tweaks
+    /// waiting to be absorbed into it don't pick up the macro's values.
+    #[tokio::test]
+    async fn a_palette_applied_during_a_fade_stays_apart_from_the_cues() {
+        let (engine, state, log) = recorded_engine().await;
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+        engine.set_dirty_tracker(dirty.clone());
+        let engine = Arc::new(engine);
+        let ch = ChannelId::Input(5);
+        let gain = ParameterPath::EqBandGain(1);
+        let eq = |name: &str, db| {
+            let values = HashMap::from([(gain.clone(), ParameterValue::Float(db))]);
+            ChannelPalette::new(name.into(), ch.clone(), &[PaletteKind::Eq], values)
+        };
+        let (cue_eq, macro_eq) = (eq("Cue", 3.0), eq("Macro", -6.0));
+        let palettes = HashMap::from([(cue_eq.id, cue_eq.clone())]);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0)]).await;
+        let link = |mut snap: Snapshot| {
+            snap.palette_refs
+                .insert((ch.clone(), PaletteKind::Eq), cue_eq.id);
+            snap
+        };
+        let one = link(audit_snap("One", &[(1, -30.0)], &[(1, 0.8)]));
+        let two = link(audit_snap("Two", &[(2, -7.0)], &[]));
+        let go = |snap: Snapshot| {
+            let (engine, palettes) = (engine.clone(), palettes.clone());
+            tokio::spawn(async move {
+                let cue =
+                    crate::model::snapshot::Cue::new(1.0, "C".into()).with_snapshot_id(snap.id);
+                engine.recall_cue(&cue, Some(&snap), &palettes, false).await
+            })
+        };
+        let fading = go(one);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        dirty.write().await.mark(&ParameterAddress {
+            channel: ch.clone(),
+            parameter: gain.clone(),
+        });
+        assert_eq!(engine.apply_palette(&macro_eq, &ch).await, (1, 0));
+        assert!(!dirty.read().await.is_dirty(&ch, &gain));
+        assert!(!dirty.read().await.is_suppressed());
+        assert!(!fading.await.unwrap().cancelled, "the cue went on");
+
+        go(two).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("/channel/5/eq/"))
+            .map(|m| m.rsplit(' ').next().unwrap().to_string())
+            .collect();
+        assert_eq!(sent, ["3.000", "-6.000", "3.000"]);
     }
 }

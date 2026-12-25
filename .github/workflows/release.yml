@@ -104,6 +104,13 @@ jobs:
   # repos), covering Raspberry Pi 3/4/5 and other aarch64 SBCs on a 64-bit OS.
   # build-linux-release.sh derives the arch from `uname -m`, so one script and
   # one installer serve both; only the runner differs.
+  #
+  # A binary needs at least the glibc it was built against, so the build runs
+  # in an Ubuntu 22.04 container (glibc 2.35) whatever the runner has. That
+  # covers Raspberry Pi OS / Debian 12 and Ubuntu 22.04 on. On ubuntu-latest
+  # it moved up with each new image: v0.3.16 no longer started even on Ubuntu
+  # 24.04 (audit 2026-12-25, surfaces-sessions-7). MAX_GLIBC makes the script
+  # fail rather than ship that again; README.md names the systems.
   linux:
     name: linux package (${{ matrix.arch }})
     needs: verify-version
@@ -116,14 +123,23 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    env:
+      MAX_GLIBC: "2.35"
     steps:
+      # The image is bare: a compiler, git for the checkout, and curl for
+      # rustup, besides libudev for hidapi-rs and libasound2 for midir.
+      - name: Install build deps
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
+            libudev-dev libasound2-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - name: Install build deps (libudev for hidapi-rs, libasound2 for midir)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libudev-dev libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
