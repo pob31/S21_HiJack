@@ -20,6 +20,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### Offline Mode
 - Top-bar toggle that suspends **all** OSC traffic in both directions: outbound sends are dropped before they hit the socket, inbound packets are dropped before parsing, the state mirror freezes, gangs and pan link stop propagating
+- Nothing reaches other gear either: cues fire no triggers (OSC, MIDI or Go.dot), macro QLab and Go.dot steps and the sidecar's raw OSC faders send nothing, and incoming triggers are ignored. The banner says what was last held back. GO on screen or on a Stream Deck still moves the cue list, a trigger's Test button still sends, and the QLab and Go.dot exports still work
 - Lets the operator edit show data — snapshots, scopes, palettes, gangs, pan links, console memory refs — without touching the live desk
 - A persistent banner across every tab makes the state unmistakable
 - Back Online, the app reads every value from the desk again, as it does after connecting and when a desk that went silent comes back. What the desk reports then is never taken for a move, so gangs and pan links don't write it back. On an S21/S31 they wait the few seconds this takes; on an SD or Quantum desk, where it can take minutes, a relative gang waits only for the values it needs. In Mode 2 and 3 the few parameters only the iPad protocol carries can't be read again, and catch up when they next change

@@ -45,10 +45,15 @@ pub fn strip_s21_root(path: &str) -> &str {
 
 // ─── Outbound UDP destinations ──────────────────────────────────────
 
+/// How long to wait for a host name. Without a reachable DNS server the
+/// system's resolver can take many seconds to give up.
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Resolve an operator-typed destination (`127.0.0.1`, `::1`, `localhost`, a
 /// host name) to one socket address, IPv4 first. `localhost` resolves to `::1`
 /// before `127.0.0.1` on macOS and Windows, and apps such as QLab may listen
 /// on IPv4 only, so taking the resolver's first answer sent to the wrong one.
+/// An IP address needs no lookup; a name gets [`LOOKUP_TIMEOUT`].
 pub async fn resolve_udp_target(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
     let host = host.trim();
     let host = host
@@ -61,7 +66,17 @@ pub async fn resolve_udp_target(host: &str, port: u16) -> std::io::Result<std::n
             "no host given",
         ));
     }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    let addrs = tokio::time::timeout(LOOKUP_TIMEOUT, lookup(host, port))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("looking up '{host}' took too long"),
+            )
+        })??;
     addrs
         .iter()
         .find(|a| a.is_ipv4())
@@ -74,6 +89,19 @@ pub async fn resolve_udp_target(host: &str, port: u16) -> std::io::Result<std::n
             )
         })
 }
+
+async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    // A name server that never answers, for the tests of what must not wait.
+    #[cfg(test)]
+    if host == NO_ANSWER_HOST {
+        std::future::pending::<()>().await;
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
+/// In tests, a host name whose lookup never answers.
+#[cfg(test)]
+pub const NO_ANSWER_HOST: &str = "no-answer.test";
 
 /// The local wildcard address to bind for sending to `dest`: an IPv4 socket
 /// can't send to an IPv6 address, nor the other way round.
@@ -265,6 +293,12 @@ mod udp_target_tests {
         let v6 = resolve_udp_target("[::1]", 9000).await.unwrap();
         assert_eq!(v6, "[::1]:9000".parse().unwrap());
         assert!(unspecified_bind_for(&v6).is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_never_answers_gives_up() {
+        let err = resolve_udp_target(NO_ANSWER_HOST, 53000).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

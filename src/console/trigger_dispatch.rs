@@ -28,6 +28,21 @@ use crate::console::palette_manager::PaletteManager;
 use crate::console::snapshot_engine::SnapshotEngine;
 use crate::osc::trigger_listener::{self, TriggerEvent};
 
+/// What an incoming trigger asks for, to tell the operator about one that
+/// Offline mode ignored. `None` for a query, which moves nothing.
+pub fn describe(event: &TriggerEvent) -> Option<String> {
+    Some(match event {
+        TriggerEvent::GoNext => "GO".into(),
+        TriggerEvent::GoPrevious => "PREV".into(),
+        TriggerEvent::FireCue(number) => format!("cue {number}"),
+        TriggerEvent::QueryCurrent { .. } => return None,
+        TriggerEvent::MacroFire(name) => format!("macro '{name}'"),
+        TriggerEvent::SnapshotRecall { identifier, .. } => {
+            format!("recall of snapshot '{identifier}'")
+        }
+    })
+}
+
 /// Run a single `TriggerEvent` against the shared manager handles.
 ///
 /// `reply_socket` is optional: when `Some`, `/cue/current` writes a reply to

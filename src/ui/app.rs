@@ -231,6 +231,8 @@ pub struct HiJackApp {
     /// the operator edit show data safely without touching the desk.
     /// Defaults to OFF on every startup; not persisted.
     pub offline_mode: Arc<AtomicBool>,
+    /// When, and what, Offline mode last held back, for its banner.
+    offline_held_back: Option<(String, String)>,
     /// Auto-save dirty parameters into the previously-recalled snapshot
     /// when firing a new one. Mirrored from `ConnectionSettings`.
     pub auto_update_on_recall: Arc<AtomicBool>,
@@ -491,6 +493,13 @@ impl HiJackApp {
             cue_manager.clone(),
             Some(osc_log.clone()),
         );
+        let offline_mode = Arc::new(AtomicBool::new(false));
+        {
+            let ui_tx = ui_tx.clone();
+            trigger_dispatcher.set_offline_gate(offline_mode.clone(), move |what| {
+                let _ = ui_tx.send(UiEvent::OfflineHeldBack(what));
+            });
+        }
 
         // ── Fader sidecar: device engine + service, both app-lifetime ──
         // The service idles until a console connect delivers senders via
@@ -527,6 +536,7 @@ impl HiJackApp {
                     svc_rx: sidecar_svc_rx,
                     senders: sidecar_senders_rx,
                     cue_manager: cue_manager.clone(),
+                    offline: offline_mode.clone(),
                     learn: sidecar_learn.clone(),
                     motor: Arc::new(move |p, c, m, v| midi_for_motor.motor_move(p, c, m, v)),
                     surface: Arc::new(move |p, msgs| midi_for_surface.send(p, msgs)),
@@ -548,7 +558,8 @@ impl HiJackApp {
             palette_manager: Arc::new(RwLock::new(PaletteManager::new())),
             gang_manager: Arc::new(RwLock::new(GangManager::new())),
             pan_link_bindings: Arc::new(RwLock::new(PanLinkBindings::default())),
-            offline_mode: Arc::new(AtomicBool::new(false)),
+            offline_mode,
+            offline_held_back: None,
             auto_update_on_recall: Arc::new(AtomicBool::new(false)),
             snapshot_sync_direction: SharedSyncDirection::default(),
             parameter_safe: SharedParameterSafe::default(),
@@ -1602,6 +1613,17 @@ impl HiJackApp {
                         HelpKey::SetupWarnShowFileError,
                     ));
                 }
+                UiEvent::FileDialogDone { purpose, path } => {
+                    self.file_dialog_done(purpose, path);
+                }
+                UiEvent::OfflineHeldBack(what) => {
+                    // One that was on its way when Offline mode ended is not
+                    // for the next time it is switched on.
+                    if self.offline_mode.load(Ordering::Relaxed) {
+                        let at = chrono::Local::now().format("%H:%M:%S").to_string();
+                        self.offline_held_back = Some((at, what));
+                    }
+                }
                 UiEvent::SessionReportDone(result) => {
                     self.setup.status_message = Some(match result {
                         Ok(path) => format!("Session report written: {path}").into(),
@@ -1703,8 +1725,6 @@ impl HiJackApp {
                     self.setup.status_message = Some(notice.sentence().into());
                 }
                 UiEvent::GoDotCaptured {
-                    snapshot_id,
-                    cue_id,
                     outcome,
                     number,
                     name,
@@ -1721,23 +1741,6 @@ impl HiJackApp {
                         format!("Go.dot {what} {outcome}: {name}{number} ({messages} {noun})")
                             .into(),
                     );
-                    // Kept on the snapshot (an edit: the show now differs
-                    // from what was saved), so the next capture updates
-                    // this cue.
-                    let cue_manager = self.cue_manager.clone();
-                    self.runtime.spawn(async move {
-                        if !cue_manager
-                            .write()
-                            .await
-                            .set_godot_cue_id(snapshot_id, cue_id.clone())
-                        {
-                            tracing::warn!(
-                                %snapshot_id,
-                                cue_id,
-                                "Go.dot capture: the snapshot was deleted meanwhile"
-                            );
-                        }
-                    });
                 }
                 UiEvent::GoDotCaptureFailed(message) => {
                     tracing::warn!("{message}");
@@ -1887,9 +1890,18 @@ impl HiJackApp {
                     string_arg,
                     label,
                 } => {
-                    if self.setup.cueing_system == CueingSystem::GoDot {
+                    let to_godot = self.setup.cueing_system == CueingSystem::GoDot;
+                    let label = if to_godot {
+                        label.replacen("QLab", "Go.dot", 1)
+                    } else {
+                        label
+                    };
+                    if self.offline_mode.load(Ordering::Relaxed) {
+                        tracing::info!("Offline mode: macro step '{label}' not sent");
+                        let what = format!("macro step '{label}' not sent");
+                        let _ = self.ui_tx.send(UiEvent::OfflineHeldBack(what));
+                    } else if to_godot {
                         // The same step, said to Go.dot (contract §7.3).
-                        let label = label.replacen("QLab", "Go.dot", 1);
                         match crate::osc::godot_cue_builder::macro_step_messages(
                             &addr,
                             string_arg.as_deref(),
@@ -3004,32 +3016,113 @@ impl HiJackApp {
         }
     }
 
-    /// Save the show now, on the UI thread, for the unsaved-changes prompt.
-    /// Asks for a path first if the show has none. `Ok(false)` means the
-    /// operator cancelled the file dialog.
-    fn save_blocking(&mut self) -> Result<bool, String> {
+    /// Carry out what a file dialog was opened for. `path` is `None` if it was
+    /// cancelled.
+    fn file_dialog_done(
+        &mut self,
+        purpose: super::file_dialog::Purpose,
+        path: Option<std::path::PathBuf>,
+    ) {
+        use super::file_dialog::Purpose;
+        // The unsaved-changes prompt opened this dialog and is still up. If it
+        // was cancelled meanwhile, the show is saved and nothing more.
+        let for_prompt = matches!(purpose, Purpose::SaveShow { .. })
+            && self
+                .unsaved_prompt
+                .as_mut()
+                .is_some_and(|p| std::mem::take(&mut p.picking_path));
+        let Some(path) = path else {
+            return;
+        };
+        match purpose {
+            Purpose::OpenShow => {
+                super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
+                // Carried out once unsaved changes are checked for (audit H8).
+                self.setup.pending_show_action = Some(super::setup_tab::ShowAction::Open(path));
+            }
+            Purpose::SaveShow { show } => {
+                if show != super::show_switch::current_show() {
+                    let msg = "Not saved: another show was opened while the file dialog was up";
+                    self.setup.show_file_toast =
+                        Some(super::setup_tab::ShowFileToast::failed(msg.into()));
+                    self.setup.status_message = Some(msg.into());
+                    return;
+                }
+                super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
+                let mut target = path.display().to_string();
+                super::setup_tab::ensure_show_file_extension(&mut target);
+                match self.egui_ctx.get().cloned() {
+                    Some(ctx) if for_prompt => self.save_from_prompt(target, &ctx),
+                    _ => self.save_show_to(target),
+                }
+            }
+            Purpose::ReportSession => super::setup_tab::pick_report_output(
+                &mut self.setup,
+                path,
+                &self.runtime,
+                &self.ui_tx,
+            ),
+            Purpose::ReportOutput { session } => {
+                if let Some(ctx) = self.egui_ctx.get() {
+                    super::setup_tab::write_session_report(
+                        &mut self.setup,
+                        session,
+                        path,
+                        &self.runtime,
+                        &self.ui_tx,
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Save the show to `target` in the background, as Setup's Save does.
+    fn save_show_to(&mut self, target: String) {
+        super::setup_tab::save_show_file(
+            &mut self.setup,
+            target,
+            &self.state,
+            &self.cue_manager,
+            &self.macro_manager,
+            &self.monitor_manager,
+            &self.palette_manager,
+            &self.gang_manager,
+            &self.pan_link_bindings,
+            &self.stream_deck_config,
+            &self.sidecar_config,
+            self.auto_update_on_recall.load(Ordering::Relaxed),
+            self.snapshot_sync_direction.get(),
+            self.snapshots.scope_editor.console_recall.clone(),
+            (*self.parameter_safe.get()).clone(),
+            &self.runtime,
+            &self.ui_tx,
+        );
+    }
+
+    /// Save for the unsaved-changes prompt, then go on with what it guards. A
+    /// failure is shown in it.
+    fn save_from_prompt(&mut self, target: String, ctx: &egui::Context) {
+        match self.save_blocking(target) {
+            Ok(()) => {
+                if let Some(prompt) = self.unsaved_prompt.take() {
+                    self.continue_after_prompt(prompt.after, ctx);
+                }
+            }
+            Err(e) => {
+                if let Some(prompt) = &mut self.unsaved_prompt {
+                    prompt.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Save the show to `target` now, on the UI thread, for the
+    /// unsaved-changes prompt.
+    fn save_blocking(&mut self, target: String) -> Result<(), String> {
         if super::show_switch::replacing() {
             return Err("Not saved: another show is being opened. Try again".into());
         }
-        // A new path is only adopted once the save succeeds, so a failed one
-        // leaves the show where it was.
-        let target = if self.setup.show_file_path.is_empty() {
-            let dlg = super::setup_tab::seed_last_open_dir(
-                rfd::FileDialog::new()
-                    .add_filter("Show files", &["s21show", "json"])
-                    .set_file_name("show.s21show"),
-                &self.setup,
-            );
-            let Some(path) = dlg.save_file() else {
-                return Ok(false);
-            };
-            super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
-            let mut target = path.display().to_string();
-            super::setup_tab::ensure_show_file_extension(&mut target);
-            target
-        } else {
-            self.setup.show_file_path.clone()
-        };
         let conn = super::setup_tab::connection_settings_from_setup(
             &self.setup,
             self.auto_update_on_recall.load(Ordering::Relaxed),
@@ -3070,8 +3163,10 @@ impl HiJackApp {
                 tracing::info!("Show file saved: {}", path.display());
                 self.saved_fingerprint = Some(fingerprint);
                 self.setup.status_message = Some(format!("Saved: {}", path.display()).into());
+                // A new path is only adopted here: a failed save leaves the
+                // show where it was.
                 self.setup.show_file_path = target;
-                Ok(true)
+                Ok(())
             }
             Ok(Err(e)) => {
                 tracing::error!("Save failed for {}: {e}", path.display());
@@ -3093,6 +3188,7 @@ impl HiJackApp {
         };
         let after = prompt.after.clone();
         let error = prompt.error.clone();
+        let picking_path = prompt.picking_path;
 
         enum Choice {
             Waiting,
@@ -3160,15 +3256,22 @@ impl HiJackApp {
                 ui.add_space(6.0);
                 ui.colored_label(super::theme::ACCENT_RED, err);
             }
+            if picking_path {
+                ui.add_space(6.0);
+                ui.label("Choose where to save it in the file dialog.");
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let save_label = if untitled { "Save As…" } else { "Save" };
                 if ui
-                    .add(super::theme::action_button(
-                        save_label,
-                        super::theme::ACCENT_GREEN,
-                        egui::Vec2::new(120.0, 28.0),
-                    ))
+                    .add_enabled(
+                        !picking_path,
+                        super::theme::action_button(
+                            save_label,
+                            super::theme::ACCENT_GREEN,
+                            egui::Vec2::new(120.0, 28.0),
+                        ),
+                    )
                     .clicked()
                 {
                     choice = Choice::Save;
@@ -3203,19 +3306,24 @@ impl HiJackApp {
                 self.unsaved_prompt = None;
                 self.continue_after_prompt(after, ctx);
             }
-            Choice::Save => match self.save_blocking() {
-                Ok(true) => {
-                    self.unsaved_prompt = None;
-                    self.continue_after_prompt(after, ctx);
+            // Never saved: ask where first. `file_dialog_done` goes on from
+            // there; cancelling the dialog leaves the prompt up.
+            Choice::Save if untitled => {
+                let opened = super::file_dialog::open(
+                    super::setup_tab::first_save_dialog(&self.setup),
+                    super::file_dialog::Kind::Save,
+                    super::file_dialog::Purpose::SaveShow {
+                        show: super::show_switch::current_show(),
+                    },
+                    &self.runtime,
+                    &self.ui_tx,
+                );
+                if let Some(prompt) = &mut self.unsaved_prompt {
+                    prompt.picking_path = opened;
+                    prompt.error = (!opened).then(|| super::file_dialog::ALREADY_OPEN.into());
                 }
-                // File dialog cancelled: leave the prompt up.
-                Ok(false) => {}
-                Err(e) => {
-                    if let Some(prompt) = &mut self.unsaved_prompt {
-                        prompt.error = Some(e);
-                    }
-                }
-            },
+            }
+            Choice::Save => self.save_from_prompt(self.setup.show_file_path.clone(), ctx),
         }
     }
 
@@ -3526,6 +3634,7 @@ impl eframe::App for HiJackApp {
                         {
                             is_offline = !is_offline;
                             self.offline_mode.store(is_offline, Ordering::Relaxed);
+                            self.offline_held_back = None;
                         }
 
                         // ── Cue transport strip — centred in the slack
@@ -3807,7 +3916,7 @@ impl eframe::App for HiJackApp {
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("⚠ OFFLINE MODE")
                                 .strong()
@@ -3815,12 +3924,19 @@ impl eframe::App for HiJackApp {
                         );
                         ui.label(
                             egui::RichText::new(
-                                "— no OSC in/out. State mirror is frozen. \
-                                 Edits will not affect the console.",
+                                "— no OSC in/out, no cue triggers. State mirror is \
+                                 frozen. Edits will not affect the console.",
                             )
                             .color(super::theme::TEXT_ON_BRIGHT),
                         )
                         .on_hover_help_inline(HelpKey::BannerOffline);
+                        if let Some((at, what)) = &self.offline_held_back {
+                            ui.label(
+                                egui::RichText::new(format!("Last held back ({at}): {what}"))
+                                    .strong()
+                                    .color(super::theme::TEXT_ON_BRIGHT),
+                            );
+                        }
                     });
                 });
         }
@@ -4399,11 +4515,17 @@ struct UnsavedPrompt {
     after: AfterUnsavedPrompt,
     /// Why the last Save from the modal failed, shown in it.
     error: Option<String>,
+    /// Its Save As… dialog is open.
+    picking_path: bool,
 }
 
 impl UnsavedPrompt {
     fn new(after: AfterUnsavedPrompt) -> Self {
-        Self { after, error: None }
+        Self {
+            after,
+            error: None,
+            picking_path: false,
+        }
     }
 }
 
@@ -4574,6 +4696,116 @@ mod macro_step_tests {
         drop(release);
         app.runtime = rt.handle().clone();
         app
+    }
+
+    /// The banner tells what Offline mode held back. A macro's QLab step is
+    /// held back too, and nothing is left over once back online.
+    #[test]
+    fn offline_mode_holds_back_macro_qlab_steps_and_says_so() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let qlab = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        qlab.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        app.setup.qlab_port = qlab.local_addr().unwrap().port().to_string();
+        let go = |app: &mut HiJackApp| {
+            app.ui_tx
+                .send(UiEvent::MacroQLabSend {
+                    addr: "/go".into(),
+                    string_arg: None,
+                    label: "QLab GO".into(),
+                })
+                .unwrap();
+            app.drain_events();
+            qlab.recv_from(&mut [0u8; 256]).is_ok()
+        };
+        assert!(go(&mut app), "control: online it is sent");
+        assert!(app.offline_held_back.is_none());
+
+        app.offline_mode.store(true, Ordering::Relaxed);
+        assert!(!go(&mut app));
+        let (_, what) = app.offline_held_back.clone().unwrap();
+        assert!(what.contains("QLab GO"), "{what}");
+
+        // One a cue sent just before going online says nothing any more.
+        app.offline_held_back = None;
+        app.offline_mode.store(false, Ordering::Relaxed);
+        app.ui_tx
+            .send(UiEvent::OfflineHeldBack("late".into()))
+            .unwrap();
+        app.drain_events();
+        assert!(app.offline_held_back.is_none());
+    }
+
+    /// The app goes on while a file dialog is open, so its answer may come to
+    /// another show, or to a prompt that has gone.
+    #[test]
+    fn a_file_dialogs_answer_is_checked_against_what_changed_meanwhile() {
+        use crate::ui::file_dialog::Purpose;
+        use crate::ui::show_switch::current_show;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let _ = app.egui_ctx.set(egui::Context::default());
+        let dir = std::env::temp_dir().join(format!("s21_hijack_dialog_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The folder it remembers already, so the preferences aren't written.
+        app.setup.last_open_dir = Some(dir.clone());
+        let answer = |app: &mut HiJackApp, purpose, path: Option<std::path::PathBuf>| {
+            app.ui_tx
+                .send(UiEvent::FileDialogDone { purpose, path })
+                .unwrap();
+            app.drain_events();
+        };
+        let quit_prompt = || {
+            let mut prompt = UnsavedPrompt::new(AfterUnsavedPrompt::Quit);
+            prompt.picking_path = true;
+            Some(prompt)
+        };
+        let save = || Purpose::SaveShow {
+            show: current_show(),
+        };
+
+        // The name was picked for another show.
+        let file = dir.join("other.s21show");
+        app.unsaved_prompt = quit_prompt();
+        answer(
+            &mut app,
+            Purpose::SaveShow { show: u64::MAX },
+            Some(file.clone()),
+        );
+        assert!(!file.exists() && !app.close_confirmed);
+        let status = app.setup.status_message.as_ref().unwrap().text.clone();
+        assert!(status.starts_with("Not saved"), "{status}");
+
+        // Cancelled: the prompt stays, and can ask again.
+        app.unsaved_prompt = quit_prompt();
+        answer(&mut app, save(), None);
+        assert!(app.unsaved_prompt.as_ref().is_some_and(|p| !p.picking_path));
+        assert!(!app.close_confirmed);
+
+        // Answered for a prompt that was cancelled meanwhile: saved, no quit.
+        app.unsaved_prompt = None;
+        answer(&mut app, save(), Some(dir.join("a.s21show")));
+        for task in std::mem::take(&mut app.setup.save_tasks) {
+            rt.block_on(task).unwrap();
+        }
+        assert!(dir.join("a.s21show").exists());
+        assert!(!app.close_confirmed);
+
+        // Answered for the prompt: saved, then on with quitting.
+        app.unsaved_prompt = quit_prompt();
+        answer(&mut app, save(), Some(dir.join("b")));
+        assert!(dir.join("b.s21show").exists());
+        assert!(app.unsaved_prompt.is_none() && app.close_confirmed);
+
+        // Open goes through the check for unsaved changes.
+        answer(&mut app, Purpose::OpenShow, Some(file.clone()));
+        assert_eq!(
+            app.setup.pending_show_action,
+            Some(crate::ui::setup_tab::ShowAction::Open(file))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A "Recall Palette" step puts the palette on the channel it names,

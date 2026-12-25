@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use super::UiEvent;
+use super::file_dialog;
 use super::help::{HelpHover, HelpKey, help};
 use super::net_interfaces;
 use super::status::StatusMessage;
@@ -422,9 +423,9 @@ pub fn truncate_show_path(path: &str) -> String {
 /// in which case rfd falls back to its own default. Callers that already pin a
 /// directory (Save As… seeding from the current show path) should not call this.
 pub(crate) fn seed_last_open_dir(
-    mut dlg: rfd::FileDialog,
+    mut dlg: rfd::AsyncFileDialog,
     setup: &SetupTabState,
-) -> rfd::FileDialog {
+) -> rfd::AsyncFileDialog {
     if let Some(dir) = setup.last_open_dir.as_ref()
         && dir.is_dir()
     {
@@ -433,35 +434,88 @@ pub(crate) fn seed_last_open_dir(
     dlg
 }
 
-/// Setup → Session report…: pick a console session file and where to write
-/// its HTML report, then build it off the UI thread and open it in the
-/// browser. The outcome comes back as `UiEvent::SessionReportDone`.
+/// Open a file dialog, or say that another one is open.
+fn open_file_dialog(
+    setup: &mut SetupTabState,
+    dialog: rfd::AsyncFileDialog,
+    kind: file_dialog::Kind,
+    purpose: file_dialog::Purpose,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+) {
+    if !file_dialog::open(dialog, kind, purpose, runtime, ui_tx) {
+        setup.status_message = Some(file_dialog::ALREADY_OPEN.into());
+    }
+}
+
+/// The dialog that names a show never saved before.
+pub(crate) fn first_save_dialog(setup: &SetupTabState) -> rfd::AsyncFileDialog {
+    seed_last_open_dir(
+        rfd::AsyncFileDialog::new()
+            .add_filter("Show files", &["s21show", "json"])
+            .set_file_name("show.s21show"),
+        setup,
+    )
+}
+
+/// Setup → Session report…: pick a console session file, then where to write
+/// its HTML report ([`pick_report_output`]).
 fn start_session_report(
     setup: &mut SetupTabState,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
-    ctx: &egui::Context,
 ) {
     let picker = seed_last_open_dir(
-        rfd::FileDialog::new()
+        rfd::AsyncFileDialog::new()
             .add_filter("Console sessions", &["session", "ses"])
             .add_filter("All files", &["*"]),
         setup,
     );
-    let Some(session) = picker.pick_file() else {
-        return;
-    };
+    open_file_dialog(
+        setup,
+        picker,
+        file_dialog::Kind::Pick,
+        file_dialog::Purpose::ReportSession,
+        runtime,
+        ui_tx,
+    );
+}
+
+/// The session is picked: ask where to write its report.
+pub(crate) fn pick_report_output(
+    setup: &mut SetupTabState,
+    session: std::path::PathBuf,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+) {
     let suggested = crate::session::default_report_path(&session);
-    let mut saver = rfd::FileDialog::new().add_filter("HTML", &["html"]);
+    let mut saver = rfd::AsyncFileDialog::new().add_filter("HTML", &["html"]);
     if let Some(name) = suggested.file_name() {
         saver = saver.set_file_name(name.to_string_lossy());
     }
     if let Some(dir) = suggested.parent() {
         saver = saver.set_directory(dir);
     }
-    let Some(out) = saver.save_file() else {
-        return;
-    };
+    open_file_dialog(
+        setup,
+        saver,
+        file_dialog::Kind::Save,
+        file_dialog::Purpose::ReportOutput { session },
+        runtime,
+        ui_tx,
+    );
+}
+
+/// Build the report off the UI thread and open it in the browser. The outcome
+/// comes back as `UiEvent::SessionReportDone`.
+pub(crate) fn write_session_report(
+    setup: &mut SetupTabState,
+    session: std::path::PathBuf,
+    out: std::path::PathBuf,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+    ctx: &egui::Context,
+) {
     setup.status_message = Some("Writing session report…".into());
     let tx = ui_tx.clone();
     let ctx = ctx.clone();
@@ -1595,17 +1649,15 @@ pub fn draw_setup_tab(
                     });
                     if open_show_dialog {
                         let dlg = seed_last_open_dir(
-                            rfd::FileDialog::new()
+                            rfd::AsyncFileDialog::new()
                                 .add_filter("Show files", &["s21show", "json"])
                                 .add_filter("All files", &["*"]),
                             setup,
                         );
-                        if let Some(path) = dlg.pick_file() {
-                            remember_last_open_dir(setup, &path);
-                            // Carried out by the app once it has checked for
-                            // unsaved changes (audit H8).
-                            setup.pending_show_action = Some(ShowAction::Open(path));
-                        }
+                        open_file_dialog(
+                            setup, dlg, file_dialog::Kind::Pick,
+                            file_dialog::Purpose::OpenShow, runtime, ui_tx,
+                        );
                     }
                     ui.add_space(4.0);
                     // 3 buttons (Save / Save As… / New) reusing the
@@ -1631,18 +1683,15 @@ pub fn draw_setup_tab(
                         ) {
                             let mut target = setup.show_file_path.clone();
                             if target.is_empty() {
-                                let dlg = seed_last_open_dir(
-                                    rfd::FileDialog::new()
-                                        .add_filter("Show files", &["s21show", "json"])
-                                        .set_file_name("show.s21show"),
-                                    setup,
+                                let dlg = first_save_dialog(setup);
+                                open_file_dialog(
+                                    setup, dlg, file_dialog::Kind::Save,
+                                    file_dialog::Purpose::SaveShow {
+                                        show: super::show_switch::current_show(),
+                                    },
+                                    runtime, ui_tx,
                                 );
-                                if let Some(path) = dlg.save_file() {
-                                    remember_last_open_dir(setup, &path);
-                                    target = path.display().to_string();
-                                }
-                            }
-                            if !target.is_empty() {
+                            } else {
                                 ensure_show_file_extension(&mut target);
                                 save_show_file(
                                     setup, target, state, cue_manager, macro_manager, monitor_manager,
@@ -1671,8 +1720,7 @@ pub fn draw_setup_tab(
                             // directory + filename when available; otherwise
                             // fall back to the last-used folder (if any) and
                             // the default `show.s21show` name.
-                            let mut dlg = rfd::FileDialog::new()
-                                .add_filter("Show files", &["s21show", "json"]);
+                            let mut dlg = first_save_dialog(setup);
                             if !setup.show_file_path.is_empty() {
                                 let p = std::path::Path::new(&setup.show_file_path);
                                 if let Some(dir) = p.parent() {
@@ -1681,25 +1729,14 @@ pub fn draw_setup_tab(
                                 if let Some(name) = p.file_name() {
                                     dlg = dlg.set_file_name(name.to_string_lossy());
                                 }
-                            } else {
-                                dlg = seed_last_open_dir(dlg, setup)
-                                    .set_file_name("show.s21show");
                             }
-                            if let Some(path) = dlg.save_file() {
-                                remember_last_open_dir(setup, &path);
-                                let mut target = path.display().to_string();
-                                ensure_show_file_extension(&mut target);
-                                save_show_file(
-                                    setup, target, state, cue_manager, macro_manager, monitor_manager,
-                                    palette_manager, gang_manager, pan_link_bindings,
-                                    stream_deck_config, sidecar_config,
-                                    auto_update_on_recall.load(Ordering::Relaxed),
-                                    sync_direction.get(),
-                                    console_recall.clone(),
-                                    (*parameter_safe.get()).clone(),
-                                    runtime, ui_tx,
-                                );
-                            }
+                            open_file_dialog(
+                                setup, dlg, file_dialog::Kind::Save,
+                                file_dialog::Purpose::SaveShow {
+                                    show: super::show_switch::current_show(),
+                                },
+                                runtime, ui_tx,
+                            );
                         }
 
                         let new_hover = format!(
@@ -1736,7 +1773,7 @@ pub fn draw_setup_tab(
                             .on_hover_text(help(HelpKey::SetupSessionReport))
                             .clicked()
                         {
-                            start_session_report(setup, runtime, ui_tx, ui.ctx());
+                            start_session_report(setup, runtime, ui_tx);
                         }
                     });
                 });
@@ -2991,6 +3028,8 @@ pub(crate) fn start_connection(
                 let trigger_engine = engine.clone();
                 let trigger_macro_eng = macro_eng.clone();
                 let trigger_token = token.clone();
+                let trigger_offline = offline.clone();
+                let trigger_tx = tx.clone();
 
                 // Spawn trigger processing
                 tokio::spawn(async move {
@@ -3002,6 +3041,15 @@ pub(crate) fn start_connection(
                                 break;
                             }
                             Some(event) = trigger_rx.recv() => {
+                                if trigger_offline.load(Ordering::Relaxed) {
+                                    if let Some(what) = trigger_dispatch::describe(&event) {
+                                        info!("Offline mode: incoming {what} ignored");
+                                        let _ = trigger_tx.send(UiEvent::OfflineHeldBack(
+                                            format!("incoming {what} ignored"),
+                                        ));
+                                    }
+                                    continue;
+                                }
                                 trigger_dispatch::handle_trigger_event(
                                     event,
                                     &trigger_cue_mgr,
@@ -5043,6 +5091,7 @@ mod tests {
     async fn go_reaches_the_app(
         nic: Option<&net_interfaces::NetInterface>,
         cue_dest: IpAddr,
+        offline: bool,
     ) -> bool {
         use crate::console::midi_engine::MidiEngine;
         use crate::console::trigger_dispatcher::TriggerDispatcher;
@@ -5085,7 +5134,7 @@ mod tests {
             &Arc::new(RwLock::new(PaletteManager::new())),
             &Arc::new(RwLock::new(GangManager::new())),
             &Arc::new(RwLock::new(PanLinkBindings::default())),
-            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(offline)),
             &Arc::new(AtomicBool::new(false)),
             &Default::default(),
             &Default::default(),
@@ -5140,6 +5189,13 @@ mod tests {
         moved
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_mode_ignores_an_incoming_go() {
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(go_reaches_the_app(None, local, false).await, "control");
+        assert!(!go_reaches_the_app(None, local, true).await);
+    }
+
     /// Audit osc-integration-1: a cue from QLab or Go.dot on this computer
     /// (the default address, 127.0.0.1) arrives whichever interface is picked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5153,12 +5209,12 @@ mod tests {
         };
 
         assert!(
-            go_reaches_the_app(None, local).await,
+            go_reaches_the_app(None, local, false).await,
             "control: All interfaces"
         );
-        let own_ip = go_reaches_the_app(Some(nic), IpAddr::V4(nic.ip)).await;
+        let own_ip = go_reaches_the_app(Some(nic), IpAddr::V4(nic.ip), false).await;
         assert!(own_ip, "control: the picked address");
-        let on_loopback = go_reaches_the_app(Some(nic), local).await;
+        let on_loopback = go_reaches_the_app(Some(nic), local, false).await;
         assert!(
             on_loopback,
             "/cue/go to {local} was lost with {} picked",

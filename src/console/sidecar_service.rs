@@ -58,6 +58,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{RwLock, mpsc, watch};
@@ -106,6 +107,12 @@ const MOTOR_UNKNOWN_POS: u16 = 8192;
 /// How far (normalized travel) the console may sit from a relative
 /// encoder's last send before the encoder starts again from the console.
 const RESEED_TOLERANCE: f32 = 0.005;
+/// How long a raw OSC destination is idle before its host name is looked up
+/// again.
+const RAW_OSC_REFRESH: Duration = Duration::from_secs(60);
+/// At most one raw OSC warning per destination in this time: a moving fader
+/// sends many values a second.
+const RAW_OSC_WARN_EVERY: Duration = Duration::from_secs(10);
 /// Hardware-echo tolerance in 14-bit steps, per mode: a 7-bit surface
 /// echoes our 14-bit motor value quantized to the MSB (up to 127 off).
 fn motor_echo_tolerance(mode: &ControlMode) -> u16 {
@@ -157,6 +164,9 @@ pub struct SidecarDeps {
     pub senders: watch::Receiver<Option<SidecarLink>>,
     /// For resolving `RawOsc { target_id }` against the show's targets.
     pub cue_manager: Arc<RwLock<CueManager>>,
+    /// Offline mode. The console senders check it themselves; raw OSC
+    /// targets need no console link, so it is checked here for them.
+    pub offline: Arc<AtomicBool>,
     /// Learn capture shared with the Sidecar tab.
     pub learn: Arc<std::sync::Mutex<LearnShared>>,
     /// Motor output (port, control, mode, 14-bit position) — the app
@@ -203,6 +213,8 @@ struct Runtime {
     display: DisplayCache,
     /// Ticks since the last display refresh.
     display_ticks: u32,
+    /// Raw OSC destinations in use, each with a task of its own.
+    raw_osc: HashMap<(String, u16), mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 /// What the surface's displays were last told, so a refresh sends only
@@ -256,7 +268,6 @@ struct MotorRamp {
 
 pub async fn run(mut deps: SidecarDeps) {
     let mut rt = Runtime::default();
-    let mut raw_osc_socket: Option<tokio::net::UdpSocket> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -268,7 +279,7 @@ pub async fn run(mut deps: SidecarDeps) {
                     info!("Sidecar service stopping — hardware channel closed");
                     return;
                 };
-                handle_hw_event(&deps, &mut rt, &mut raw_osc_socket, &ev).await;
+                handle_hw_event(&deps, &mut rt, &ev).await;
             }
             cmd = deps.svc_rx.recv() => {
                 match cmd {
@@ -325,12 +336,7 @@ pub async fn run(mut deps: SidecarDeps) {
 }
 
 /// One hardware event: learn capture, touch gating, decode, send.
-async fn handle_hw_event(
-    deps: &SidecarDeps,
-    rt: &mut Runtime,
-    raw_osc_socket: &mut Option<tokio::net::UdpSocket>,
-    sev: &SurfaceEvent,
-) {
+async fn handle_hw_event(deps: &SidecarDeps, rt: &mut Runtime, sev: &SurfaceEvent) {
     let port = sev.port;
     let ev = &sev.ev;
     // A touch release always lets go, even while learning or switched off:
@@ -433,7 +439,7 @@ async fn handle_hw_event(
             }
             hand_moved(rt, b, v14);
         }
-        dispatch_value(deps, rt, raw_osc_socket, b, norm, now).await;
+        dispatch_value(deps, rt, b, norm, now).await;
     }
 }
 
@@ -456,7 +462,6 @@ fn is_motor_echo(rt: &Runtime, b: &SidecarBinding, v14: u16, now: Instant) -> bo
 async fn dispatch_value(
     deps: &SidecarDeps,
     rt: &mut Runtime,
-    raw_osc_socket: &mut Option<tokio::net::UdpSocket>,
     b: &SidecarBinding,
     norm: f32,
     now: Instant,
@@ -478,7 +483,7 @@ async fn dispatch_value(
             }
         }
         BindingTarget::RawOsc { .. } => {
-            send_raw_osc(deps, raw_osc_socket, b, norm).await;
+            send_raw_osc(deps, rt, b, norm).await;
         }
     }
 }
@@ -511,15 +516,13 @@ async fn send_console_value(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBin
     }
 }
 
-/// Send a raw OSC value to an external target (fire-and-forget UDP,
-/// same pattern as the trigger dispatcher). The tapered value is
-/// appended as a trailing Float after the fixed args.
-async fn send_raw_osc(
-    deps: &SidecarDeps,
-    socket_slot: &mut Option<tokio::net::UdpSocket>,
-    b: &SidecarBinding,
-    norm: f32,
-) {
+/// Send a raw OSC value to an external target (fire-and-forget UDP, by the
+/// destination's own task). The tapered value is appended as a trailing Float
+/// after the fixed args.
+async fn send_raw_osc(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBinding, norm: f32) {
+    if deps.offline.load(Ordering::Relaxed) {
+        return;
+    }
     let BindingTarget::RawOsc {
         target_id,
         host,
@@ -560,20 +563,66 @@ async fn send_raw_osc(
         return;
     };
 
-    if socket_slot.is_none() {
-        match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => *socket_slot = Some(s),
-            Err(e) => {
-                warn!("Raw OSC socket bind failed: {e}");
-                return;
+    let out = rt.raw_osc.entry((host.clone(), port)).or_insert_with(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_raw_osc_out(host, port, rx));
+        tx
+    });
+    let _ = out.send(buf);
+}
+
+/// Sends one raw OSC destination's datagrams in order, on a task of its own so
+/// that looking up its host name holds up no fader, motor or display. Ends
+/// when the service does.
+async fn run_raw_osc_out(host: String, port: u16, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+    let mut out: Option<(std::net::SocketAddr, tokio::net::UdpSocket)> = None;
+    let mut warned_at: Option<Instant> = None;
+    loop {
+        let buf = match tokio::time::timeout(RAW_OSC_REFRESH, rx.recv()).await {
+            Ok(Some(buf)) => buf,
+            Ok(None) => return,
+            // Nobody waits now: see whether the name has moved to another
+            // address. If it can't be looked up, the old one stays.
+            Err(_) => {
+                if out.is_some()
+                    && let Ok(fresh) = open_raw_osc(&host, port).await
+                {
+                    out = Some(fresh);
+                }
+                continue;
             }
+        };
+        let sent = match &out {
+            Some((dest, socket)) => socket.send_to(&buf, dest).await.map(drop),
+            None => match open_raw_osc(&host, port).await {
+                Ok((dest, socket)) => {
+                    let sent = socket.send_to(&buf, dest).await.map(drop);
+                    out = Some((dest, socket));
+                    sent
+                }
+                Err(e) => {
+                    // What queued up meanwhile would wait for a lookup each.
+                    while rx.try_recv().is_ok() {}
+                    Err(e)
+                }
+            },
+        };
+        if let Err(e) = sent
+            && warned_at.is_none_or(|t| t.elapsed() >= RAW_OSC_WARN_EVERY)
+        {
+            warned_at = Some(Instant::now());
+            warn!(%host, port, "Sidecar raw OSC not sent: {e}");
         }
     }
-    if let Some(socket) = socket_slot
-        && let Err(e) = socket.send_to(&buf, (host.as_str(), port)).await
-    {
-        debug!(host = %host, port, "Raw OSC send failed: {e}");
-    }
+}
+
+async fn open_raw_osc(
+    host: &str,
+    port: u16,
+) -> std::io::Result<(std::net::SocketAddr, tokio::net::UdpSocket)> {
+    let dest = crate::osc::resolve_udp_target(host, port).await?;
+    let socket = tokio::net::UdpSocket::bind(crate::osc::unspecified_bind_for(&dest)).await?;
+    Ok((dest, socket))
 }
 
 /// Flush coalesced console values whose send floor has elapsed.
@@ -952,6 +1001,7 @@ mod tests {
         senders_tx: watch::Sender<Option<SidecarLink>>,
         state: Arc<RwLock<ConsoleState>>,
         daemon: DaemonState,
+        offline: Arc<AtomicBool>,
         motor_log: Arc<StdMutex<Vec<(ControlSelector, u16)>>>,
         /// Every motor command with its port.
         port_log: Arc<StdMutex<Vec<(u8, ControlSelector, u16)>>>,
@@ -1005,6 +1055,7 @@ mod tests {
         let surface_log: Arc<StdMutex<Vec<(u8, Vec<u8>)>>> = Arc::new(StdMutex::new(Vec::new()));
         let surface_log_clone = surface_log.clone();
 
+        let offline = Arc::new(AtomicBool::new(false));
         let deps = SidecarDeps {
             config: config.clone(),
             state: state.clone(),
@@ -1014,6 +1065,7 @@ mod tests {
             cue_manager: Arc::new(RwLock::new(CueManager::new(
                 crate::model::snapshot::CueList::default(),
             ))),
+            offline: offline.clone(),
             learn: Arc::new(StdMutex::new(LearnShared::default())),
             surface: Arc::new(move |p, msgs| {
                 let mut log = surface_log_clone.lock().unwrap();
@@ -1032,6 +1084,7 @@ mod tests {
             senders_tx,
             state,
             daemon,
+            offline,
             motor_log,
             port_log,
             surface_log,
@@ -1724,6 +1777,7 @@ mod tests {
             cue_manager: Arc::new(RwLock::new(CueManager::new(
                 crate::model::snapshot::CueList::default(),
             ))),
+            offline: Arc::default(),
             learn: learn.clone(),
             motor: Arc::new(|_, _, _, _| {}),
             surface: Arc::new(|_, _| {}),
@@ -1762,46 +1816,86 @@ mod tests {
         );
     }
 
+    /// A 7-bit CC on channel 1 bound to `/x/dim` at `host`:`port`.
+    fn raw_osc_binding(cc: u8, host: &str, port: u16) -> SidecarBinding {
+        SidecarBinding {
+            id: Uuid::from_bytes([cc; 16]),
+            label: "ext".into(),
+            control: ControlSelector::Cc { channel: 1, cc },
+            mode: ControlMode::Absolute7,
+            target: BindingTarget::RawOsc {
+                target_id: None,
+                host: Some(host.into()),
+                port: Some(port),
+                path: "/x/dim".into(),
+                args: vec![crate::model::cue_trigger::OscArg::Int(4)],
+            },
+            taper: Taper::Linear { min: 0.0, max: 1.0 },
+            motor_feedback: false,
+            touch: None,
+            relative_step: 1.0 / 300.0,
+            enabled: true,
+            port: 0,
+            color: None,
+        }
+    }
+
+    fn cc(cc: u8, value: u8) -> HwEvent {
+        HwEvent::Cc {
+            channel: 1,
+            cc,
+            value,
+        }
+    }
+
     #[tokio::test]
     async fn raw_osc_binding_sends_scaled_float() {
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let l_addr = listener.local_addr().unwrap();
+        let port = listener.local_addr().unwrap().port();
         let cfg = SidecarConfig {
             enabled: true,
-            bindings: vec![SidecarBinding {
-                id: Uuid::from_bytes([7; 16]),
-                label: "ext".into(),
-                control: ControlSelector::Cc { channel: 1, cc: 20 },
-                mode: ControlMode::Absolute7,
-                target: BindingTarget::RawOsc {
-                    target_id: None,
-                    host: Some(l_addr.ip().to_string()),
-                    port: Some(l_addr.port()),
-                    path: "/x/dim".into(),
-                    args: vec![crate::model::cue_trigger::OscArg::Int(4)],
-                },
-                taper: Taper::Linear { min: 0.0, max: 1.0 },
-                motor_feedback: false,
-                touch: None,
-                relative_step: 1.0 / 300.0,
-                enabled: true,
-                port: 0,
-                color: None,
-            }],
+            bindings: vec![raw_osc_binding(20, "127.0.0.1", port)],
             ..Default::default()
         };
         let h = harness(cfg).await;
-        h.hw_tx
-            .send(HwEvent::Cc {
-                channel: 1,
-                cc: 20,
-                value: 127,
-            })
-            .unwrap();
+        h.hw_tx.send(cc(20, 127)).unwrap();
         let (path, args) = recv_osc(&listener).await.expect("raw OSC datagram");
         assert_eq!(path, "/x/dim");
         assert_eq!(args[0], rosc::OscType::Int(4));
         assert_eq!(args[1], rosc::OscType::Float(1.0));
+
+        // Offline mode sends nothing out.
+        h.offline.store(true, Ordering::Relaxed);
+        h.hw_tx.send(cc(20, 64)).unwrap();
+        assert!(recv_osc(&listener).await.is_none());
+    }
+
+    /// While one destination's name is being looked up, the others and the
+    /// service itself go on, and each destination's values stay in order.
+    #[tokio::test]
+    async fn a_slow_host_lookup_holds_up_no_other_binding() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![
+                raw_osc_binding(20, crate::osc::NO_ANSWER_HOST, 9000),
+                raw_osc_binding(21, "localhost", port),
+            ],
+            ..Default::default()
+        })
+        .await;
+        for value in [0, 127] {
+            h.hw_tx.send(cc(20, value)).unwrap();
+            h.hw_tx.send(cc(21, value)).unwrap();
+        }
+        // `recv_osc` waits half a second, the lookup takes one.
+        for want in [0.0, 1.0] {
+            let (_, args) = recv_osc(&listener)
+                .await
+                .expect("the other binding's value");
+            assert_eq!(args[1], rosc::OscType::Float(want));
+        }
     }
 
     /// Fader 1 on port 2 is not fader 1 on port 1: each port's binding

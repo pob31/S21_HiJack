@@ -96,6 +96,10 @@ console, is the snapshot's cue in Go.dot. The status line says what Go.dot answe
 recall cue created: Recall 'Verse 1' (1 message)*), or Go.dot's reason for refusing (`locked`,
 `unknown-id`, ...), or that it did not answer within 2 s.
 
+If an answer is lost, or a long capture stops part-way, the cue may be in Go.dot all the same,
+perhaps without its last messages. The app keeps the identifier then too, so capturing again
+completes that cue instead of making a second one.
+
 A long console capture is sent in several datagrams of at most 1,200 bytes, the first carrying
 the cue's head, the rest appending to the same cue; each waits for Go.dot's answer.
 

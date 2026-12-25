@@ -527,7 +527,8 @@ fn meta(key: HelpKey) -> HelpMeta {
         OfflineToggle => (
             "app.offline_toggle",
             "Offline mode: drops every inbound and outbound OSC message. \
-             Lets you edit show data without affecting the desk. \
+             Cues fire no triggers (OSC, MIDI, Go.dot) and incoming triggers \
+             are ignored. Lets you edit show data without affecting the desk. \
              Toggle back to Online to resume: the app then reads every value \
              from the desk again, and gangs and pan links wait until it has.",
         ),
@@ -1252,8 +1253,9 @@ fn meta(key: HelpKey) -> HelpMeta {
         ),
         SnapshotQlabCreateTrigger => (
             "snapshot.qlab_create_trigger",
-            "Create a single network cue in QLab whose customString fires \
-             /snapshot/recall <name>. Sent to {target}.",
+            "Create a group in QLab whose GO recalls this snapshot: its first cue \
+             fires /snapshot/recall <name>. A second cue in it recalls without \
+             the scope. Sent to {target}.",
         ),
         SnapshotQlabExportFull => (
             "snapshot.qlab_export_full",
@@ -1778,8 +1780,8 @@ fn meta(key: HelpKey) -> HelpMeta {
         // ── Bottom banners (app.rs) ──
         BannerOffline => (
             "app.banner_offline",
-            "Offline mode is on: no OSC is sent or received and the state mirror \
-             is frozen. Your edits won't reach the console until you go back online.",
+            "Offline mode is on: no OSC is sent or received, cues fire no triggers, \
+             incoming triggers are ignored, and the state mirror is frozen. Your edits won't reach the console until you go back online.",
         ),
         BannerGangsDisconnected => (
             "app.banner_gangs_disconnected",

@@ -1498,24 +1498,30 @@ fn save_report(
     };
     let markdown = build_report(tab, &header, pad_live);
 
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Markdown", &["md"])
-        .set_file_name("quantum-probe-report.md")
-        .save_file()
-    else {
+    let Some(dialog_open) = super::file_dialog::claim() else {
+        tab.status = Some(super::file_dialog::ALREADY_OPEN.into());
         return;
     };
+    let picked = rfd::AsyncFileDialog::new()
+        .add_filter("Markdown", &["md"])
+        .set_file_name("quantum-probe-report.md")
+        .save_file();
 
     let shared = tab.shared.clone();
-    let display = path.display().to_string();
     runtime.spawn(async move {
-        let msg = match tokio::fs::write(&path, markdown).await {
+        let picked = picked.await;
+        drop(dialog_open);
+        let Some(file) = picked else {
+            return;
+        };
+        let path = file.path();
+        let display = path.display();
+        let msg = match tokio::fs::write(path, markdown).await {
             Ok(()) => format!("Report saved to {display}"),
             Err(e) => format!("Could not write {display}: {e}"),
         };
         shared.lock().unwrap().report_status = Some(msg);
     });
-    tab.status = Some("Writing report…".into());
 }
 
 #[derive(Default)]

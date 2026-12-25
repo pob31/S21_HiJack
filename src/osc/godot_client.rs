@@ -52,6 +52,17 @@ pub enum GoDotError {
     Refused(String),
     /// A capture with no message, which Go.dot would refuse.
     NothingToCapture,
+    /// A capture in several parts failed after the first one: the cue is in
+    /// Go.dot, without its later messages.
+    Partial(Box<GoDotError>),
+}
+
+impl GoDotError {
+    /// Whether a capture that failed like this may have left its cue in
+    /// Go.dot, whole or in part. An answer can be lost on its way back.
+    pub fn cue_may_exist(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::Partial(_))
+    }
 }
 
 impl std::fmt::Display for GoDotError {
@@ -65,6 +76,7 @@ impl std::fmt::Display for GoDotError {
                 ANSWER_TIMEOUT.as_secs()
             ),
             Self::Refused(reason) => write!(f, "Go.dot refused: {reason}"),
+            Self::Partial(e) => write!(f, "{e}"),
             Self::NothingToCapture => write!(
                 f,
                 "nothing to capture: none of the snapshot's parameters has a GP OSC address"
@@ -244,7 +256,8 @@ impl GoDotClient {
     /// Returns every answer, the first one saying `created` or `updated`.
     ///
     /// The cue needs its identifier: the answers are matched by it. Any
-    /// refusal ends the capture with [`GoDotError::Refused`] and its reason.
+    /// refusal ends the capture with [`GoDotError::Refused`] and its reason,
+    /// in a [`GoDotError::Partial`] if earlier chunks were taken.
     pub async fn capture(
         &self,
         where_: &str,
@@ -257,21 +270,34 @@ impl GoDotClient {
         let datagrams = godot_cue_builder::capture_messages(where_, target, cue);
         let mut acks = Vec::with_capacity(datagrams.len());
         for (i, msg) in datagrams.iter().enumerate() {
-            let rx = self.bus.register(&cue.id).await;
-            self.send(msg).await?;
             let what = if datagrams.len() == 1 {
                 "capture".to_string()
             } else {
                 format!("capture (part {} of {})", i + 1, datagrams.len())
             };
-            let ack = self.answer(&cue.id, rx, &what).await?;
-            if let Some(reason) = ack.refusal() {
-                return Err(GoDotError::Refused(reason.to_string()));
+            match self.capture_part(msg, &cue.id, &what).await {
+                Ok(ack) => acks.push(ack),
+                Err(e) if i == 0 => return Err(e),
+                Err(e) => return Err(GoDotError::Partial(Box::new(e))),
             }
-            acks.push(ack);
         }
         debug!(dest = %self.dest, id = %cue.id, datagrams = datagrams.len(), "Captured into Go.dot");
         Ok(acks)
+    }
+
+    async fn capture_part(
+        &self,
+        msg: &OscMessage,
+        cue_id: &str,
+        what: &str,
+    ) -> Result<GoDotAck, GoDotError> {
+        let rx = self.bus.register(cue_id).await;
+        self.send(msg).await?;
+        let ack = self.answer(cue_id, rx, what).await?;
+        match ack.refusal() {
+            Some(reason) => Err(GoDotError::Refused(reason.to_string())),
+            None => Ok(ack),
+        }
     }
 
     /// Test-only: route answers through a caller-supplied bus.
@@ -466,7 +492,37 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("locked"));
+        assert!(!err.cue_may_exist(), "a refused first chunk makes no cue");
         assert_eq!(fake.await.unwrap().len(), 1, "no chunk after a refused one");
+    }
+
+    /// The first chunk makes the cue, so a later one going unanswered leaves
+    /// it in Go.dot without the rest.
+    #[tokio::test]
+    async fn a_capture_failing_midway_says_the_cue_may_exist() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let bus = GoDotReplyBus::default();
+        let client = GoDotClient::new("127.0.0.1", port)
+            .await
+            .unwrap()
+            .with_bus(bus.clone())
+            .with_timeout(Duration::from_millis(100));
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            socket.recv_from(&mut buf).await.unwrap();
+            let args = ["0123ABCD", "created", "4", "A"].map(|s| OscType::String(s.into()));
+            bus.deliver(parse_answer("/godot/captured", &args).unwrap())
+                .await;
+            while socket.recv_from(&mut buf).await.is_ok() {}
+        });
+        let err = client
+            .capture(WHERE_STANDBY, "", &cue(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GoDotError::Partial(_)), "{err}");
+        assert!(err.cue_may_exist());
+        assert!(err.to_string().contains("part 2"), "{err}");
     }
 
     #[tokio::test]
@@ -483,6 +539,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GoDotError::Timeout(_)), "{err}");
+        assert!(err.cue_may_exist(), "only the answer may be missing");
         assert!(err.to_string().contains("trigger port"));
         drop(socket);
     }
