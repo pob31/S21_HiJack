@@ -87,6 +87,25 @@ pub fn console_load_active(handle: &AtomicU64) -> bool {
     deadline != 0 && (CONSOLE_LOAD_BASE.elapsed().as_millis() as u64) < deadline
 }
 
+/// Record that values on the desk may have changed without the app sending
+/// them, without holding propagation back. The recall engine sees the handle
+/// differ and stops trusting its record of palettes already on the desk.
+pub fn note_desk_changed(handle: &AtomicU64) {
+    // A deadline at or before now is an inactive one. An active window only
+    // moves by the 1 ms that marks it.
+    let now = CONSOLE_LOAD_BASE.elapsed().as_millis() as u64;
+    let mut seen = handle.load(Ordering::Relaxed);
+    // Another task may be opening a window at this moment: never undo that.
+    while let Err(actual) = handle.compare_exchange_weak(
+        seen,
+        now.max(seen + 1),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        seen = actual;
+    }
+}
+
 /// Poll interval for [`cancellable_pre_wait`] — small enough (below the 50 ms
 /// fade tick) that an operator grab during a pre-wait is honoured promptly.
 const PRE_WAIT_POLL: Duration = Duration::from_millis(25);
@@ -331,6 +350,10 @@ pub struct SnapshotEngine {
     /// stale entry, so it's implicitly safe. `std::sync::Mutex` — only ever
     /// locked for a synchronous read/rebuild, never across an `.await`.
     last_sent_palettes: std::sync::Mutex<HashMap<(ChannelId, PaletteKind), (Uuid, u64)>>,
+    /// `console_load_suppression` as it was when `last_sent_palettes` was last
+    /// checked. Any other value means the desk loaded a snapshot of its own or
+    /// the mirror was read again since, so the palettes may be gone.
+    desk_change_seen: AtomicU64,
     /// The app's own safe: parameters no recall may send, whatever the scope
     /// says. Read once at the start of each recall. `None` (tests, contexts
     /// with no show) means nothing is held back.
@@ -375,6 +398,7 @@ impl SnapshotEngine {
             recall_cache: None,
             trigger_dispatcher: None,
             last_sent_palettes: std::sync::Mutex::new(HashMap::new()),
+            desk_change_seen: AtomicU64::new(0),
             parameter_safe: None,
         }
     }
@@ -614,6 +638,13 @@ impl SnapshotEngine {
             return;
         }
 
+        // In Offline mode the desk loads nothing, so there is nothing to
+        // mirror, screen or wait for.
+        if self.tx.is_offline() {
+            debug!(row, "Console fire skipped (offline mode)");
+            return;
+        }
+
         // Mark suppression BEFORE sending so the follow dispatcher ignores the
         // resulting echo as our own write. Keyed in STORED space (the desk's
         // echo is normalized back to stored space before the dispatcher sees
@@ -676,6 +707,10 @@ impl SnapshotEngine {
     /// Update the cue manager's "last recalled" pointer after a successful
     /// recall. No-op if the cue manager isn't attached.
     async fn mark_last_recalled(&self, snapshot_id: Uuid) {
+        // Not in Offline mode: the desk is still on the one before.
+        if self.tx.is_offline() {
+            return;
+        }
         if let Some(cue_arc) = self.cue_manager.as_ref() {
             cue_arc.write().await.set_last_recalled(snapshot_id);
         }
@@ -908,6 +943,12 @@ impl SnapshotEngine {
         ignore_scope: bool,
         resolved: &mut Vec<(&'a ParameterAddress, &'a ParameterValue)>,
     ) -> HashMap<(ChannelId, PaletteKind), (Uuid, u64)> {
+        if let Some(handle) = &self.console_load_suppression {
+            let mark = handle.load(Ordering::Relaxed);
+            if self.desk_change_seen.swap(mark, Ordering::Relaxed) != mark {
+                self.clear_last_sent_palettes();
+            }
+        }
         let skip_slots = {
             let last = self.last_sent_palettes.lock().unwrap();
             if ignore_scope {
@@ -976,7 +1017,7 @@ impl SnapshotEngine {
         if self.recall_epoch.load(Ordering::Relaxed) != epoch {
             return;
         }
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.tx.is_offline() {
             self.clear_last_sent_palettes();
         } else {
             *self.last_sent_palettes.lock().unwrap() = next;
@@ -1138,7 +1179,8 @@ impl SnapshotEngine {
         // cancelled recall stores nothing: its capture describes a state the
         // desk was never fully moved away from, and the superseding recall
         // records its own.
-        if !cancelled && !undo_map.is_empty() {
+        // Nor does one of which nothing was sent, as in Offline mode.
+        if !cancelled && !undo_map.is_empty() && sent > 0 {
             *self.undo.write().await = Some(UndoState {
                 previous_values: undo_map,
                 label: format!("Undo '{}'", snapshot.name),
@@ -1223,6 +1265,11 @@ impl SnapshotEngine {
             SendOutcome::NonFinite => {
                 *skipped += 1;
                 warn!(%addr, "Recall skip: non-finite value");
+                false
+            }
+            SendOutcome::Offline => {
+                *skipped += 1;
+                debug!(%addr, "Recall skip: offline mode");
                 false
             }
         }
@@ -2254,7 +2301,8 @@ impl SnapshotEngine {
         // Store undo state. A superseded recall stores nothing — its capture
         // describes a state the desk never fully left, and the superseding
         // recall records its own.
-        if !cancelled && !undo_map.is_empty() {
+        // Nor does one of which nothing was sent, as in Offline mode.
+        if !cancelled && !undo_map.is_empty() && total_sent > 0 {
             *self.undo.write().await = Some(UndoState {
                 previous_values: undo_map,
                 label: format!("Undo '{}'", snapshot.name),
@@ -2281,6 +2329,10 @@ impl SnapshotEngine {
     /// Undo the last recall: cancel any active fades and send the pre-recall
     /// values back to the console. Consumes the undo state (can't undo an undo).
     pub async fn undo_recall(&self) -> Option<RecallResult> {
+        // Nothing would reach the desk, and the undo would be used up.
+        if self.tx.is_offline() {
+            return None;
+        }
         // Latest-wins, undo included: cancel any in-flight recall (its fades
         // die within a tick) and serialize behind the gate like a recall.
         let (_epoch, cancel) = self.begin_recall_epoch();
@@ -2386,7 +2438,10 @@ impl SnapshotEngine {
                 *skipped += 1;
                 false
             }
-            SendOutcome::NoEncoding | SendOutcome::NoPadSender | SendOutcome::NonFinite => {
+            SendOutcome::NoEncoding
+            | SendOutcome::NoPadSender
+            | SendOutcome::NonFinite
+            | SendOutcome::Offline => {
                 *skipped += 1;
                 false
             }
@@ -2557,6 +2612,40 @@ mod tests {
         let mut r4 = make();
         let _ = engine.palette_skip_and_next(&snap, &palettes, true, &mut r4);
         assert_eq!(r4.len(), owned.len(), "Recall full force-sends palettes");
+    }
+
+    /// The desk loading a memory of its own, or the app reading the desk
+    /// again after a break, may have replaced a palette sent earlier.
+    #[tokio::test]
+    async fn a_change_on_the_desk_forgets_the_palettes_sent() {
+        let (mut engine, _state) = setup_test().await;
+        let handle: ConsoleLoadSuppression = Arc::new(AtomicU64::new(0));
+        engine.set_console_load_suppression(handle.clone());
+        let channel = ChannelId::Input(5);
+        let palette = eq_palette(channel.clone());
+        let snap = snap_linking(&channel, palette.id);
+        let palettes = HashMap::from([(palette.id, palette)]);
+        let owned =
+            crate::model::snapshot::resolve_recall_values(&snap, &snap.scope, &palettes, true);
+        let done = CancellationToken::new();
+        let recall = || {
+            let mut resolved = owned.iter().map(|(a, v)| (a, *v)).collect();
+            let next = engine.palette_skip_and_next(&snap, &palettes, false, &mut resolved);
+            engine.finish_last_sent_palettes(0, &done, next);
+            resolved.len()
+        };
+
+        assert_eq!(recall(), owned.len());
+        assert!(recall() < owned.len(), "control: skipped as already there");
+        note_desk_changed(&handle);
+        assert!(!console_load_active(&handle), "holds nothing back");
+        assert_eq!(recall(), owned.len());
+        assert!(recall() < owned.len());
+        arm_console_load(&handle);
+        assert_eq!(recall(), owned.len());
+        note_desk_changed(&handle);
+        assert!(console_load_active(&handle), "keeps an open window open");
+        assert_eq!(recall(), owned.len());
     }
 
     #[tokio::test]

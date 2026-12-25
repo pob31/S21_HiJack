@@ -326,6 +326,10 @@ impl MonitorEngine {
         // intent without waiting for the network round-trip. UDP sendto
         // rarely fails in practice; on failure the next echo from the
         // console (or another operator action) heals any discrepancy.
+        // Not in Offline mode, where the desk won't get it.
+        if self.tx.is_offline() {
+            return;
+        }
         self.state.write().await.update(addr.clone(), value.clone());
 
         // Forward to console via GP OSC (with iPad fallback)
@@ -562,6 +566,10 @@ impl MonitorEngine {
             parameter,
         };
 
+        // Offline: the desk won't get it, so the mirror must not take it.
+        if self.tx.is_offline() {
+            return false;
+        }
         // Optimistic mirror update — see contract comment above.
         self.state.write().await.update(addr.clone(), value.clone());
 

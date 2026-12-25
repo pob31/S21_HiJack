@@ -189,6 +189,13 @@ impl OscSender {
         self.offline_mode = Some(flag);
     }
 
+    /// Whether offline mode is on, so sends go nowhere.
+    pub fn is_offline(&self) -> bool {
+        self.offline_mode
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// The bus layout shared by this sender and all its clones.
     pub fn bus_layout(&self) -> &GpBusLayout {
         &self.bus_layout
@@ -197,11 +204,9 @@ impl OscSender {
     /// Send an OSC message to the console.
     pub async fn send(&self, path: &str, args: Vec<OscType>) -> std::io::Result<()> {
         // Offline gate: drop without touching the socket or the OSC log.
-        if let Some(ref flag) = self.offline_mode {
-            if flag.load(Ordering::Relaxed) {
-                trace!(path, "OSC send dropped (offline mode)");
-                return Ok(());
-            }
+        if self.is_offline() {
+            trace!(path, "OSC send dropped (offline mode)");
+            return Ok(());
         }
 
         // Log outgoing message

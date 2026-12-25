@@ -55,6 +55,9 @@ pub struct HandshakeOptions {
     /// default. S-series stays back-to-back: that timing is what the
     /// hardware-verified path does today.
     pub query_pacing: Option<Duration>,
+    /// What the replies are written over. Whatever the desk leaves unanswered
+    /// keeps this value.
+    pub starting_config: ConsoleConfig,
 }
 
 impl Default for HandshakeOptions {
@@ -64,6 +67,7 @@ impl Default for HandshakeOptions {
             config_early_exit_after: None,
             query_layout_banks: true,
             query_pacing: None,
+            starting_config: ConsoleConfig::default(),
         }
     }
 }
@@ -106,6 +110,7 @@ impl HandshakeOptions {
             // Cheap insurance: fifteen queries spaced this far apart still
             // finish inside a third of a second.
             query_pacing: Some(Duration::from_millis(20)),
+            starting_config: ConsoleConfig::default(),
         }
     }
 }
@@ -156,7 +161,7 @@ pub async fn perform_handshake_with(
     timeout: Duration,
     opts: &HandshakeOptions,
 ) -> Result<HandshakeResult, HandshakeError> {
-    let mut config = ConsoleConfig::default();
+    let mut config = opts.starting_config.clone();
     let mut current_snapshot: Option<i32> = None;
     let mut layout_banks = Vec::new();
     let mut responses_seen = 0u32;
@@ -470,6 +475,7 @@ mod tests {
             config_early_exit_after: Some(1),
             query_layout_banks: false,
             query_pacing: Some(Duration::from_millis(20)),
+            starting_config: ConsoleConfig::default(),
         };
         let base_query_count = 9;
 

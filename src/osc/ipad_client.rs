@@ -104,7 +104,8 @@ impl IpadSender {
         self.offline_mode = Some(flag);
     }
 
-    fn is_offline(&self) -> bool {
+    /// Whether offline mode is on, so sends go nowhere.
+    pub fn is_offline(&self) -> bool {
         self.offline_mode
             .as_ref()
             .map(|f| f.load(Ordering::Relaxed))

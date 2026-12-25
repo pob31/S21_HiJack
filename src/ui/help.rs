@@ -528,8 +528,8 @@ fn meta(key: HelpKey) -> HelpMeta {
             "app.offline_toggle",
             "Offline mode: drops every inbound and outbound OSC message. \
              Lets you edit show data without affecting the desk. \
-             Toggle back to Online to resume — the state mirror will be \
-             stale until you click Refresh on the Setup tab.",
+             Toggle back to Online to resume: the app then reads every value \
+             from the desk again, and gangs and pan links wait until it has.",
         ),
         SnapshotReRecall => (
             "snapshot.re_recall",

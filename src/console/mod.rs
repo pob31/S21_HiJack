@@ -14,6 +14,7 @@ pub mod ipad_handshake;
 pub mod macro_engine;
 pub mod macro_manager;
 pub mod midi_engine;
+pub mod mirror_sync;
 pub mod monitor_engine;
 pub mod monitor_event;
 pub mod monitor_manager;

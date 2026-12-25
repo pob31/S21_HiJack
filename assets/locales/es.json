@@ -11,7 +11,7 @@
   "app.banner_snapshots_disconnected": "Sin conexión con la consola: no puedes capturar snapshots hasta que te conectes.",
   "app.banner_web_monitor_off": "El monitor web está configurado pero no está en marcha. Conéctate para iniciarlo; sus URL y códigos QR no funcionarán hasta entonces.",
   "app.dismiss": "Descartar",
-  "app.offline_toggle": "Modo sin conexión: descarta todos los mensajes OSC entrantes y salientes. Permite editar los datos del show sin afectar a la consola. Vuelve a Online para reanudar; el espejo de estado quedará desactualizado hasta que pulses Refresh en la pestaña Setup.",
+  "app.offline_toggle": "Modo sin conexión: descarta todos los mensajes OSC entrantes y salientes. Permite editar los datos del show sin afectar a la consola. Vuelve a Online para reanudar: la aplicación vuelve a leer todos los valores de la consola, y los gangs y pan links esperan a que termine.",
   "color.pick": "Elige un color",
   "conn_mode.disabled": "Desconecta para cambiar el modo de conexión.",
   "conn_mode.mode1": "Mode 1: solo GP OSC — el protocolo abierto, sin iPad.",

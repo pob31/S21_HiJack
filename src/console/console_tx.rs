@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::console::mirror_sync::MirrorSync;
 use crate::model::family::{ConsoleProfile, ConsoleSurface, PadWire};
 use crate::model::parameter::{ParameterAddress, ParameterValue};
 use crate::osc::client::OscSender;
@@ -40,6 +41,9 @@ const SENT_LOG_TOLERANCE: f32 = 0.01;
 #[derive(Clone, Default)]
 pub struct SentLog {
     inner: Arc<std::sync::Mutex<SentLogInner>>,
+    /// Told of every send: the mirror takes over what was sent, so a value
+    /// that was in doubt is known again.
+    mirror_sync: MirrorSync,
 }
 
 #[derive(Default)]
@@ -55,6 +59,11 @@ impl SentLog {
         Self::default()
     }
 
+    /// The connection's record of which mirrored values can be trusted.
+    pub fn mirror_sync(&self) -> &MirrorSync {
+        &self.mirror_sync
+    }
+
     /// Record a successful send.
     ///
     /// Expired entries are swept at most once per [`SENT_LOG_WINDOW`], not on
@@ -65,6 +74,7 @@ impl SentLog {
     /// quadratic work: measurably ~250 ms of added CPU, worse on the ARM
     /// single-board targets headless mode is built for.
     pub fn note_sent(&self, addr: &ParameterAddress, value: &ParameterValue) {
+        self.mirror_sync.settle(addr);
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         let due = inner
@@ -130,6 +140,9 @@ pub enum SendOutcome {
     /// these at the edge; this is the backstop for any that slip past
     /// (audit H3).
     NonFinite,
+    /// Offline mode is on, so nothing left the app. Not a success: engines
+    /// write what they sent into the mirror, and the desk never got this.
+    Offline,
 }
 
 impl SendOutcome {
@@ -212,6 +225,12 @@ impl ConsoleTx {
         &self.profile
     }
 
+    /// Whether offline mode is on. Both senders share one flag.
+    pub fn is_offline(&self) -> bool {
+        self.gp.as_ref().is_some_and(OscSender::is_offline)
+            || self.pad.as_ref().is_some_and(IpadSender::is_offline)
+    }
+
     /// Whether an iPad-protocol sender is wired (Mode 2/3).
     pub fn has_pad(&self) -> bool {
         self.pad.is_some()
@@ -278,6 +297,9 @@ impl ConsoleTx {
             && let Some((path, args)) =
                 encode::encode_parameter_with_config(addr, value, gp.bus_layout().get().as_deref())
         {
+            if gp.is_offline() {
+                return SendOutcome::Offline;
+            }
             return match gp.send(&path, args).await {
                 Ok(()) => SendOutcome::SentGp,
                 Err(e) => {
@@ -292,6 +314,7 @@ impl ConsoleTx {
         };
         let wire = PadWire::new(self.profile.primary_surface(), self.profile.pad_quirks);
         match ipad_encode::encode_pad_parameter(addr, value, &wire) {
+            Some(_) if pad.is_offline() => SendOutcome::Offline,
             Some((path, args)) => match pad.send(&path, args).await {
                 Ok(()) => SendOutcome::SentPad,
                 Err(e) => {
@@ -323,6 +346,7 @@ impl ConsoleTx {
             SendOutcome::NoPadSender => {
                 debug!(%addr, "{ctx}: iPad-only parameter, no iPad sender wired")
             }
+            SendOutcome::Offline => debug!(%addr, "{ctx}: not sent (offline mode)"),
             SendOutcome::NonFinite => warn!(%addr, %value, "{ctx}: refused a non-finite value"),
         }
         outcome.is_sent()
@@ -381,6 +405,25 @@ mod tests {
             .send_parameter(&gp_addr(), &ParameterValue::Float(-10.0))
             .await;
         assert_eq!(outcome, SendOutcome::SentGp);
+    }
+
+    /// Engines mirror what was sent, so a send Offline mode dropped must not
+    /// count as one.
+    #[tokio::test]
+    async fn nothing_counts_as_sent_in_offline_mode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(true));
+        let (mut gp, mut pad) = (gp_sender().await, pad_sender().await);
+        gp.set_offline_flag(flag.clone());
+        pad.set_offline_flag(flag.clone());
+        let tx = ConsoleTx::with_pad(gp, Some(pad));
+        for addr in [gp_addr(), pad_only_addr()] {
+            let send = || tx.send_parameter(&addr, &ParameterValue::Float(1.0));
+            flag.store(true, Ordering::Relaxed);
+            assert_eq!(send().await, SendOutcome::Offline);
+            flag.store(false, Ordering::Relaxed);
+            assert!(send().await.is_sent());
+        }
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@
   "app.banner_snapshots_disconnected": "Non connesso alla console — non puoi catturare snapshot finché non ti connetti.",
   "app.banner_web_monitor_off": "Il monitor web è configurato ma non è in esecuzione. Connettiti per avviarlo; i suoi URL e QR code non funzioneranno prima.",
   "app.dismiss": "Chiudi",
-  "app.offline_toggle": "Modalità offline: ignora tutti i messaggi OSC in entrata e in uscita. Permette di modificare i dati dello spettacolo senza agire sulla console. Torna su Online per riprendere — il mirror di stato resterà obsoleto finché non fai clic su Refresh nella scheda Setup.",
+  "app.offline_toggle": "Modalità offline: ignora tutti i messaggi OSC in entrata e in uscita. Permette di modificare i dati dello spettacolo senza agire sulla console. Torna su Online per riprendere: l'app rilegge tutti i valori dalla console, e i gang e i pan link attendono che abbia finito.",
   "color.pick": "Scegli un colore",
   "conn_mode.disabled": "Disconnettiti per cambiare la modalità di connessione.",
   "conn_mode.mode1": "Mode 1: solo GP OSC — il protocollo aperto, senza iPad.",

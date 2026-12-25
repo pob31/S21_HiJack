@@ -11,7 +11,7 @@
   "app.banner_snapshots_disconnected": "Sem ligação à consola — não pode capturar snapshots enquanto não ligar.",
   "app.banner_web_monitor_off": "O monitor web está configurado mas não está a correr. Ligue para o iniciar; os seus URLs e códigos QR só funcionarão depois.",
   "app.dismiss": "Fechar",
-  "app.offline_toggle": "Modo offline: ignora todas as mensagens OSC de entrada e de saída. Permite editar os dados do espetáculo sem afetar a mesa. Volte a Online para retomar — o espelho de estado ficará desatualizado até clicar em Refresh no separador Setup.",
+  "app.offline_toggle": "Modo offline: ignora todas as mensagens OSC de entrada e de saída. Permite editar os dados do espetáculo sem afetar a mesa. Volte a Online para retomar: a aplicação volta a ler todos os valores da mesa, e os gangs e pan links esperam até terminar.",
   "color.pick": "Escolher uma cor",
   "conn_mode.disabled": "Desligue-se para mudar o modo de ligação.",
   "conn_mode.mode1": "Mode 1: apenas GP OSC — o protocolo aberto, sem iPad.",

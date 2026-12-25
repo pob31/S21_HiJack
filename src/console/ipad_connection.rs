@@ -472,6 +472,14 @@ async fn proxy_direction(
     info!(direction, "Mode 3 proxy direction ended");
 }
 
+/// Note that the iPad asked the desk for a control's value. The queries about
+/// the console itself are its keep-alive and say nothing about controls.
+fn note_ipad_query(daemon: &DaemonState, direction: &str, path: &str) {
+    if direction == "I→C" && path.ends_with("/?") && !path.starts_with("/Console/") {
+        daemon.mirror_sync().ipad_asked();
+    }
+}
+
 /// Best-effort parse and log a raw packet. Captures parameter updates into state.
 async fn log_and_capture_packet(
     data: &[u8],
@@ -503,6 +511,7 @@ async fn log_and_capture_packet(
                     }
                 }
             }
+            note_ipad_query(daemon, direction, &msg.path);
             match &parsed {
                 ParsedIpadMessage::ParameterUpdate(addr, value) => {
                     debug!(%addr, %value, "Proxy {direction}: param");
@@ -511,6 +520,13 @@ async fn log_and_capture_packet(
                     // moves, C→I carries the desk surface's; both are
                     // operator input (engine-write echoes are screened by
                     // the SentLog inside the chain).
+                    //
+                    // Except that the desk also answers the iPad's queries,
+                    // one for every control when the iPad app connects.
+                    if direction == "C→I" {
+                        let mirrored = daemon.state.read().await.get(addr).is_some();
+                        daemon.mirror_sync().overheard(addr, mirrored);
+                    }
                     inbound::apply_inbound_parameter(daemon, addr, value, InboundSource::Pad).await;
                 }
                 ParsedIpadMessage::SnapshotInfo { current } => {
@@ -549,6 +565,7 @@ async fn log_and_capture_packet(
         // DiGiCo bare-path query (path + null, no type tag). Log it too so the
         // OSC log isn't blind to the non-standard packets the proxy moves.
         debug!(path = msg.path, "Proxy {direction}: bare query");
+        note_ipad_query(daemon, direction, &msg.path);
         if let Some(log) = osc_log {
             if direction == "I→C" {
                 log.log_ipad_out(&msg.path, "");
