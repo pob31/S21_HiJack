@@ -14,14 +14,16 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - One-level undo — every recall stashes the prior live values so an accidental fire can be rolled back
 - Inter-message pacing — configurable microsecond delay between sends during large recalls to avoid flooding the console's ARM chip
 - **Auto-save on recall** — optional: when advancing to a new snapshot, dirty parameters within the previous snapshot's scope template are automatically written back into it. Mid-show tweaks ride along without manual re-capture
-- **Console memory link** — each app snapshot can optionally reference a console memory row. On recall, the daemon fires the console's native memory load via the iPad protocol, waits for the console echo flood to settle (~250 ms), then writes the app's captured parameters on top. State-aware dedup means re-recalling the same snapshot does not re-fire the console memory
+- **Console memory link** — each cue can name a console memory row. While the sync direction is App → Console, firing the cue first loads that memory on the desk over GP OSC (so in every operating mode, on an S21/S31), waits for the console's echo flood to settle (~250 ms), then writes the app's captured parameters on top. Firing the cue again loads the memory again; recalling a snapshot directly, without its cue, loads none
 - **Follow mode** — when the operator drives the console's own snapshot list, the daemon mirrors the change by recalling the first matching app snapshot in cue order. Self-fired echoes are suppressed so there is no feedback loop
-- **Renumbering helper** — bulk-shift every snapshot's console memory reference after inserting or deleting a row on the console (rows are positional; inserts shift everything below)
+- **Renumbering helper** — bulk-shift every cue's console memory row after inserting or deleting a row on the console (rows are positional; inserts shift everything below)
 
 ### Offline Mode
 - Top-bar toggle that suspends **all** OSC traffic in both directions: outbound sends are dropped before they hit the socket, inbound packets are dropped before parsing, the state mirror freezes, gangs and pan link stop propagating
+- Nothing reaches other gear either: cues fire no triggers (OSC, MIDI or Go.dot), macro QLab and Go.dot steps and the sidecar's raw OSC faders send nothing, and incoming triggers are ignored. The banner says what was last held back. GO on screen or on a Stream Deck still moves the cue list, a trigger's Test button still sends, and the QLab and Go.dot exports still work
 - Lets the operator edit show data — snapshots, scopes, palettes, gangs, pan links, console memory refs — without touching the live desk
 - A persistent banner across every tab makes the state unmistakable
+- Back Online, the app reads every value from the desk again, as it does after connecting and when a desk that went silent comes back. What the desk reports then is never taken for a move, so gangs and pan links don't write it back. On an S21/S31 they wait the few seconds this takes; on an SD or Quantum desk, where it can take minutes, a relative gang waits only for the values it needs. In Mode 2 and 3 the few parameters only the iPad protocol carries can't be read again, and catch up when they next change
 - Defaults to OFF on every startup; not persisted
 
 ### Scope Editor & Recall Safes
@@ -37,6 +39,8 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - Record a sequence of console parameter changes in learn mode
 - Three step modes: **Fixed** (absolute value), **Relative** (delta from current), **Toggle** (flip on/off)
 - Execute macros on demand or via OSC trigger
+- Disconnecting ends a running macro. After a Disconnect step only a Connect step is still carried out, so a macro can reconnect
+- **Track as modified parameters** — what the macro changes counts as modified, like your own moves on the desk, so auto-update can save it into the snapshot; off, it doesn't
 - Quick-trigger slots for frequently used macros
 
 ### Channel Palettes (EQ / Compressor / Gate)
@@ -58,6 +62,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 ### Pan Link
 - Bind an input channel's main pan to selected stereo aux send pans — useful when an effects send needs to follow the channel pan automatically
 - Per-input configuration; any number of stereo auxes can be linked to the same input
+- Members of a gang that links pan take their own linked auxes along, and those linked for the input you move
 - Absolute, unidirectional propagation: moving the input pan snaps every linked aux send pan to the same value; moving an aux send pan manually acts as a temporary override and does not propagate back
 - Adapts to the discovered console shape — only stereo aux buses are linkable, and the UI greys out mono auxes
 - Skipped during snapshot/cue/macro recalls so memory recalls are never altered
@@ -68,14 +73,14 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - Permission validation — each client can only touch the auxes they're assigned to and the inputs the profile makes visible (re-checked server-side on every command)
 - FOH changes automatically echo to connected clients, **across transports** — a move on a phone shows up on the desk app and on other performers' devices, and vice-versa
 - **Two ways for performers to connect:**
-  - **Browser — no install:** open `http://<daemon-ip>:8080` on a phone or tablet, pick your profile (and PIN, if the operator set one), and get a touch fader surface for your permitted sends — wide relative faders, pan, on/off, and an aux-master strip. The desktop UI's Monitor tab shows the per-interface URLs and a **per-profile QR code** that deep-links the name (and PIN), so a musician just scans it to connect. Served over HTTP + WebSocket with the web UI embedded in the binary — nothing extra to deploy (no Node, no separate web server)
+  - **Browser — no install:** open `http://<daemon-ip>:8080` on a phone or tablet, pick your profile (and PIN, if the operator set one), and get a touch fader surface for your permitted sends — wide relative faders, pan, on/off, and an aux-master strip. The desktop UI's Monitor tab shows the per-interface URLs and a **per-profile QR code** that deep-links the name (and PIN), so a musician just scans it to connect. The faders lock, with a notice, while the daemon or the desk can't be reached (or the operator is in offline mode). Served over HTTP + WebSocket with the web UI embedded in the binary — nothing extra to deploy (no Node, no separate web server)
   - **Native app:** a companion **Flutter monitor app** (`monitor_app/`) for Android/iOS performers over OSC/UDP — see its own README for build instructions
 - **Optional per-profile PIN** hardens the browser login; the native UDP path stays name-only
 - **LAN use only** (plain HTTP). Optional source-IP CIDR allowlists gate both the UDP (`--monitor-allow-cidr`) and web (`--web-allow-cidr`) servers
 
 ### QLab / External Trigger Integration
 - **Inbound (trigger listener)**: OSC trigger listener accepts `/cue/go`, `/cue/previous`, `/cue/fire`, `/cue/current`, `/macro/fire`, `/snapshot/recall`, and `/snapshot/recall_full`. Drive cue recall from QLab, companion apps, Stream Deck, or any OSC sender — see the [OSC Trigger Commands](#osc-trigger-commands) table for argument types.
-- **Outbound (QLab cue export)**: build QLab cue lists from app snapshots — emits `/new` + `/cue/selected/*` sequences that QLab consumes to create network cues (one per snapshot or per parameter), deterministically nested under a parent group cue. The exporter is **reply-driven**: it queries each created cue's `uniqueID`, waits for QLab's reply, then issues `/move` to place children in the group — so nesting no longer depends on QLab's insertion cursor. Each child cue can target either the app or the console via a configurable **QLab network patch** (one patch for the `/snapshot/recall` trigger cues pointed back at the daemon, another for the per-parameter GP OSC cues pointed at the console). Useful for building a QLab show that drives the console mix without re-keying snapshot names.
+- **Outbound (QLab cue export)**: build QLab cue lists from app snapshots — emits `/new` + `/cue/selected/*` sequences that QLab consumes to create network cues (one per snapshot or per parameter), deterministically nested under a parent group cue. The exporter is **reply-driven**: it queries each created cue's `uniqueID`, waits for QLab's reply, then issues `/move` to place children in the group — so nesting no longer depends on QLab's insertion cursor. The replies arrive on the trigger port, so an export needs a connection to the console and is refused without one. Each child cue can target either the app or the console via a configurable **QLab network patch** (one patch for the `/snapshot/recall` trigger cues pointed back at the daemon, another for the per-parameter GP OSC cues pointed at the console). Useful for building a QLab show that drives the console mix without re-keying snapshot names.
 
 ### Go.dot Cueing
 - **Cueing system: QLab | Go.dot**, per show (Setup). Under Go.dot the Snapshots tab captures a snapshot into Go.dot as **one** OSC cue, made or updated in one exchange: a **recall cue** (`/s21/snapshot/recall "<snapshot id>"`, or `recall_full`) or a **console capture** (every stored parameter, straight at the desk). The snapshot keeps the cue's Go.dot identifier, so exporting again updates the same cue.
@@ -85,7 +90,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### iPad Protocol Support (Modes 2 & 3)
 - **Mode 1**: GP OSC only (default)
-- **Mode 2**: Direct iPad protocol connection to the console — accesses parameters that GP OSC doesn't expose (phantom power, insert slots, stereo mode, etc.)
+- **Mode 2**: Direct iPad protocol connection to the console — accesses parameters that GP OSC doesn't expose (phantom power, insert slots, stereo mode, etc.). The Setup tab says when the console's iPad port doesn't answer or has stopped answering
 - **Mode 3**: iPad proxy — sits between a real iPad and the console, forwarding traffic while maintaining the state mirror
 
 ### Diagnostics
@@ -94,7 +99,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### Help-Bubble Localization
 - Every interactive control has a hover help bubble (tooltip). The main UI stays **English**; only the help bubbles localize, with English as the always-present per-key fallback
-- Translations are plain JSON files (one per language) loaded at runtime from `assets/locales/` (shipped), a `locales/` folder beside the executable, or a per-machine `locales/` folder next to `preferences.json` — drop a file in to add or edit a language, **no rebuild**
+- Translations are plain JSON files (one per language) loaded at runtime from the shipped `locales/` folder (beside the executable, or `share/s21_hijack/locales/` after `install-linux.sh`), `assets/locales/` when run from the source tree, or a per-machine `locales/` folder next to `preferences.json` — drop a file in to add or edit a language, **no rebuild**
 - Bundled: **English** (reference) and **French** (proofread), plus machine-translated **German, Spanish, Italian, Portuguese, Chinese, Japanese, Korean** (awaiting native proofreading). Choose one in **Setup → Advanced… → Help bubbles** (also offered to performers in the browser monitor client)
 - `s21_hijack --dump-help-template` prints the full English key list to seed a new translation; see [docs/install.md](docs/install.md) for the workflow
 - Per-language **Noto Sans CJK** subsets (SC / JP / KR) are embedded so Chinese, Japanese and Korean each render with their region's glyph shapes; the app swaps the active subset when you change the help language. Each subset is tiny (~40–90 KB — only the glyphs that locale uses). Regenerate them with `python scripts/subset_cjk.py` (needs `fonttools`) if the zh/ja/ko text changes
@@ -124,7 +129,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### Prerequisites
 
-- **Rust toolchain** 1.88 or newer (the `rust-version` MSRV in [Cargo.toml](Cargo.toml); edition 2024). Install via [rustup](https://rustup.rs/):
+- **Rust toolchain** 1.89 or newer (the `rust-version` MSRV in [Cargo.toml](Cargo.toml); edition 2024). Install via [rustup](https://rustup.rs/):
   ```
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -154,7 +159,16 @@ This opens the native desktop UI with tabs for Setup, Snapshots, Macros, Live, G
 cargo run --release -- --headless --console-ip 192.168.1.1
 ```
 
-Runs without a GUI — useful for Raspberry Pi or server deployments. All features are available via the OSC trigger interface and show files.
+Runs without a GUI — useful for Raspberry Pi or server deployments. Press Ctrl+C in the terminal to stop it; on Windows, started without a terminal, it opens a console window of its own. Give the show file as the last argument: its cues, snapshots, macros, palettes, gangs and pan links work as they do with the GUI, driven by the OSC triggers. The console's address and ports, and the operating mode, come from the command line. Nothing is written back to the show file.
+
+Not available headless (the log warns at startup when the show uses one of the first five):
+
+- following the console's snapshots (sync direction Console → App)
+- MIDI cue triggers
+- Connect and Disconnect steps in macros, which are skipped
+- taking changes made on the desk into the linked palettes (live ripple)
+- the Stream Deck and the fader sidecar
+- SD and Quantum consoles: a show for one is refused
 
 ### Testing without hardware
 
@@ -192,6 +206,8 @@ cargo run --release -- --console-ip 127.0.0.1 --console-port 8000
 | `--session-report <file>` | — | Write a printable HTML report of a console session file and exit (`--out` sets the path) |
 | `--dump-session <file>` | — | Print a console session file as JSON and exit (`--raw` adds undecoded fields) |
 
+In the GUI, flags given with a show win over that show's settings (see [docs/install.md](docs/install.md#cli-usage)). The three allowlists hold for every show opened in that run and are not saved in it.
+
 ## OSC Trigger Commands
 
 Send these to the trigger port (default 53001) from QLab, Go.dot, Stream Deck, or any OSC source. Each is also taken under the app's root, `/s21` (`/s21/cue/go` is `/cue/go`), which is how Go.dot's cues address it:
@@ -220,10 +236,12 @@ The **native** app connects to the UDP monitor port (`--monitor-port`) with thes
 | `/monitor/{name}/send/{input}/{aux}/on` | bool / int (0/1) | Set send on/off |
 | `/monitor/{name}/aux/{n}/fader` | float | Set the aux master fader |
 | `/monitor/{name}/aux/{n}/mute` | bool / int (0/1) | Mute/unmute the aux master |
-| `/status/console` | — | Query console connection status (replies to sender) |
+| `/status/console` | — | Query console connection status (replies to sender: 1 when the desk is answering and the daemon is not in offline mode, else 0) |
 | `/status/clients` | — | Query connected client count (replies to sender) |
 
 A `connect` naming no monitor profile gets `/monitor/error` `["unknown_client", name]` back instead of state, so a client can report a mistyped name.
+
+The state a client gets back starts with `/monitor/state/auxes` and `/monitor/state/inputs` (int list each): the profile's channels in the operator's order. A channel not listed is no longer part of the profile. After the operator changes a profile, its next `connect` brings the new state.
 
 Permission validation: each client can only touch the auxes assigned to its profile and the inputs the profile makes visible.
 
@@ -289,7 +307,7 @@ macOS and Windows work out of the box — no extra setup needed.
 
 - **Raspberry Pi 3 or newer, on a 64-bit OS** — primary deployment target; runs headless as a daemon. The Pi 3 (the first 64-bit Pi) is the baseline given the real-time OSC data flow; the Pi 4/5 have ample headroom.
 - **macOS / Windows / Linux desktop** — development and GUI use
-- Each release ships prebuilt Linux tarballs for **x86_64** and **aarch64/arm64** — download, extract, and run `./install-linux.sh`. The arm64 build requires a 64-bit OS (e.g. Raspberry Pi OS 64-bit); 32-bit Pi OS isn't supported, but you can build from source with `cross build --release --target armv7-unknown-linux-gnueabihf` or natively on the Pi.
+- Each release ships prebuilt Linux tarballs for **x86_64** and **aarch64/arm64** — download, extract, and run `./install-linux.sh`. They need glibc 2.35 or newer: Raspberry Pi OS or Debian 12 (Bookworm), Ubuntu 22.04, or later, with the ALSA and udev libraries (packages `libasound2` and `libudev1`, present on most desktops). On older systems, build from source. The arm64 build requires a 64-bit OS (e.g. Raspberry Pi OS 64-bit); 32-bit Pi OS isn't supported, but you can build from source with `cross build --release --target armv7-unknown-linux-gnueabihf` or natively on the Pi.
 - Linux desktop integration (icon, .desktop entry) is provided by `install-linux.sh`
 
 ## License

@@ -55,6 +55,9 @@ pub struct HandshakeOptions {
     /// default. S-series stays back-to-back: that timing is what the
     /// hardware-verified path does today.
     pub query_pacing: Option<Duration>,
+    /// What the replies are written over. Whatever the desk leaves unanswered
+    /// keeps this value.
+    pub starting_config: ConsoleConfig,
 }
 
 impl Default for HandshakeOptions {
@@ -64,6 +67,7 @@ impl Default for HandshakeOptions {
             config_early_exit_after: None,
             query_layout_banks: true,
             query_pacing: None,
+            starting_config: ConsoleConfig::default(),
         }
     }
 }
@@ -106,6 +110,7 @@ impl HandshakeOptions {
             // Cheap insurance: fifteen queries spaced this far apart still
             // finish inside a third of a second.
             query_pacing: Some(Duration::from_millis(20)),
+            starting_config: ConsoleConfig::default(),
         }
     }
 }
@@ -141,7 +146,8 @@ impl From<std::io::Error> for HandshakeError {
 /// 2. Collect config responses with timeout
 /// 3. Send layout bank query
 /// 4. Collect bank responses with timeout
-pub async fn perform_handshake(
+#[cfg(test)]
+async fn perform_handshake(
     sender: &IpadSender,
     rx: &mut mpsc::Receiver<ReceivedOscMessage>,
     timeout: Duration,
@@ -156,7 +162,7 @@ pub async fn perform_handshake_with(
     timeout: Duration,
     opts: &HandshakeOptions,
 ) -> Result<HandshakeResult, HandshakeError> {
-    let mut config = ConsoleConfig::default();
+    let mut config = opts.starting_config.clone();
     let mut current_snapshot: Option<i32> = None;
     let mut layout_banks = Vec::new();
     let mut responses_seen = 0u32;
@@ -311,9 +317,12 @@ pub async fn perform_handshake_with(
 pub(crate) fn apply_config_message(config: &mut ConsoleConfig, msg: &IpadConfigMessage) {
     match msg {
         IpadConfigMessage::ConsoleName { name, serial } => {
+            // The Mode 2 link asks for it again and again.
+            if config.console_name != *name || config.console_serial != *serial {
+                info!(name, serial, "Console identified");
+            }
             config.console_name = name.clone();
             config.console_serial = serial.clone();
-            info!(name, serial, "Console identified");
         }
         IpadConfigMessage::SessionFilename(filename) => {
             config.session_filename = filename.clone();
@@ -399,33 +408,23 @@ fn reconcile_bus_counts(config: &mut ConsoleConfig) {
     config.group_output_count = pool - aux;
 }
 
-/// Merge what a Mode 2 handshake learned into the live config. Only the iPad
-/// protocol reports the bus types and modes and the console's name, and
-/// Mode 2 used to log the name and drop the rest, so Pan Link never learned an
-/// aux's mode (audit M11). The other channel counts stay the GP link's; the
-/// aux/group split follows the types.
-pub fn merge_handshake_config(live: &mut ConsoleConfig, handshake: &ConsoleConfig) {
-    if !handshake.console_name.is_empty() {
-        live.console_name = handshake.console_name.clone();
-        live.console_serial = handshake.console_serial.clone();
-    }
-    if handshake.session_filename.is_some() {
-        live.session_filename = handshake.session_filename.clone();
-    }
-    if !handshake.input_modes.is_empty() {
-        live.input_modes = handshake.input_modes.clone();
-    }
-    if !handshake.mix_output_modes.is_empty() {
-        live.mix_output_modes = handshake.mix_output_modes.clone();
-    }
-    if !handshake.group_modes.is_empty() {
-        live.group_modes = handshake.group_modes.clone();
-    }
-    if !handshake.mix_output_types.is_empty() {
-        live.mix_output_types = handshake.mix_output_types.clone();
-        let aux = live.mix_output_types.iter().filter(|&&t| t).count();
-        live.aux_output_count = aux as u16;
-        live.group_output_count = (live.mix_output_types.len() - aux) as u16;
+/// Take a config message over the Mode 2 iPad link into the live config. Only
+/// the iPad protocol reports the bus types and modes and the console's name
+/// (audit M11). The channel counts stay the GP link's; the aux/group split
+/// follows the types.
+pub fn apply_mode2_config(live: &mut ConsoleConfig, msg: &IpadConfigMessage) {
+    match msg {
+        IpadConfigMessage::ChannelCount { .. } => {}
+        IpadConfigMessage::OutputModes { modes, .. } if modes.is_empty() => {}
+        IpadConfigMessage::OutputTypes { types } => {
+            if !types.is_empty() {
+                live.mix_output_types = types.clone();
+                let aux = types.iter().filter(|&&t| t).count();
+                live.aux_output_count = aux as u16;
+                live.group_output_count = (types.len() - aux) as u16;
+            }
+        }
+        _ => apply_config_message(live, msg),
     }
 }
 
@@ -470,6 +469,7 @@ mod tests {
             config_early_exit_after: Some(1),
             query_layout_banks: false,
             query_pacing: Some(Duration::from_millis(20)),
+            starting_config: ConsoleConfig::default(),
         };
         let base_query_count = 9;
 
@@ -760,30 +760,46 @@ mod tests {
         assert_eq!((config.aux_output_count, config.group_output_count), (8, 9));
     }
 
-    /// Audit M11: Mode 2 keeps what only its handshake reports.
+    /// Audit M11: Mode 2 keeps what only the iPad protocol reports.
     #[test]
-    fn mode2_handshake_config_is_merged() {
+    fn mode2_takes_what_only_the_ipad_protocol_reports() {
         let mut live = ConsoleConfig::default();
         live.input_channel_count = 60;
-        let mut handshake = ConsoleConfig::default();
-        handshake.console_name = "S21".into();
-        handshake.input_channel_count = 48; // the GP link's count wins
-        handshake.mix_output_modes = vec![ChannelMode::Mono, ChannelMode::Stereo];
-        handshake.mix_output_types = vec![true, false, true, false];
-
-        merge_handshake_config(&mut live, &handshake);
-
+        let modes = vec![ChannelMode::Mono, ChannelMode::Stereo];
+        let types = vec![true, false, true, false];
+        let answers = |name: &str, modes: &[ChannelMode], types: &[bool]| {
+            [
+                IpadConfigMessage::ConsoleName {
+                    name: name.into(),
+                    serial: "1".into(),
+                },
+                count("Input_Channels", 48), // the GP link's count wins
+                IpadConfigMessage::OutputTypes {
+                    types: types.to_vec(),
+                },
+                IpadConfigMessage::OutputModes {
+                    channel_type: "Aux_Outputs".into(),
+                    modes: modes.to_vec(),
+                },
+                count("Aux_Outputs", 4), // the whole pool, as an S21 says
+            ]
+        };
+        for msg in answers("S21", &modes, &types) {
+            apply_mode2_config(&mut live, &msg);
+        }
         assert_eq!(live.console_name, "S21");
         assert_eq!(live.input_channel_count, 60);
-        assert_eq!(live.mix_output_modes, handshake.mix_output_modes);
-        assert_eq!(live.mix_output_types, handshake.mix_output_types);
+        assert_eq!(live.mix_output_modes, modes);
+        assert_eq!(live.mix_output_types, types);
         assert_eq!((live.aux_output_count, live.group_output_count), (2, 2));
 
-        // A handshake that learned nothing changes nothing.
-        let before = live.clone();
-        merge_handshake_config(&mut live, &ConsoleConfig::default());
-        assert_eq!(live.mix_output_types, before.mix_output_types);
-        assert_eq!(live.console_name, before.console_name);
+        // Empty lists change nothing.
+        for msg in answers("S21", &[], &[]) {
+            apply_mode2_config(&mut live, &msg);
+        }
+        assert_eq!(live.mix_output_modes, modes);
+        assert_eq!(live.mix_output_types, types);
+        assert_eq!((live.aux_output_count, live.group_output_count), (2, 2));
     }
 
     #[test]

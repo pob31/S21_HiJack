@@ -169,6 +169,8 @@ pub struct SnapshotsTabState {
     /// The "ignore scope" box beside "Go.dot recall cue": the cue recalls
     /// with `/s21/snapshot/recall_full`, every stored parameter.
     pub godot_ignore_scope: bool,
+    /// On while an export to QLab or Go.dot runs. See [`start_export`].
+    pub export_running: Arc<AtomicBool>,
 }
 
 /// Where the Snapshots tab sends its exports: the show's cueing system and,
@@ -222,8 +224,75 @@ impl Default for SnapshotsTabState {
             shift_status: None,
             shift_result_rx: None,
             godot_ignore_scope: false,
+            export_running: Arc::default(),
         }
     }
+}
+
+/// The scope override chosen in the cue editor: `Ok(None)` with the box off,
+/// `Err` with the box ticked but no template to be found for it. Such a cue
+/// used to be stored without an override and recall its snapshot's whole scope.
+fn chosen_scope_override(
+    snap_state: &SnapshotsTabState,
+    mgr: &CueManager,
+) -> Result<Option<crate::model::snapshot::ScopeTemplate>, StatusMessage> {
+    if !snap_state.editing_scope_override_enabled {
+        return Ok(None);
+    }
+    snap_state
+        .editing_scope_template_id
+        .and_then(|id| {
+            // A deleted template lives on in the cue, which holds its own copy.
+            let kept = || {
+                let cue = mgr
+                    .cue_list
+                    .cues
+                    .iter()
+                    .find(|c| Some(c.id) == snap_state.selected_cue_id)?;
+                cue.scope_override.clone().filter(|scope| scope.id == id)
+            };
+            mgr.scope_templates.get(&id).cloned().or_else(kept)
+        })
+        .map(Some)
+        .ok_or_else(|| "Cue not saved: pick a scope template, or untick Scope Override".into())
+}
+
+/// Another show has been opened or created: nothing picked or typed in this
+/// tab belongs to it. With a version of the same show, whose cues have the
+/// same ids, the form would pass off the old values as edits.
+pub fn forget_show(snap_state: &mut SnapshotsTabState) {
+    snap_state.selected_cue_id = None;
+    snap_state.last_edited_cue_id = None;
+    snap_state.pending_cue_selection = None;
+    snap_state.cue_edit_dirty = false;
+    clear_cue_editor(snap_state);
+    snap_state.selected_snapshot_id = None;
+    if snap_state.scope_editor.window_open {
+        // Its Cancel would bring the old show's fades back.
+        snap_state.scope_editor.cancel();
+    }
+    snap_state.scope_editor.reset_timings();
+}
+
+/// Why the desk's state can't be captured at the moment, if it can't: a
+/// snapshot would be empty, have gaps, or hold values from before a break.
+fn capture_blocked(
+    console_state: &Arc<RwLock<ConsoleState>>,
+    engine: &Option<Arc<SnapshotEngine>>,
+) -> Option<&'static str> {
+    use crate::model::state::ConnectionHealth;
+    let engine = engine.as_ref()?;
+    if engine.is_offline() {
+        return Some("Offline mode: the app doesn't know where the desk is now");
+    }
+    // Busy for a frame: go by the rest.
+    let health = console_state.try_read().ok().map(|s| s.health);
+    if health == Some(ConnectionHealth::Connecting) || engine.has_lost_desk() {
+        return Some("The desk isn't answering");
+    }
+    engine
+        .is_reading_desk()
+        .then_some("Still reading the desk's values: a few seconds more")
 }
 
 /// Blank the cue-editor form buffers so the form is ready to compose a new cue.
@@ -280,6 +349,7 @@ fn follow_recalled_snapshot(
     let editor = &mut snap_state.scope_editor;
     if !editor.window_open && !editor.auto_preselect_modified {
         editor.load_template(&snap.scope, aux_count, group_count, matrix_count);
+        editor.set_timings_of(snap.id, false);
     }
 }
 
@@ -298,13 +368,17 @@ fn try_open_scope_editor(
     group_count: u16,
     matrix_count: u16,
 ) -> bool {
+    let mut seeded_from = None;
     let seed = match snap_state.selected_snapshot_id {
         Some(id) => {
             let Ok(mgr) = cue_manager.try_read() else {
                 return false; // contended — caller retries next frame
             };
             match mgr.get_snapshot(&id) {
-                Some(s) => s.scope.clone(),
+                Some(s) => {
+                    seeded_from = Some(id);
+                    s.scope.clone()
+                }
                 None => {
                     // Selected snapshot vanished — seed from the working scope.
                     drop(mgr);
@@ -317,6 +391,10 @@ fn try_open_scope_editor(
     snap_state
         .scope_editor
         .open(&seed, aux_count, group_count, matrix_count);
+    match seeded_from {
+        Some(id) => snap_state.scope_editor.set_timings_of(id, false),
+        None => snap_state.scope_editor.set_timings_own(),
+    }
     true
 }
 
@@ -476,6 +554,13 @@ fn draw_cue_discard_prompt(
             snap_state.cue_edit_dirty = false;
             snap_state.selected_cue_id = target;
         }
+    }
+}
+
+impl SnapshotsTabState {
+    /// Whether the Cue Editor holds edits that aren't in the cue yet.
+    pub fn has_cue_edits(&self) -> bool {
+        self.cue_edit_dirty
     }
 }
 
@@ -778,7 +863,9 @@ pub fn draw_snapshots_tab(
                             );
                             let scope_ok = !scope_required
                                 || snap_state.scope_editor.selection_count() > 0;
+                            let blocked = capture_blocked(console_state, snapshot_engine);
                             let can_capture = is_connected
+                                && blocked.is_none()
                                 && !snap_state.new_snapshot_name.is_empty()
                                 && scope_ok;
 
@@ -788,7 +875,7 @@ pub fn draw_snapshots_tab(
                                 theme::ACCENT_GREEN,
                                 110.0,
                                 can_capture,
-                                help(HelpKey::SnapshotCaptureNow),
+                                blocked.map_or_else(|| help(HelpKey::SnapshotCaptureNow), Into::into),
                             ) {
                                 capture_snapshot(
                                     snap_state,
@@ -806,8 +893,14 @@ pub fn draw_snapshots_tab(
                                 "Re-capture",
                                 theme::ACCENT_BLUE,
                                 85.0,
-                                has_selection && is_connected && !recapture_blocked,
-                                theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
+                                has_selection
+                                    && is_connected
+                                    && blocked.is_none()
+                                    && !recapture_blocked,
+                                match blocked {
+                                    Some(reason) => reason.to_string(),
+                                    None => theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
+                                },
                             ) {
                                 recapture_snapshot(snap_state, console_state, cue_manager, dirty_tracker, runtime, ui_tx);
                             }
@@ -1571,7 +1664,10 @@ pub fn draw_snapshots_tab(
 
                         // ── Add: build a new cue from the current form ──
                         if add_clicked {
-                            if let Some(num) = parsed_num {
+                            let scope_override = chosen_scope_override(snap_state, &mgr);
+                            if let Err(message) = scope_override {
+                                snap_state.status_message = Some(message);
+                            } else if let Some(num) = parsed_num {
                                 let name = if snap_state.editing_cue_name.trim().is_empty() {
                                     format!("Cue {num}")
                                 } else {
@@ -1580,13 +1676,7 @@ pub fn draw_snapshots_tab(
                                 let mut cue = Cue::new(num, name);
                                 cue.console_snapshot = parsed_row;
                                 cue.snapshot_id = snap_state.editing_local_snapshot;
-                                cue.scope_override = if snap_state.editing_scope_override_enabled {
-                                    snap_state
-                                        .editing_scope_template_id
-                                        .and_then(|id| mgr.scope_templates.get(&id).cloned())
-                                } else {
-                                    None
-                                };
+                                cue.scope_override = scope_override.unwrap_or_default();
                                 cue.triggers = snap_state
                                     .editing_triggers
                                     .iter()
@@ -1611,11 +1701,9 @@ pub fn draw_snapshots_tab(
                         if save_clicked {
                             if let Some(cue_id) = snap_state.selected_cue_id {
                                 let parsed_num = parse_finite_f32(&snap_state.editing_cue_number);
-                                let parsed_row: Option<i32> = if snap_state.editing_console_snapshot.trim().is_empty() {
-                                    None
-                                } else {
-                                    snap_state.editing_console_snapshot.trim().parse().ok()
-                                };
+                                let row_text = snap_state.editing_console_snapshot.trim();
+                                let parsed_row: Option<i32> = row_text.parse().ok();
+                                let bad_row = !row_text.is_empty() && parsed_row.is_none();
                                 // Keep the existing name when the field is
                                 // blank (None leaves cue.name untouched) so Save
                                 // can't silently un-name a cue — mirroring Add,
@@ -1625,19 +1713,21 @@ pub fn draw_snapshots_tab(
                                     if n.is_empty() { None } else { Some(n.to_string()) }
                                 };
                                 let local = snap_state.editing_local_snapshot;
-                                let scope_override = if snap_state.editing_scope_override_enabled {
-                                    snap_state.editing_scope_template_id
-                                        .and_then(|id| mgr.scope_templates.get(&id).cloned())
-                                } else {
-                                    None
-                                };
+                                let scope_override = chosen_scope_override(snap_state, &mgr);
                                 let notes = snap_state.editing_cue_notes.clone();
                                 let triggers: Vec<CueTrigger> = snap_state
                                     .editing_triggers
                                     .iter()
                                     .map(TriggerEditRow::to_trigger)
                                     .collect();
-                                if local.is_none() && parsed_row.is_none() && triggers.is_empty() {
+                                if bad_row {
+                                    snap_state.status_message = Some(
+                                        "Cue not saved: the console snapshot must be a whole number"
+                                            .into(),
+                                    );
+                                } else if let Err(message) = scope_override {
+                                    snap_state.status_message = Some(message);
+                                } else if local.is_none() && parsed_row.is_none() && triggers.is_empty() {
                                     snap_state.status_message = Some(StatusMessage::with_help(
                                         "Cue needs a Local snapshot, a Console snapshot, an external trigger, or a combination",
                                         HelpKey::CueWarnNeedsSnapshot,
@@ -1651,7 +1741,7 @@ pub fn draw_snapshots_tab(
                                             name,
                                             local,
                                             parsed_row,
-                                            scope_override,
+                                            scope_override.unwrap_or_default(),
                                             triggers,
                                             notes,
                                         );
@@ -2651,39 +2741,78 @@ fn osc_args_to_text(args: &[OscArg]) -> String {
                     format!("{s}.0")
                 }
             }
-            OscArg::Str(s) => format!("\"{s}\""),
+            OscArg::Str(s) => {
+                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            }
             OscArg::Bool(b) => b.to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Parse a space-separated args string into typed OSC args. `"quoted"` → string;
-/// `true`/`false` → bool; a bare integer (no `.`) → int; otherwise a float;
-/// anything else → string. Strings with spaces are not supported.
+/// A leading `"quoted string"` of `s`, unescaped, and what follows it. It ends
+/// at a `"` with a space or nothing after it. `\"` and `\\` are escapes; any
+/// other backslash stands for itself.
+fn split_quoted(s: &str) -> Option<(String, &str)> {
+    let mut rest = s.strip_prefix('"')?;
+    let mut text = String::new();
+    loop {
+        let c = rest.chars().next()?;
+        let after = &rest[c.len_utf8()..];
+        match c {
+            '\\' if after.starts_with(['"', '\\']) => {
+                text.push_str(&after[..1]);
+                rest = &after[1..];
+                continue;
+            }
+            '"' if after.chars().next().is_none_or(char::is_whitespace) => {
+                return Some((text, after));
+            }
+            _ => text.push(c),
+        }
+        rest = after;
+    }
+}
+
+/// Parse a space-separated args string into typed OSC args. `"quoted"` → string
+/// (see [`split_quoted`]); `true`/`false` → bool; a bare integer (no `.`) → int;
+/// otherwise a float; anything else → string.
 fn parse_osc_args(s: &str) -> Vec<OscArg> {
-    s.split_whitespace()
-        .map(|tok| {
-            if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
-                return OscArg::Str(tok[1..tok.len() - 1].to_string());
-            }
-            if tok == "true" {
-                return OscArg::Bool(true);
-            }
-            if tok == "false" {
-                return OscArg::Bool(false);
-            }
-            if !tok.contains('.') {
-                if let Ok(i) = tok.parse::<i32>() {
-                    return OscArg::Int(i);
-                }
-            }
-            if let Some(f) = parse_finite_f32(tok) {
-                return OscArg::Float(f);
-            }
-            OscArg::Str(tok.to_string())
-        })
-        .collect()
+    let mut rest = s.trim_start();
+    let mut args = Vec::new();
+    while !rest.is_empty() {
+        if let Some((text, after)) = split_quoted(rest) {
+            args.push(OscArg::Str(text));
+            rest = after.trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            args.push(parse_osc_arg(&rest[..end]));
+            rest = rest[end..].trim_start();
+        }
+    }
+    args
+}
+
+/// One token of [`parse_osc_args`].
+fn parse_osc_arg(tok: &str) -> OscArg {
+    if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
+        return OscArg::Str(tok[1..tok.len() - 1].to_string());
+    }
+    if tok == "true" {
+        return OscArg::Bool(true);
+    }
+    if tok == "false" {
+        return OscArg::Bool(false);
+    }
+    if !tok.contains('.') {
+        if let Ok(i) = tok.parse::<i32>() {
+            return OscArg::Int(i);
+        }
+    }
+    if let Some(f) = parse_finite_f32(tok) {
+        return OscArg::Float(f);
+    }
+    OscArg::Str(tok.to_string())
 }
 
 /// What the operator asked for in the External Triggers sub-section.
@@ -2857,7 +2986,9 @@ fn draw_external_triggers(
                                 )
                                 .on_hover_text(
                                     "Space-separated. Bare integers → int, decimals → float, \
-                                     true/false → bool, \"quoted\"/other → string.",
+                                     true/false → bool, \"quoted\"/other → string. \
+                                     Quote a string with spaces; type \\\" for a \
+                                     quote mark inside it.",
                                 );
                             });
                         }
@@ -3040,6 +3171,9 @@ fn capture_snapshot(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    if snap_state.scope_editor.timings_are_stored() {
+        snap_state.scope_editor.reset_timings();
+    }
     let scope = snap_state
         .scope_editor
         .to_scope_template(snap_state.new_snapshot_name.clone());
@@ -3104,13 +3238,17 @@ fn recapture_snapshot(
     // between On save and On recall (the radio is seeded from the snapshot's
     // own kind on selection, so an untouched radio keeps the kind as is).
     let kind = snap_state.pending_kind;
-    let working_scope = snap_state.scope_editor.to_scope_template(
+    let mut working_scope = snap_state.scope_editor.to_scope_template(
         cue_manager
             .try_read()
             .ok()
             .and_then(|m| m.get_snapshot(&snap_id).map(|s| s.name.clone()))
             .unwrap_or_default(),
     );
+
+    // Pre-waits and fades that are another snapshot's, or none at all, say
+    // nothing about this one: it keeps its own.
+    let keep_timings = snap_state.scope_editor.timings_are_not_for(snap_id);
 
     let st = console_state.clone();
     let cue_mgr = cue_manager.clone();
@@ -3123,15 +3261,29 @@ fn recapture_snapshot(
             let Some(existing) = mgr.snapshots.get(&snap_id) else {
                 return;
             };
+            if keep_timings {
+                working_scope.take_timings_from(&existing.scope);
+            }
             (existing.name.clone(), existing.kind)
         };
 
         // Capture the live mirror directly with the working scope (no
         // /console/resend — see `capture_snapshot`).
-        let data = {
+        let mut data = {
             let state_guard = st.read().await;
             state_guard.capture(&working_scope, kind)
         };
+        // What the app hasn't read from the desk yet keeps its stored value: a
+        // Re-capture updates a snapshot, it doesn't punch holes in it.
+        if let Some(existing) = cue_mgr.read().await.snapshots.get(&snap_id) {
+            for (addr, value) in &existing.data.values {
+                if (kind == SnapshotKind::ApplyOnRecall || working_scope.contains(addr))
+                    && !data.values.contains_key(addr)
+                {
+                    data.values.insert(addr.clone(), value.clone());
+                }
+            }
+        }
 
         // Format for the confirmation popup before `data` moves into the store.
         let params = format_captured_params(&data.values);
@@ -3155,8 +3307,14 @@ fn recapture_snapshot(
     });
 
     snap_state.status_message = Some("Re-capturing (scope + data)...".into());
-    // Timings are stored on the snapshot now — see `capture_snapshot`.
-    snap_state.scope_editor.reset_timings();
+    // The editor goes on holding this snapshot's timings, or a second
+    // Re-capture would store a scope without any. Those of another snapshot
+    // must go: they are not what was stored here.
+    if keep_timings {
+        snap_state.scope_editor.reset_timings();
+    } else {
+        snap_state.scope_editor.set_timings_of(snap_id, true);
+    }
 }
 
 /// Recall the currently-selected snapshot, optionally bypassing the scope.
@@ -3252,6 +3410,26 @@ pub fn recall_snapshot_by_id(
     });
 }
 
+/// An export to QLab or Go.dot in progress, until this is dropped.
+struct ExportGuard(Arc<AtomicBool>);
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Start an export, or `None` while another one runs. QLab builds cues
+/// through its one "selected" cue, so two exports would write into each
+/// other's; two first captures of a snapshot would make two Go.dot cues.
+fn start_export(snap_state: &mut SnapshotsTabState) -> Option<ExportGuard> {
+    if snap_state.export_running.swap(true, Ordering::SeqCst) {
+        snap_state.status_message = Some("An export is still running: wait for it to end".into());
+        return None;
+    }
+    Some(ExportGuard(snap_state.export_running.clone()))
+}
+
 /// Phase D: spawn a background task that builds the per-parameter QLab
 /// export (one network cue per stored parameter, all in a group) and fires
 /// it at the configured QLab address. Reports success/failure via
@@ -3271,12 +3449,16 @@ fn qlab_export_full_snapshot(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let pal_mgr = palette_manager.clone();
     let st = console_state.clone();
     let tx = ui_tx.clone();
 
     runtime.spawn(async move {
+        let _running = running;
         // Pull the snapshot under the cue-manager lock.
         let mgr = cue_mgr.read().await;
         let Some(snapshot) = mgr.snapshots.get(&snap_id).cloned() else {
@@ -3340,10 +3522,14 @@ fn qlab_create_trigger_cue(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let tx = ui_tx.clone();
 
     runtime.spawn(async move {
+        let _running = running;
         let mgr = cue_mgr.read().await;
         let Some(snapshot) = mgr.snapshots.get(&snap_id).cloned() else {
             return;
@@ -3403,6 +3589,7 @@ fn draw_qlab_export_buttons(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    let can_export = has_selection && !snap_state.export_running.load(Ordering::SeqCst);
     let target = format!("{}:{}", cueing.qlab_ip, cueing.qlab_port);
 
     // Kept as explicit scoped buttons (not row_action_button) because we need
@@ -3411,7 +3598,7 @@ fn draw_qlab_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "QLab trigger cue",
                     theme::ACCENT_BLUE,
@@ -3437,7 +3624,7 @@ fn draw_qlab_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "QLab export",
                     theme::ACCENT_BLUE,
@@ -3478,6 +3665,7 @@ fn draw_godot_export_buttons(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    let can_export = has_selection && !snap_state.export_running.load(Ordering::SeqCst);
     let target = format!(
         "{}:{}",
         if cueing.godot_ip.trim().is_empty() {
@@ -3492,7 +3680,7 @@ fn draw_godot_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "Go.dot recall cue",
                     theme::ACCENT_BLUE,
@@ -3522,7 +3710,7 @@ fn draw_godot_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "Go.dot console capture",
                     theme::ACCENT_BLUE,
@@ -3558,9 +3746,11 @@ enum GoDotExport {
 
 /// Spawn a capture of the selected snapshot into Go.dot: build the cue,
 /// give it the snapshot's Go.dot identifier (or a fresh one), capture it
-/// after Go.dot's standby (or update it in place), and report. On success
-/// `UiEvent::GoDotCaptured` lets the app keep the identifier on the
-/// snapshot; a refusal or silence is `UiEvent::GoDotCaptureFailed`.
+/// after Go.dot's standby (or update it in place), and report. The identifier
+/// is kept on the snapshot (an edit: the show then differs from what was
+/// saved) when the cue is in Go.dot or may be, so the next capture updates it.
+/// Reports `UiEvent::GoDotCaptured`, or `GoDotCaptureFailed` on a refusal or
+/// silence.
 #[allow(clippy::too_many_arguments)]
 fn godot_capture(
     snap_state: &mut SnapshotsTabState,
@@ -3575,6 +3765,9 @@ fn godot_capture(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let pal_mgr = palette_manager.clone();
     let st = console_state.clone();
@@ -3583,6 +3776,7 @@ fn godot_capture(
     let godot_port = cueing.godot_port;
 
     runtime.spawn(async move {
+        let _running = running;
         let Some(snapshot) = cue_mgr.read().await.snapshots.get(&snap_id).cloned() else {
             return;
         };
@@ -3616,6 +3810,18 @@ fn godot_capture(
             }
             Err(e) => Err(e),
         };
+        let may_exist = match &result {
+            Ok(_) => true,
+            Err(e) => e.cue_may_exist(),
+        };
+        if may_exist
+            && !cue_mgr
+                .write()
+                .await
+                .set_godot_cue_id(snap_id, cue.id.clone())
+        {
+            tracing::warn!(%snap_id, cue.id, "Go.dot capture: the snapshot was deleted meanwhile");
+        }
         match result {
             Ok(acks) => {
                 let (outcome, number, name) = match acks.first() {
@@ -3628,8 +3834,6 @@ fn godot_capture(
                     _ => ("created".to_string(), String::new(), cue.name.clone()),
                 };
                 let _ = tx.send(UiEvent::GoDotCaptured {
-                    snapshot_id: snap_id,
-                    cue_id: cue.id.clone(),
                     outcome,
                     number,
                     name,
@@ -3638,8 +3842,14 @@ fn godot_capture(
                 });
             }
             Err(e) => {
+                let incomplete = if may_exist {
+                    " The cue may be in Go.dot, incomplete: capture it again, which updates \
+                     that same cue."
+                } else {
+                    ""
+                };
                 let _ = tx.send(UiEvent::GoDotCaptureFailed(format!(
-                    "Go.dot {what} for '{}' failed: {e}",
+                    "Go.dot {what} for '{}' failed: {e}{incomplete}",
                     snapshot.name
                 )));
             }
@@ -3658,6 +3868,56 @@ mod tests {
     use crate::model::channel::ChannelId;
     use crate::model::parameter::ParameterPath;
 
+    #[test]
+    fn trigger_args_round_trip_through_the_editor() {
+        let s = |t: &str| OscArg::Str(t.into());
+        let args = vec![
+            s("Act 1"),
+            // What an earlier version stored for a typed "Act 1".
+            s("\"Act"),
+            s("1\""),
+            s(""),
+            s("  two  spaces\t"),
+            s("say \"hi\" now"),
+            s("C:\\dir\\"),
+            s("\\\""),
+            s("12"),
+            s("true"),
+            s("Übung 1"),
+            OscArg::Int(-3),
+            OscArg::Float(2.0),
+            OscArg::Float(1e-10),
+            OscArg::Float(f32::MAX),
+            OscArg::Bool(false),
+        ];
+        assert_eq!(parse_osc_args(&osc_args_to_text(&args)), args);
+        for a in args {
+            let one = [a];
+            assert_eq!(parse_osc_args(&osc_args_to_text(&one)), one);
+        }
+    }
+
+    #[test]
+    fn typed_trigger_args() {
+        let s = |t: &str| OscArg::Str(t.into());
+        assert_eq!(
+            parse_osc_args(r#" /cue "Act 1" 12 "Q3"  0.5 true "#),
+            [
+                s("/cue"),
+                s("Act 1"),
+                OscArg::Int(12),
+                s("Q3"),
+                OscArg::Float(0.5),
+                OscArg::Bool(true)
+            ]
+        );
+        assert_eq!(parse_osc_args(r#""say \"hi\"""#), [s("say \"hi\"")]);
+        // As before quoting took spaces: lone quote marks and backslashes.
+        assert_eq!(parse_osc_args(r#"5" "Act"#), [s("5\""), s("\"Act")]);
+        assert_eq!(parse_osc_args(r#""a"b" ""#), [s("a\"b"), s("\"")]);
+        assert_eq!(parse_osc_args(r#""C:\x\""#), [s("C:\\x\\")]);
+    }
+
     /// A snapshot whose scope is the fader of `scope_input`.
     fn snapshot(mgr: &mut CueManager, name: &str, scope_input: u16) -> Uuid {
         let scope = crate::model::snapshot::ChannelScope::new(
@@ -3673,6 +3933,120 @@ mod tests {
         let id = snap.id;
         mgr.add_snapshot(snap);
         id
+    }
+
+    // ── Exports to QLab and Go.dot ──
+
+    /// A second QLab export would send its `/cue/selected/*` messages in
+    /// between the first one's.
+    #[test]
+    fn a_second_export_waits_for_the_first() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // As when connected: an export needs the trigger listener.
+        let _listening = crate::osc::qlab_reply::global().listening();
+        let qlab = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        qlab.set_read_timeout(Some(std::time::Duration::from_millis(400)))
+            .unwrap();
+        let port = qlab.local_addr().unwrap().port();
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let id = snapshot(&mut mgr, "Verse", 1);
+        let cues = Arc::new(RwLock::new(mgr));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = SnapshotsTabState {
+            selected_snapshot_id: Some(id),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            qlab_create_trigger_cue(
+                &mut state,
+                &cues,
+                "127.0.0.1".into(),
+                port,
+                1,
+                rt.handle(),
+                &tx,
+            );
+        }
+        let refused = state.status_message.as_ref().unwrap().text.clone();
+        assert!(refused.contains("still running"), "{refused}");
+        let mut buf = [0u8; 1024];
+        let mut groups = 0;
+        while let Ok((n, _)) = qlab.recv_from(&mut buf) {
+            let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+            groups += usize::from(format!("{p:?}").contains("\"/new\""));
+        }
+        assert_eq!(groups, 1);
+
+        // Nobody answers, so the export gives up, and another one may start.
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.export_running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A capture whose answer was lost may have made its cue: the next one
+    /// must name the same cue, not draw a new identifier.
+    #[test]
+    fn a_failed_go_dot_capture_is_retried_on_the_same_cue() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let godot = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        godot
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let id = snapshot(&mut mgr, "Verse", 1);
+        let cues = Arc::new(RwLock::new(mgr));
+        let console = Arc::new(RwLock::new(ConsoleState::new(
+            crate::model::config::ConsoleConfig::default(),
+        )));
+        let palettes = Arc::new(RwLock::new(PaletteManager::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = SnapshotsTabState {
+            selected_snapshot_id: Some(id),
+            ..Default::default()
+        };
+        let cueing = CueingTarget {
+            system: CueingSystem::GoDot,
+            qlab_ip: "127.0.0.1",
+            qlab_port: 53000,
+            qlab_patch_app: 1,
+            qlab_patch_console: 2,
+            godot_ip: "127.0.0.1",
+            godot_port: godot.local_addr().unwrap().port(),
+        };
+        let mut captured_id = || {
+            state.export_running = Arc::default();
+            godot_capture(
+                &mut state,
+                &console,
+                &cues,
+                &palettes,
+                GoDotExport::Recall {
+                    ignore_scope: false,
+                },
+                &cueing,
+                rt.handle(),
+                &tx,
+            );
+            let mut buf = [0u8; 2048];
+            let (n, _) = godot.recv_from(&mut buf).unwrap();
+            let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+            let rosc::OscPacket::Message(m) = p else {
+                panic!("expected a message");
+            };
+            let failure = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(UiEvent::GoDotCaptureFailed(text)) => text,
+                other => panic!("{other:?}"),
+            };
+            assert!(failure.contains("capture it again"), "{failure}");
+            format!("{:?}", m.args[3])
+        };
+        let first = captured_id();
+        assert_eq!(captured_id(), first);
+        let kept = cues.blocking_read().snapshots[&id].godot_cue_id.clone();
+        assert!(first.contains(&kept.unwrap()));
     }
 
     // ── Leaving a cue with unsaved edits, with real input ──
@@ -4126,5 +4500,141 @@ mod tests {
         assert_eq!(out[0].1, "0.0");
         assert_eq!(out[1].1, "false");
         assert_eq!(out[2].1, "-10.0");
+    }
+
+    /// Audit ui-main-5: Re-capturing the recalled snapshot twice keeps its fade.
+    #[test]
+    fn a_second_recapture_keeps_the_fades() {
+        use crate::model::parameter::{ParameterAddress, ParameterValue, TimingCategory};
+        use crate::model::snapshot::CategoryTiming;
+
+        let mut rig = CueRig::new();
+        rig.state.select_recalled = true;
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        let id = {
+            let mut mgr = rig.cue_manager.blocking_write();
+            let id = snapshot(&mut mgr, "Verse", 1);
+            let mut scope = mgr.get_snapshot(&id).unwrap().scope.clone();
+            scope.channel_scopes[0].category_timings.insert(
+                TimingCategory::all_variants()[0],
+                CategoryTiming {
+                    fade_time_secs: 5.0,
+                    ..Default::default()
+                },
+            );
+            assert!(mgr.update_snapshot_scope(id, scope));
+            mgr.set_last_recalled(id);
+            id
+        };
+        // The tab follows the recall: selection, scope and timings.
+        rig.frame(vec![]);
+        assert_eq!(rig.state.selected_snapshot_id, Some(id));
+
+        // What the desk holds, one Re-capture, and what is stored after it.
+        let mut recapture = |db: f32| {
+            rig.console
+                .blocking_write()
+                .update(addr.clone(), ParameterValue::Float(db));
+            recapture_snapshot(
+                &mut rig.state,
+                &rig.console,
+                &rig.cue_manager,
+                &rig.dirty_tracker,
+                rig.runtime.handle(),
+                &rig.ui_tx,
+            );
+            rig._ui_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the capture confirmation");
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+            assert_eq!(rig.state.selected_snapshot_id, Some(id), "still selected");
+            let mgr = rig.cue_manager.blocking_read();
+            let snap = mgr.get_snapshot(&id).unwrap();
+            let ch = &snap.scope.channel_scopes[0];
+            assert!(ch.paths.contains(&ParameterPath::Fader), "scope kept");
+            assert_eq!(
+                snap.data.values.get(&addr),
+                Some(&ParameterValue::Float(db)),
+                "re-captured"
+            );
+            ch.category_timings
+                .values()
+                .map(|t| t.fade_time_secs)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recapture(-3.0), [5.0], "control: the first keeps the fade");
+        assert_eq!(recapture(-4.0), [5.0], "fades after the second Re-capture");
+    }
+
+    /// Pre-waits and fades stay with their snapshot: a Re-capture of another
+    /// one keeps its own, and the next new one doesn't take them along.
+    #[test]
+    fn timings_do_not_move_to_another_snapshot() {
+        use crate::model::parameter::TimingCategory;
+        use crate::model::snapshot::CategoryTiming;
+        let mut rig = CueRig::new();
+        rig.state.select_recalled = true;
+        let (a, b) = {
+            let mut mgr = rig.cue_manager.blocking_write();
+            let ids = [("A", 5.0), ("B", 7.0)].map(|(name, fade)| {
+                let id = snapshot(&mut mgr, name, 1);
+                let mut scope = mgr.get_snapshot(&id).unwrap().scope.clone();
+                scope.channel_scopes[0].category_timings.insert(
+                    TimingCategory::all_variants()[0],
+                    CategoryTiming {
+                        fade_time_secs: fade,
+                        ..Default::default()
+                    },
+                );
+                assert!(mgr.update_snapshot_scope(id, scope));
+                id
+            });
+            mgr.set_last_recalled(ids[0]);
+            (ids[0], ids[1])
+        };
+        rig.frame(vec![]);
+        let fades = |rig: &CueRig, id: &Uuid| -> Vec<f32> {
+            let mgr = rig.cue_manager.blocking_read();
+            mgr.get_snapshot(id).unwrap().scope.channel_scopes[0]
+                .category_timings
+                .values()
+                .map(|t| t.fade_time_secs)
+                .collect()
+        };
+        let store = |rig: &mut CueRig, new: Option<&str>| {
+            let act = match new {
+                Some(name) => {
+                    rig.state.new_snapshot_name = name.into();
+                    capture_snapshot
+                }
+                None => recapture_snapshot,
+            };
+            act(
+                &mut rig.state,
+                &rig.console,
+                &rig.cue_manager,
+                &rig.dirty_tracker,
+                rig.runtime.handle(),
+                &rig.ui_tx,
+            );
+            match rig._ui_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(UiEvent::SnapshotCaptureConfirm { snapshot_id, .. }) => snapshot_id,
+                other => panic!("{other:?}"),
+            }
+        };
+        store(&mut rig, None);
+        assert_eq!(fades(&rig, &a), [5.0]);
+        let new = store(&mut rig, Some("New"));
+        assert!(fades(&rig, &new).is_empty());
+
+        rig.state.selected_snapshot_id = Some(b);
+        store(&mut rig, None);
+        assert_eq!(fades(&rig, &b), [7.0]);
+        assert_eq!(fades(&rig, &a), [5.0]);
     }
 }

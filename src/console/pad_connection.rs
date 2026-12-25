@@ -43,6 +43,7 @@ use crate::osc::ipad_parse::{self, ParsedIpadMessage};
 use super::connection::DaemonState;
 use super::inbound::{self, InboundSource};
 use super::ipad_handshake::{self, HandshakeOptions};
+use super::mirror_sync::OfflineWatch;
 
 /// How long the handshake waits in each collection phase.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +57,8 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_MISSES_STALE: u8 = 3;
 const HEARTBEAT_MISSES_LOST: u8 = 6;
 /// Loop tick — drives query timeouts and the heartbeat.
+/// The heartbeat.
+const NAME_QUERY: &str = "/Console/Name/?";
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -135,13 +138,32 @@ pub async fn connect_pad_from_parts(
 ) -> Result<JoinHandle<()>, PadConnectionError> {
     set_health(&daemon, ConnectionHealth::Connecting).await;
 
-    let result = ipad_handshake::perform_handshake_with(
-        &sender,
-        &mut rx,
-        HANDSHAKE_TIMEOUT,
-        &HandshakeOptions::pad_only(),
-    )
-    .await?;
+    let answered = discover(&sender, &mut rx, &daemon).await?;
+    if answered {
+        set_health(&daemon, ConnectionHealth::Connected).await;
+    }
+
+    Ok(tokio::spawn(run_loop(
+        sender, rx, daemon, profile, cancel, osc_log, answered,
+    )))
+}
+
+/// Ask the desk for its configuration and take over what it reports. False if
+/// it said nothing: the configuration in place, perhaps from the show file,
+/// then stays as it is. The defaults used to be written over it.
+async fn discover(
+    sender: &IpadSender,
+    rx: &mut mpsc::Receiver<ReceivedOscMessage>,
+    daemon: &DaemonState,
+) -> Result<bool, PadConnectionError> {
+    // Start from what is known, so a desk that leaves some queries unanswered
+    // doesn't reset those counts to the defaults.
+    let options = HandshakeOptions {
+        starting_config: daemon.state.read().await.config.clone(),
+        ..HandshakeOptions::pad_only()
+    };
+    let result =
+        ipad_handshake::perform_handshake_with(sender, rx, HANDSHAKE_TIMEOUT, &options).await?;
 
     // A handshake returns Ok even against a desk that never answers, so the
     // reply count is the only real evidence of reachability.
@@ -151,26 +173,19 @@ pub async fn connect_pad_from_parts(
              External Control enabled, may be pointed at a different port, or may \
              need its Pad command set loaded"
         );
-    } else {
-        info!(
-            name = %result.config.console_name,
-            replies = result.responses_seen,
-            inputs = result.config.input_channel_count,
-            "Pad handshake complete"
-        );
+        return Ok(false);
     }
-
-    apply_discovered_config(&daemon, &result.config).await;
+    info!(
+        name = %result.config.console_name,
+        replies = result.responses_seen,
+        inputs = result.config.input_channel_count,
+        "Pad handshake complete"
+    );
+    apply_discovered_config(daemon, &result.config).await;
     if let Some(n) = result.current_snapshot {
         daemon.state.write().await.current_console_snapshot = Some(n);
     }
-    if result.responses_seen > 0 {
-        set_health(&daemon, ConnectionHealth::Connected).await;
-    }
-
-    Ok(tokio::spawn(run_loop(
-        sender, rx, daemon, profile, cancel, osc_log,
-    )))
+    Ok(true)
 }
 
 /// Copy the counts and identity the handshake discovered into the live config
@@ -282,11 +297,37 @@ async fn run_loop(
     profile: Arc<ConsoleProfile>,
     cancel: CancellationToken,
     osc_log: Option<OscLog>,
+    answered: bool,
 ) {
     let wire = crate::model::family::PadWire::new(profile.primary_surface(), profile.pad_quirks);
 
-    let mut queue = start_enumeration(&daemon, &profile).await;
+    // A desk that never answered the handshake is asked nothing more than the
+    // heartbeat; everything else waits for its first sign of life.
+    let mut queue = Vec::new();
+    if answered {
+        queue = start_enumeration(&daemon, &profile).await;
+        daemon.mirror_sync().set_unsettled(false);
+    } else {
+        daemon.mirror_sync().set_unsettled(true);
+    }
     let mut total = queue.len();
+    let mut sweeping = answered;
+    // The mirror may have fallen behind: the desk was silent long enough to
+    // have been restarted, or never answered at all.
+    let mut behind = !answered;
+    let mut resync = false;
+    // The desk sends, but left the whole configuration unanswered when last
+    // asked. Asking again after every silence would get nothing but the
+    // messages lost meanwhile.
+    let mut answers_nothing = false;
+    // Whether the desk was heard before it was decided to read it again.
+    let mut heard = false;
+    // The last query this desk answered, so known to be one it answers.
+    let mut answered_query: Option<String> = None;
+    // The sweep is paused while the desk is asked whether it is still there.
+    let mut probing = false;
+    let mut offline = OfflineWatch::default();
+    offline.back_online(&daemon.offline_mode);
     let mut in_flight: Option<InFlight> = None;
     let mut skipped = 0usize;
     let mut last_heartbeat = Instant::now();
@@ -297,9 +338,47 @@ async fn run_loop(
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
     // Kick off the first query.
-    send_next_query(&sender, &mut queue, &mut in_flight, &wire).await;
+    send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
 
     loop {
+        if std::mem::take(&mut resync) {
+            info!("Pad: reading the desk's configuration and values again");
+            behind = false;
+            probing = false;
+            in_flight = None;
+            skipped = 0;
+            // Until the sweep knows what it will ask for, nothing counts.
+            daemon.mirror_sync().set_unsettled(true);
+            // The handshake reads the messages itself, and drops parameter
+            // values. The sweep after it asks for every one of them.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                result = discover(&sender, &mut rx, &daemon) => {
+                    let configured = result.unwrap_or_else(|e| {
+                        warn!("Pad: could not ask for the configuration: {e}");
+                        false
+                    });
+                    if configured || heard {
+                        // Heard without an answer: the desk is there, and the
+                        // configuration in place is the best there is.
+                        answers_nothing = !configured;
+                        queue = start_enumeration(&daemon, &profile).await;
+                        total = queue.len();
+                        sweeping = true;
+                        daemon.mirror_sync().set_unsettled(false);
+                        send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
+                    } else {
+                        // Not there. Wait for its first sign of life.
+                        behind = true;
+                        queue.clear();
+                    }
+                }
+            }
+            misses = 0;
+            heartbeat_outstanding = false;
+            last_inbound = Instant::now();
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -315,9 +394,12 @@ async fn run_loop(
                     daemon.recall_progress.finish();
                     break;
                 };
+                let back_online = offline.back_online(&daemon.offline_mode);
                 if daemon.offline_mode.load(Ordering::Relaxed) {
                     continue;
                 }
+                resync = back_online || behind;
+                heard = resync;
                 // Any inbound traffic proves the link is alive.
                 misses = 0;
                 heartbeat_outstanding = false;
@@ -325,23 +407,58 @@ async fn run_loop(
                 set_health(&daemon, ConnectionHealth::Connected).await;
 
                 let handled = handle_message(&msg, &daemon, &wire, &osc_log, in_flight.as_ref()).await;
+                if resync {
+                    // Everything is about to be asked for again.
+                    continue;
+                }
+                if handled.configured && std::mem::take(&mut answers_nothing) {
+                    // It does answer, only not when it was last asked.
+                    resync = true;
+                    heard = true;
+                    continue;
+                }
+                if handled.answered
+                    && let Some(f) = &in_flight
+                {
+                    answered_query = Some(f.path.clone());
+                }
                 if handled.resync {
+                    // Another session: the desk may push its values unasked.
+                    crate::console::snapshot_engine::arm_console_load(
+                        &daemon.console_load_suppression,
+                    );
                     // The desk changed session, or reported channel counts
                     // the sweep wasn't built for (a handshake that ended
                     // early): enumerate again from the top (audit M12).
                     info!("Pad: console configuration changed — enumerating again");
                     queue = start_enumeration(&daemon, &profile).await;
                     total = queue.len();
+                    sweeping = true;
                     skipped = 0;
+                    probing = false;
                     in_flight = None;
-                    send_next_query(&sender, &mut queue, &mut in_flight, &wire).await;
+                    send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
                 } else if handled.answered {
                     in_flight = None;
                     daemon.recall_progress.bump();
-                    send_next_query(&sender, &mut queue, &mut in_flight, &wire).await;
+                    send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
+                } else if std::mem::take(&mut probing) {
+                    send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
                 }
             }
             _ = ticker.tick() => {
+                if offline.back_online(&daemon.offline_mode) {
+                    set_health(&daemon, ConnectionHealth::Connecting).await;
+                    resync = true;
+                    heard = false;
+                    continue;
+                }
+                if daemon.offline_mode.load(Ordering::Relaxed) {
+                    daemon.mirror_sync().set_unsettled(true);
+                    // Nothing goes out: the sweep would skip every query it
+                    // has, and the heartbeat would call the desk Lost.
+                    continue;
+                }
                 // Enumeration: retry or skip whatever is stuck.
                 if let Some(f) = &mut in_flight
                     && f.sent_at.elapsed() >= QUERY_TIMEOUT
@@ -349,9 +466,24 @@ async fn run_loop(
                     if f.attempts >= QUERY_RETRIES {
                         debug!(path = %f.path, "Pad enumeration: no reply, skipping");
                         skipped += 1;
+                        daemon.mirror_sync().give_up(&f.address);
                         in_flight = None;
                         daemon.recall_progress.bump();
-                        send_next_query(&sender, &mut queue, &mut in_flight, &wire).await;
+                        if last_inbound.elapsed() >= HEARTBEAT_INTERVAL && !queue.is_empty() {
+                            // Values this desk doesn't have, or no desk? The
+                            // rest of the sweep waits for the answer.
+                            last_heartbeat = Instant::now();
+                            if answers_nothing && answered_query.is_none() {
+                                info!("Pad enumeration: this desk answers no queries — giving up");
+                                queue.clear();
+                            } else {
+                                probing = true;
+                                let query = answered_query.as_deref().unwrap_or(NAME_QUERY);
+                                let _ = sender.send(query, vec![]).await;
+                            }
+                        } else {
+                            send_next_query(&sender, &daemon, &mut queue, &mut in_flight, &wire).await;
+                        }
                     } else {
                         f.attempts += 1;
                         f.sent_at = Instant::now();
@@ -365,38 +497,68 @@ async fn run_loop(
                     // arrives while another is unanswered, so silence counts
                     // instead: a dead desk used to show Connected for the
                     // whole sweep (audit M12).
+                    if probing && last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+                        last_heartbeat = Instant::now();
+                        let query = answered_query.as_deref().unwrap_or(NAME_QUERY);
+                        let _ = sender.send(query, vec![]).await;
+                    }
                     let beats = silent_beats(last_inbound.elapsed());
                     if beats >= HEARTBEAT_MISSES_LOST {
+                        fell_behind(&mut behind, answers_nothing, &daemon);
                         set_health(&daemon, ConnectionHealth::Lost).await;
                     } else if beats >= HEARTBEAT_MISSES_STALE {
                         set_health(&daemon, ConnectionHealth::Stale).await;
                     }
                 } else {
                     // Enumeration finished — settle into the heartbeat.
-                    if daemon.recall_progress.is_active()
-                        && daemon.recall_progress.kind() == RecallKind::Dump
-                    {
+                    if std::mem::take(&mut sweeping) {
                         info!(total, skipped, "Pad enumeration: complete");
-                        daemon.recall_progress.finish();
+                        // Whatever is left could not be asked for at all.
+                        daemon.mirror_sync().give_up_all();
+                        crate::console::snapshot_engine::note_desk_changed(
+                            &daemon.console_load_suppression,
+                        );
+                        // A recall may have taken the progress line over.
+                        if daemon.recall_progress.is_active()
+                            && daemon.recall_progress.kind() == RecallKind::Dump
+                        {
+                            daemon.recall_progress.finish();
+                        }
                     }
                     if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                         last_heartbeat = Instant::now();
                         if heartbeat_outstanding {
                             misses = count_missed_beat(misses, last_inbound.elapsed());
                             if misses >= HEARTBEAT_MISSES_LOST {
+                                fell_behind(&mut behind, answers_nothing, &daemon);
                                 set_health(&daemon, ConnectionHealth::Lost).await;
                             } else if misses >= HEARTBEAT_MISSES_STALE {
                                 set_health(&daemon, ConnectionHealth::Stale).await;
                             }
                         }
+                        // Not every desk may answer the usual query: after a
+                        // miss, ask one that this desk has answered before.
+                        let query = answered_query
+                            .as_deref()
+                            .filter(|_| heartbeat_outstanding)
+                            .unwrap_or(NAME_QUERY);
+                        let _ = sender.send(query, vec![]).await;
                         heartbeat_outstanding = true;
-                        let _ = sender.send("/Console/Name/?", vec![]).await;
                     }
                 }
             }
         }
     }
     info!("Pad connection loop ended");
+}
+
+/// The desk was silent long enough to have been restarted. Read it again when
+/// it is back, unless it is known not to answer.
+fn fell_behind(behind: &mut bool, answers_nothing: bool, daemon: &DaemonState) {
+    if !answers_nothing {
+        *behind = true;
+        daemon.mirror_sync().set_unsettled(true);
+    }
 }
 
 /// Whole heartbeat intervals the desk has been silent for.
@@ -423,7 +585,12 @@ async fn start_enumeration(
     let config = daemon.state.read().await.config.clone();
     let mut queue = build_enumeration_queue(&config, profile);
     queue.reverse();
+    // None is asked for yet, so whatever arrives for them before is a move;
+    // only from where isn't known.
+    daemon.mirror_sync().give_up_all();
+    daemon.mirror_sync().doubt(queue.iter().cloned());
     info!(total = queue.len(), "Pad enumeration: starting");
+    crate::console::snapshot_engine::note_desk_changed(&daemon.console_load_suppression);
     daemon.recall_progress.begin(RecallKind::Dump, queue.len());
     queue
 }
@@ -452,11 +619,14 @@ struct Handled {
     answered: bool,
     /// It changed the session or the channel counts: enumerate again.
     resync: bool,
+    /// It was the desk reporting its configuration.
+    configured: bool,
 }
 
 /// Send the next queued query, if any.
 async fn send_next_query(
     sender: &IpadSender,
+    daemon: &DaemonState,
     queue: &mut Vec<ParameterAddress>,
     in_flight: &mut Option<InFlight>,
     wire: &crate::model::family::PadWire,
@@ -466,6 +636,7 @@ async fn send_next_query(
         else {
             continue;
         };
+        daemon.mirror_sync().await_value(&address);
         let _ = sender.send(&path, vec![]).await;
         *in_flight = Some(InFlight {
             address,
@@ -500,7 +671,7 @@ async fn handle_message(
             inbound::apply_inbound_parameter(daemon, &addr, &value, InboundSource::Pad).await;
             Handled {
                 answered,
-                resync: false,
+                ..Handled::default()
             }
         }
         ParsedIpadMessage::SnapshotInfo { current } => {
@@ -510,6 +681,11 @@ async fn handle_message(
                 s.current_console_snapshot = Some(current);
                 p
             };
+            if prev != Some(current) {
+                crate::console::snapshot_engine::note_desk_changed(
+                    &daemon.console_load_suppression,
+                );
+            }
             if prev != Some(current)
                 && let Some(tx) = &daemon.console_snapshot_tx
             {
@@ -526,6 +702,7 @@ async fn handle_message(
             Handled {
                 answered: false,
                 resync: enumeration_shape(&s.config) != before,
+                configured: true,
             }
         }
         _ => Handled::default(),
@@ -690,6 +867,8 @@ mod tests {
         watch_pacing: bool,
         /// Clear to make the desk stop answering enumeration queries.
         answer_queries: Arc<AtomicBool>,
+        /// Clear to switch the desk off: it hears and says nothing.
+        powered: Arc<AtomicBool>,
     }
 
     impl Default for DeskScript {
@@ -700,6 +879,7 @@ mod tests {
                 answer_heartbeat: Arc::new(AtomicBool::new(true)),
                 watch_pacing: false,
                 answer_queries: Arc::new(AtomicBool::new(true)),
+                powered: Arc::new(AtomicBool::new(true)),
             }
         }
     }
@@ -780,6 +960,9 @@ mod tests {
             let Some((path, args)) = decode_osc(&data) else {
                 continue;
             };
+            if !script.powered.load(Ordering::Relaxed) {
+                continue;
+            }
             {
                 let mut log = log.lock().unwrap();
                 log.app_addr = Some(app);
@@ -1175,14 +1358,12 @@ mod tests {
         // machine cannot flake them, with the timeouts as the upper bound.
         let answering = Arc::new(AtomicBool::new(true));
         let h = connect_to_scripted_desk(DeskScript {
-            answer_heartbeat: answering.clone(),
+            powered: answering.clone(),
             ..DeskScript::default()
         })
         .await;
-        // The desk falls silent the moment enumeration hands over to the
-        // heartbeat: nothing but `/Console/Name/?` is sent after that.
-        answering.store(false, Ordering::Relaxed);
         await_enumeration(&h.daemon, Duration::from_secs(30)).await;
+        answering.store(false, Ordering::Relaxed);
         assert_eq!(h.state.read().await.health, ConnectionHealth::Connected);
 
         let stale_after =
@@ -1200,7 +1381,10 @@ mod tests {
              {HEARTBEAT_MISSES_LOST}-miss threshold allows"
         );
 
-        // The desk answers again: the next beat brings the link straight back.
+        // The desk answers again: the next beat brings the link straight
+        // back, and its values are read again, as it may have been restarted.
+        const PROBE: &str = "/Input_Channels/1/fader/?";
+        assert_eq!(desk_saw(&h.desk.log, PROBE).len(), 1);
         answering.store(true, Ordering::Relaxed);
         await_health(
             &h.state,
@@ -1208,6 +1392,180 @@ mod tests {
             Duration::from_secs(15),
         )
         .await;
+        await_desk(&h.desk, "a second sweep", Duration::from_secs(30), |log| {
+            log.received.iter().filter(|(p, _)| p == PROBE).count() == 2
+        })
+        .await;
+    }
+
+    /// Queries this desk never answers, enough of them to outlast the time a
+    /// silent desk is called Lost. The sweep must get past them, once.
+    #[tokio::test]
+    async fn a_long_run_of_unanswered_queries_does_not_restart_the_sweep() {
+        let profile = ConsoleProfile::for_family(ConsoleFamily::Quantum);
+        let wire =
+            crate::model::family::PadWire::new(profile.primary_surface(), profile.pad_quirks);
+        let config = ConsoleConfig {
+            input_channel_count: SCRIPT_INPUTS,
+            aux_output_count: 0,
+            ..quantum_config()
+        };
+        let paths: Vec<String> = build_enumeration_queue(&config, &profile)
+            .iter()
+            .filter_map(|a| ipad_encode::encode_pad_query(&a.channel, &a.parameter, &wire))
+            .collect();
+        // About 15 s of silence at three tries each. The usual heartbeat is
+        // not one of the queries it answers either.
+        let mut silent = paths[20..40].to_vec();
+        silent.push(NAME_QUERY.into());
+        let last = paths.last().unwrap().clone();
+        let h = connect_to_scripted_desk(DeskScript {
+            silent,
+            ..DeskScript::default()
+        })
+        .await;
+        await_enumeration(&h.daemon, Duration::from_secs(50)).await;
+        assert_eq!(desk_saw(&h.desk.log, &paths[0]).len(), 1, "one sweep");
+        assert_eq!(desk_saw(&h.desk.log, &last).len(), 1, "to its end");
+        assert_eq!(h.state.read().await.health, ConnectionHealth::Connected);
+        assert!(!h.daemon.mirror_sync().is_unsettled());
+    }
+
+    /// A move of a control the sweep has not come to yet is the operator's.
+    #[tokio::test]
+    async fn a_switch_pressed_during_the_sweep_is_ganged() {
+        let (desk, sender, rx) = scripted_desk(DeskScript {
+            reply_delay: Duration::from_millis(40),
+            ..DeskScript::default()
+        })
+        .await;
+        let state = quantum_state();
+        let profile = Arc::new(ConsoleProfile::for_family(ConsoleFamily::Quantum));
+        let daemon = pad_daemon_with_input_gang(&sender, profile.clone(), state.clone()).await;
+        let pan = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Pan,
+        };
+        let _connection = connect_pad_from_parts(
+            sender,
+            rx,
+            daemon.clone(),
+            profile,
+            desk.cancel.clone(),
+            None,
+        )
+        .await
+        .expect("handshake against the scripted desk");
+        assert_eq!(state.read().await.get(&pan(1)), None, "not swept yet");
+        let app = desk.log.lock().unwrap().app_addr.unwrap();
+        send_from_desk(
+            &desk.sock,
+            app,
+            "/Input_Channels/1/Panner/pan",
+            vec![OscType::Float(0.25)],
+        )
+        .await;
+        await_desk(&desk, "the ganged pan", Duration::from_secs(5), |log| {
+            log.received
+                .iter()
+                .any(|(p, args)| p == "/Input_Channels/2/Panner/pan" && !args.is_empty())
+        })
+        .await;
+    }
+
+    /// Going back Online reads the desk again, and the answers move nothing.
+    #[tokio::test]
+    async fn the_end_of_offline_mode_sweeps_again_without_ganging() {
+        let (desk, sender, rx) = scripted_desk(DeskScript::default()).await;
+        let state = quantum_state();
+        let profile = Arc::new(ConsoleProfile::for_family(ConsoleFamily::Quantum));
+        let daemon = pad_daemon_with_input_gang(&sender, profile.clone(), state.clone()).await;
+        let _connection = connect_pad_from_parts(
+            sender,
+            rx,
+            daemon.clone(),
+            profile,
+            desk.cancel.clone(),
+            None,
+        )
+        .await
+        .expect("handshake against the scripted desk");
+        await_enumeration(&daemon, Duration::from_secs(30)).await;
+
+        daemon.offline_mode.store(true, Ordering::Relaxed);
+        time::sleep(Duration::from_millis(300)).await;
+        // What the app holds is no longer where the desk is.
+        state
+            .write()
+            .await
+            .update(input_fader(1), ParameterValue::Float(-40.0));
+        daemon.offline_mode.store(false, Ordering::Relaxed);
+        settle("the second sweep to start", Duration::from_secs(15), || {
+            daemon.recall_progress.is_active()
+        })
+        .await;
+        await_enumeration(&daemon, Duration::from_secs(30)).await;
+
+        assert_eq!(
+            state.read().await.get(&input_fader(1)),
+            Some(&ParameterValue::Float(SCRIPT_FLOAT))
+        );
+        let writes: Vec<_> = desk
+            .log
+            .lock()
+            .unwrap()
+            .received
+            .iter()
+            .filter(|(path, args)| path.starts_with("/Input_Channels/") && !args.is_empty())
+            .cloned()
+            .collect();
+        assert_eq!(writes, vec![], "neither sweep may write to the desk");
+    }
+
+    /// A desk switched on after the app connected: the configuration from the
+    /// show file stays until the desk gives its own.
+    #[tokio::test]
+    async fn a_desk_switched_on_late_is_read_then() {
+        let powered = Arc::new(AtomicBool::new(false));
+        let (desk, sender, rx) = scripted_desk(DeskScript {
+            powered: powered.clone(),
+            ..DeskScript::default()
+        })
+        .await;
+        let state = quantum_state();
+        {
+            let config = &mut state.write().await.config;
+            config.input_channel_count = 5;
+            config.console_name = "From the show".into();
+        }
+        let daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+        let _connection = connect_pad_from_parts(
+            sender,
+            rx,
+            daemon.clone(),
+            Arc::new(ConsoleProfile::for_family(ConsoleFamily::Quantum)),
+            desk.cancel.clone(),
+            None,
+        )
+        .await
+        .expect("a silent desk is not an error");
+        {
+            let config = &state.read().await.config;
+            assert_eq!(config.input_channel_count, 5);
+            assert_eq!(config.console_name, "From the show");
+        }
+
+        powered.store(true, Ordering::Relaxed);
+        settle("the sweep to start", Duration::from_secs(20), || {
+            daemon.recall_progress.is_active()
+        })
+        .await;
+        await_enumeration(&daemon, Duration::from_secs(30)).await;
+        let state = state.read().await;
+        assert_eq!(state.config.input_channel_count, SCRIPT_INPUTS);
+        assert!(state.get(&input_fader(2)).is_some());
+        assert_eq!(state.health, ConnectionHealth::Connected);
     }
 
     /// Audit M12: a desk that dies mid-sweep goes Stale while the sweep is
@@ -1315,7 +1673,7 @@ mod tests {
             dirty_tracker,
             offline_mode: Arc::new(AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,

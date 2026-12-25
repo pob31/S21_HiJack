@@ -33,12 +33,17 @@ object MonitorProtocol {
         data class NameInput(val input: Int, val name: String) : Inbound
         /** `/monitor/state/name/aux/{aux}`. */
         data class NameAux(val aux: Int, val name: String) : Inbound
+        /** `/monitor/state/auxes` `i…`: the profile's auxes, in its order. */
+        data class Auxes(val auxes: List<Int>) : Inbound
+        /** `/monitor/state/inputs` `i…`: the profile's inputs, in its order. */
+        data class Inputs(val inputs: List<Int>) : Inbound
         /** `/monitor/discovered` `s i` — console name + daemon port. */
         data class Discovered(val console: String, val port: Int) : Inbound
         /** `/monitor/error` `s s` — e.g. `unknown_client` + the name sent. */
         data class Error(val kind: String, val name: String) : Inbound
-        /** `/status/console` `i` — the reply to [PING]. */
-        data object Pong : Inbound
+        /** `/status/console` `i` — the reply to [PING]: whether the daemon
+         *  reaches the desk. */
+        data class Pong(val desk: Boolean) : Inbound
     }
 
     fun parse(msg: OscMessage): Inbound? {
@@ -54,7 +59,9 @@ object MonitorProtocol {
             val kind = (a.getOrNull(0) as? OscString)?.value ?: return null
             return Inbound.Error(kind, (a.getOrNull(1) as? OscString)?.value.orEmpty())
         }
-        if (msg.address == PING) return Inbound.Pong
+        if (msg.address == PING) {
+            return Inbound.Pong(desk = a.getOrNull(0)?.let { asBool(it) } ?: true)
+        }
         if (p.size < 4 || p[1] != "monitor" || p[2] != "state") return null
 
         return when (p[3]) {
@@ -74,6 +81,8 @@ object MonitorProtocol {
                 if (a.size < 2) return null
                 Inbound.AuxStrip(aux, asFloat(a[0]), asBool(a[1]))
             }
+            "auxes" -> Inbound.Auxes(a.mapNotNull { (it as? OscInt)?.value })
+            "inputs" -> Inbound.Inputs(a.mapNotNull { (it as? OscInt)?.value })
             "name" -> {
                 val kind = p.getOrNull(4) ?: return null
                 val ch = p.getOrNull(5)?.toIntOrNull() ?: return null

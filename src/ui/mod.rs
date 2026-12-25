@@ -4,6 +4,7 @@ pub mod channel_tile;
 pub mod cue_list_popup;
 pub mod cue_transport;
 pub mod fake_fullscreen;
+pub mod file_dialog;
 pub mod fonts;
 pub mod gang_member_picker;
 pub mod gangs_tab;
@@ -76,33 +77,70 @@ pub struct PendingEngines {
 /// whichever path the Setup tab had at the time. There is one show per
 /// process, so this is process-wide.
 pub mod show_switch {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     static PENDING: AtomicUsize = AtomicUsize::new(0);
     static EPOCH: AtomicU64 = AtomicU64::new(0);
+    static REPLACING: AtomicUsize = AtomicUsize::new(0);
+    static APPLIED: AtomicU64 = AtomicU64::new(0);
 
     /// One Open or New, pending until this is dropped. The task hands it
     /// back to the UI in [`UiEvent::ShowSwitchDone`](super::UiEvent), after
     /// its result, so it lasts until the UI has applied that result too.
     #[derive(Debug)]
-    pub struct ShowSwitch(());
+    pub struct ShowSwitch {
+        replacing: AtomicBool,
+    }
 
     /// Start a switch. Call on the UI thread, before spawning its task.
     pub fn begin() -> ShowSwitch {
         EPOCH.fetch_add(1, Ordering::SeqCst);
         PENDING.fetch_add(1, Ordering::SeqCst);
-        ShowSwitch(())
+        ShowSwitch {
+            replacing: AtomicBool::new(false),
+        }
+    }
+
+    impl ShowSwitch {
+        /// The file has been read, and the show in memory is about to be
+        /// replaced. Until here it can still be saved, which matters when an
+        /// Open hangs on a dead network share.
+        pub fn replacing_show(&self) {
+            if !self.replacing.swap(true, Ordering::SeqCst) {
+                REPLACING.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     impl Drop for ShowSwitch {
         fn drop(&mut self) {
             PENDING.fetch_sub(1, Ordering::SeqCst);
+            if self.replacing.load(Ordering::SeqCst) {
+                REPLACING.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 
     /// True while any Open or New is under way.
     pub fn in_progress() -> bool {
         PENDING.load(Ordering::SeqCst) > 0
+    }
+
+    /// True while the show in memory may be part one show, part another, or not
+    /// belong to the path the UI has for it.
+    pub fn replacing() -> bool {
+        REPLACING.load(Ordering::SeqCst) > 0
+    }
+
+    /// The UI has gone over to another show. An Open that fails never gets here.
+    pub fn applied() {
+        APPLIED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Changes each time the UI goes over to another show: a save that sees it
+    /// change was of the show before.
+    pub fn current_show() -> u64 {
+        APPLIED.load(Ordering::SeqCst)
     }
 
     /// Changes each time a switch starts: an autosave that sees it change
@@ -141,6 +179,12 @@ pub enum UiEvent {
     /// connection has been cancelled since (audit M1/M2).
     ConnectionEstablished {
         token: tokio_util::sync::CancellationToken,
+    },
+    /// What a connection's own tasks report (its iPad link, its servers),
+    /// ignored in the same way.
+    OfConnection {
+        token: tokio_util::sync::CancellationToken,
+        event: Box<UiEvent>,
     },
     /// As `ConnectionEstablished`, ignored once its connection is cancelled.
     ConnectionFailed {
@@ -233,17 +277,29 @@ pub enum UiEvent {
         from: String,
         save_path: String,
         conn: Option<Box<crate::persistence::show_file::ConnectionSettings>>,
+        /// The console family the show was saved for.
+        family: crate::model::family::ConsoleFamily,
         recall: crate::model::recall_scope::ConsoleRecallConfig,
         parameter_safe: crate::model::parameter_safe::ParameterSafe,
         cue_list_window: Option<crate::persistence::show_file::WindowPlacement>,
     },
     /// A save finished. `fingerprint` is the edit fingerprint of what was
     /// written, which becomes the "no unsaved changes" baseline.
+    /// `show` is [`show_switch::current_show`] as it was when the save started.
     ShowFileSaved {
         path: String,
         fingerprint: u64,
+        show: u64,
     },
     ShowFileError(String),
+    /// A file dialog was answered; `path` is `None` if it was cancelled.
+    FileDialogDone {
+        purpose: file_dialog::Purpose,
+        path: Option<std::path::PathBuf>,
+    },
+    /// Offline mode kept a cue trigger from going out or coming in; the
+    /// sentence says which, for the banner.
+    OfflineHeldBack(String),
     /// Setup → Session report… finished: the written path, or the error.
     SessionReportDone(Result<String, String>),
     /// New finished clearing the show, so the UI can take a fresh
@@ -272,6 +328,13 @@ pub enum UiEvent {
     },
     IpadConnected,
     IpadConnectionFailed(String),
+    /// Mode 2: the console's iPad port doesn't answer. `lost`: it did before.
+    IpadSilent {
+        lost: bool,
+    },
+    /// GO, Prev or a cue's own Fire was asked for with no engine to carry it
+    /// out: no connection, or one still being set up.
+    CueNotFired,
     FadeProgress {
         cue_number: f32,
         progress: f32,
@@ -294,11 +357,8 @@ pub enum UiEvent {
     /// `/godot/described` answers, or why it failed. Shown as the Setup
     /// status line.
     GoDotNotice(crate::console::godot_link::GoDotNotice),
-    /// A snapshot's cue was made or updated in Go.dot: the app keeps its
-    /// identifier on the snapshot, so the next capture updates the same cue.
+    /// A snapshot's cue was made or updated in Go.dot.
     GoDotCaptured {
-        snapshot_id: uuid::Uuid,
-        cue_id: String,
         /// `created` or `updated`.
         outcome: String,
         /// The cue's number and name in Go.dot, as they now stand.
@@ -331,7 +391,7 @@ pub enum UiEvent {
     MacroConnect,
     /// Macro step requested a disconnect. **Note:** this tears down
     /// the connection running the macro — subsequent steps in the
-    /// same macro will not execute.
+    /// same macro will not execute, except a Connect.
     MacroDisconnect,
     /// Macro step requested a direct snapshot recall (bypasses cue
     /// list).
@@ -397,6 +457,10 @@ pub enum UiEvent {
         port: u8,
         input: String,
         output: Option<String>,
+    },
+    /// A port slot's feedback output came up after its input.
+    SidecarOutputConnected {
+        port: u8,
     },
     /// A sidecar port slot dropped (unplugged or operator disconnect).
     SidecarMidiDisconnected {

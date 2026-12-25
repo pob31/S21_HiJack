@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::console::mirror_sync::MirrorSync;
 use crate::model::family::{ConsoleProfile, ConsoleSurface, PadWire};
 use crate::model::parameter::{ParameterAddress, ParameterValue};
 use crate::osc::client::OscSender;
@@ -40,11 +41,17 @@ const SENT_LOG_TOLERANCE: f32 = 0.01;
 #[derive(Clone, Default)]
 pub struct SentLog {
     inner: Arc<std::sync::Mutex<SentLogInner>>,
+    /// Told of every send: the mirror takes over what was sent, so a value
+    /// that was in doubt is known again.
+    mirror_sync: MirrorSync,
 }
 
 #[derive(Default)]
 struct SentLogInner {
-    map: HashMap<ParameterAddress, (ParameterValue, Instant)>,
+    /// Every value sent within the window, not only the last: while a fade
+    /// runs, or right after one control took over from another, the echo of an
+    /// earlier value is still on its way.
+    map: HashMap<ParameterAddress, Vec<(ParameterValue, Instant)>>,
     /// When the map was last swept. Sweeping is rate-limited rather than run
     /// per send — see [`SentLog::note_sent`].
     last_prune: Option<Instant>,
@@ -53,6 +60,11 @@ struct SentLogInner {
 impl SentLog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The connection's record of which mirrored values can be trusted.
+    pub fn mirror_sync(&self) -> &MirrorSync {
+        &self.mirror_sync
     }
 
     /// Record a successful send.
@@ -65,18 +77,24 @@ impl SentLog {
     /// quadratic work: measurably ~250 ms of added CPU, worse on the ARM
     /// single-board targets headless mode is built for.
     pub fn note_sent(&self, addr: &ParameterAddress, value: &ParameterValue) {
+        self.mirror_sync.settle(addr);
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         let due = inner
             .last_prune
             .is_none_or(|at| now.duration_since(at) >= SENT_LOG_WINDOW);
         if due {
-            inner
-                .map
-                .retain(|_, (_, at)| now.duration_since(*at) < SENT_LOG_WINDOW);
+            inner.map.retain(|_, sent| {
+                sent.retain(|(_, at)| now.duration_since(*at) < SENT_LOG_WINDOW);
+                !sent.is_empty()
+            });
             inner.last_prune = Some(now);
         }
-        inner.map.insert(addr.clone(), (value.clone(), now));
+        inner
+            .map
+            .entry(addr.clone())
+            .or_default()
+            .push((value.clone(), now));
     }
 
     /// True if `value` matches a recently-sent value for `addr` — i.e. this
@@ -85,13 +103,19 @@ impl SentLog {
     /// observed more than once (e.g. Mode 3 sees both proxy directions).
     pub fn is_echo(&self, addr: &ParameterAddress, value: &ParameterValue) -> bool {
         let now = Instant::now();
-        let inner = self.inner.lock().unwrap();
-        match inner.map.get(addr) {
-            Some((sent, at)) if now.duration_since(*at) < SENT_LOG_WINDOW => {
-                values_match(sent, value)
-            }
-            _ => false,
-        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(sent) = inner.map.get_mut(addr) else {
+            return false;
+        };
+        let Some(k) = sent.iter().rposition(|(sent, at)| {
+            now.duration_since(*at) < SENT_LOG_WINDOW && values_match(sent, value)
+        }) else {
+            return false;
+        };
+        // The desk echoes in order: the echoes of anything older are past, and
+        // the operator may go back to one of those values.
+        sent.drain(..k);
+        true
     }
 
     /// Number of retained entries. Test-only visibility into the sweep.
@@ -130,6 +154,9 @@ pub enum SendOutcome {
     /// these at the edge; this is the backstop for any that slip past
     /// (audit H3).
     NonFinite,
+    /// Offline mode is on, so nothing left the app. Not a success: engines
+    /// write what they sent into the mirror, and the desk never got this.
+    Offline,
 }
 
 impl SendOutcome {
@@ -201,6 +228,12 @@ impl ConsoleTx {
         self.sent_log = Some(log);
     }
 
+    /// The connection's record of which mirrored values can be trusted, once
+    /// the sent-value log is attached.
+    pub fn mirror_sync(&self) -> Option<&MirrorSync> {
+        self.sent_log.as_ref().map(SentLog::mirror_sync)
+    }
+
     /// Point this handle at the connected console's profile, so writes use
     /// that family's Pad wire quirks.
     pub fn set_profile(&mut self, profile: Arc<ConsoleProfile>) {
@@ -210,6 +243,12 @@ impl ConsoleTx {
     /// The profile currently in force.
     pub fn profile(&self) -> &ConsoleProfile {
         &self.profile
+    }
+
+    /// Whether offline mode is on. Both senders share one flag.
+    pub fn is_offline(&self) -> bool {
+        self.gp.as_ref().is_some_and(OscSender::is_offline)
+            || self.pad.as_ref().is_some_and(IpadSender::is_offline)
     }
 
     /// Whether an iPad-protocol sender is wired (Mode 2/3).
@@ -278,6 +317,9 @@ impl ConsoleTx {
             && let Some((path, args)) =
                 encode::encode_parameter_with_config(addr, value, gp.bus_layout().get().as_deref())
         {
+            if gp.is_offline() {
+                return SendOutcome::Offline;
+            }
             return match gp.send(&path, args).await {
                 Ok(()) => SendOutcome::SentGp,
                 Err(e) => {
@@ -292,6 +334,7 @@ impl ConsoleTx {
         };
         let wire = PadWire::new(self.profile.primary_surface(), self.profile.pad_quirks);
         match ipad_encode::encode_pad_parameter(addr, value, &wire) {
+            Some(_) if pad.is_offline() => SendOutcome::Offline,
             Some((path, args)) => match pad.send(&path, args).await {
                 Ok(()) => SendOutcome::SentPad,
                 Err(e) => {
@@ -323,6 +366,7 @@ impl ConsoleTx {
             SendOutcome::NoPadSender => {
                 debug!(%addr, "{ctx}: iPad-only parameter, no iPad sender wired")
             }
+            SendOutcome::Offline => debug!(%addr, "{ctx}: not sent (offline mode)"),
             SendOutcome::NonFinite => warn!(%addr, %value, "{ctx}: refused a non-finite value"),
         }
         outcome.is_sent()
@@ -381,6 +425,63 @@ mod tests {
             .send_parameter(&gp_addr(), &ParameterValue::Float(-10.0))
             .await;
         assert_eq!(outcome, SendOutcome::SentGp);
+    }
+
+    /// A fade step's echo may arrive after the next value has been sent.
+    #[test]
+    fn the_echo_of_an_earlier_value_is_still_an_echo() {
+        let log = SentLog::new();
+        for v in [-20.0, -12.0] {
+            log.note_sent(&gp_addr(), &ParameterValue::Float(v));
+        }
+        for (v, echo) in [(-20.0, true), (-12.0, true), (-16.0, false)] {
+            assert_eq!(log.is_echo(&gp_addr(), &ParameterValue::Float(v)), echo);
+        }
+        // Both have been heard: -20 again is the operator going back to it.
+        assert!(!log.is_echo(&gp_addr(), &ParameterValue::Float(-20.0)));
+    }
+
+    /// Engines mirror what was sent, so a send Offline mode dropped must not
+    /// count as one.
+    #[tokio::test]
+    async fn nothing_counts_as_sent_in_offline_mode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(true));
+        let (mut gp, mut pad) = (gp_sender().await, pad_sender().await);
+        gp.set_offline_flag(flag.clone());
+        pad.set_offline_flag(flag.clone());
+        let tx = ConsoleTx::with_pad(gp, Some(pad));
+        for addr in [gp_addr(), pad_only_addr()] {
+            let send = || tx.send_parameter(&addr, &ParameterValue::Float(1.0));
+            flag.store(true, Ordering::Relaxed);
+            assert_eq!(send().await, SendOutcome::Offline);
+            flag.store(false, Ordering::Relaxed);
+            assert!(send().await.is_sent());
+        }
+    }
+
+    /// Whatever still holds a sender after Disconnect sends nothing more.
+    #[tokio::test]
+    async fn nothing_is_sent_once_disconnected() {
+        let connection = tokio_util::sync::CancellationToken::new();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let desk = "127.0.0.1:1".parse().unwrap();
+        let gp = crate::osc::client::OscClient::new(any, desk, None)
+            .await
+            .unwrap();
+        let (gp, _gp_rx) = gp.into_parts_with_log(None, connection.clone());
+        let pad = IpadClient::new(any, desk, None).await.unwrap();
+        let (pad, _pad_rx) = pad.into_parts_with_cancel(connection.clone());
+        let tx = ConsoleTx::with_pad(gp, Some(pad));
+        for addr in [gp_addr(), pad_only_addr()] {
+            let sent = tx.send_parameter(&addr, &ParameterValue::Float(1.0)).await;
+            assert!(sent.is_sent());
+        }
+        connection.cancel();
+        for addr in [gp_addr(), pad_only_addr()] {
+            let sent = tx.send_parameter(&addr, &ParameterValue::Float(1.0)).await;
+            assert!(!sent.is_sent(), "{addr}");
+        }
     }
 
     #[tokio::test]

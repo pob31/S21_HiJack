@@ -188,6 +188,15 @@ fn run_device_thread(
     ui_tx: mpsc::Sender<UiEvent>,
     state: Arc<RwLock<EngineState>>,
 ) {
+    // On macOS this thread can only be started once per process. hidapi has
+    // one device manager, scheduled on the run loop of the thread that first
+    // used it; once that thread has ended, the next scan from another one
+    // crashes (SIGTRAP in CFRunLoopAddSource). The app builds one engine, but
+    // tests build many in turn. Nor should tests take over a Stream Deck that
+    // is plugged in.
+    if cfg!(test) {
+        return;
+    }
     let font = FontRef::try_from_slice(NOTO_SANS_REGULAR).ok();
     if font.is_none() {
         warn!("Stream Deck: failed to parse embedded NotoSans font; LCDs will render blank");

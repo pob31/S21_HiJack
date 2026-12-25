@@ -189,12 +189,33 @@ pub fn backup_dir(show_path: &Path) -> Option<PathBuf> {
     show_path.parent().map(|p| p.join(BACKUP_SUBDIR))
 }
 
-/// Full target path for a new safety copy of `show_path`, stamped now (UTC).
-pub fn backup_target(show_path: &Path, kind: BackupKind) -> Option<PathBuf> {
+/// Full target path for a new safety copy of `show_path`, stamped `at` (UTC).
+fn backup_target(show_path: &Path, kind: BackupKind, at: DateTime<Utc>) -> Option<PathBuf> {
     let dir = backup_dir(show_path)?;
     let stem = sanitized_stem(show_path);
-    let ts = Utc::now().format(TS_FMT);
+    let ts = at.format(TS_FMT);
     Some(dir.join(format!("{}__{stem}__{ts}.{SHOW_EXT}", kind.prefix())))
+}
+
+/// The stamp for a new copy of `stem` in `dir`: now, or just after the newest
+/// copy there when the clock has gone back behind it. Rotation and the recovery
+/// list go by the stamps, so a copy stamped earlier was deleted at once.
+async fn next_stamp(dir: &Path, stem: &str) -> DateTime<Utc> {
+    let now = Utc::now();
+    let mut newest = None;
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let Some((_, s, ts)) = parse_name(&entry.file_name().to_string_lossy())
+                && s == stem
+            {
+                newest = newest.max(Some(ts));
+            }
+        }
+    }
+    match newest {
+        Some(ts) if ts > now => ts + chrono::Duration::seconds(1),
+        _ => now,
+    }
 }
 
 /// Parse a safety-copy filename back into `(kind, stem, timestamp)`.
@@ -240,7 +261,9 @@ pub async fn write_and_rotate(
     })?;
     tokio::fs::create_dir_all(&dir).await?;
 
-    let target = backup_target(show_path, kind).ok_or_else(|| {
+    let stem = sanitized_stem(show_path);
+    let at = next_stamp(&dir, &stem).await;
+    let target = backup_target(show_path, kind, at).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "could not build backup target path",
@@ -249,7 +272,6 @@ pub async fn write_and_rotate(
 
     write_atomically(&target, bytes.to_vec()).await?;
 
-    let stem = sanitized_stem(show_path);
     rotate(&dir, kind, &stem, kind.keep()).await;
     let untitled_dir = untitled_autosave_path().and_then(|p| backup_dir(&p));
     if kind == BackupKind::Autosave && untitled_dir.as_deref() == Some(dir.as_path()) {
@@ -477,8 +499,12 @@ mod tests {
         assert_ne!(stem("Сет один"), stem("Сет два!"));
         assert_ne!(stem("Шоу"), stem("Щоу"));
         // Still one parseable token.
-        let target =
-            backup_target(&PathBuf::from("/shows/My Show.s21show"), BackupKind::Backup).unwrap();
+        let target = backup_target(
+            &PathBuf::from("/shows/My Show.s21show"),
+            BackupKind::Backup,
+            Utc::now(),
+        )
+        .unwrap();
         let (_, parsed, _) = parse_name(&target.file_name().unwrap().to_string_lossy()).unwrap();
         assert_eq!(parsed, "My_Show-ac0f14d0");
     }
@@ -486,7 +512,7 @@ mod tests {
     #[test]
     fn backup_target_round_trips_through_parse() {
         let p = PathBuf::from("/shows/My_Show.s21show");
-        let target = backup_target(&p, BackupKind::Autosave).unwrap();
+        let target = backup_target(&p, BackupKind::Autosave, Utc::now()).unwrap();
         assert!(target.starts_with("/shows/.s21backups"));
         let name = target.file_name().unwrap().to_string_lossy();
         let (kind, stem, _ts) = parse_name(&name).expect("parses");
@@ -547,6 +573,35 @@ mod tests {
         assert_eq!(backups, 1, "backup-kind file untouched");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Audit model-persistence-4: with the clock behind a full set of copies,
+    /// each new one was the "oldest" and rotation deleted it straight away.
+    #[tokio::test]
+    async fn a_copy_written_after_the_clock_went_back_is_kept() {
+        let dir = unique_dir("clock_back");
+        let show_path = dir.join("MyShow.s21show");
+        let copies = dir.join(BACKUP_SUBDIR);
+        std::fs::create_dir_all(&copies).unwrap();
+        for i in 0..KEEP_BACKUPS {
+            let name = format!("backup__MyShow__20990101-00000{i}.{SHOW_EXT}");
+            std::fs::write(copies.join(name), b"old").unwrap();
+        }
+        // Another show's copies don't matter.
+        let other = copies.join(format!("backup__Other__21000101-000000.{SHOW_EXT}"));
+        std::fs::write(&other, b"other").unwrap();
+
+        for new in [b"new1", b"new2"] {
+            let written = write_and_rotate(&show_path, BackupKind::Backup, new)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&written).expect("kept"), new);
+            let listed = list_recovery_candidates(&show_path).await;
+            assert_eq!(listed.len(), KEEP_BACKUPS);
+            assert_eq!(listed[0].path, written, "listed as the newest");
+        }
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

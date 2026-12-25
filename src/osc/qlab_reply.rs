@@ -18,6 +18,7 @@
 //! single `replyUID`/`WaitableEvent`. A fresh `register` replaces any stale
 //! sender, so a late reply to a previous query can't satisfy the next one.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, oneshot};
@@ -26,9 +27,30 @@ use tokio::sync::{Mutex, oneshot};
 #[derive(Clone, Default)]
 pub struct QLabReplyBus {
     slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    listeners: Arc<AtomicUsize>,
+}
+
+/// A listener that delivers replies, until this is dropped.
+pub struct Listening(Arc<AtomicUsize>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl QLabReplyBus {
+    /// A listener is up. It keeps the result for as long as it runs.
+    pub fn listening(&self) -> Listening {
+        self.listeners.fetch_add(1, Ordering::SeqCst);
+        Listening(self.listeners.clone())
+    }
+
+    /// Whether a reply could arrive at all.
+    pub fn has_listener(&self) -> bool {
+        self.listeners.load(Ordering::SeqCst) > 0
+    }
+
     /// Arm the bus for the next reply. Returns a receiver that resolves with
     /// the uid string once [`Self::deliver`] is called. Replaces (and thereby
     /// cancels) any previously-registered sender, so a late reply to an

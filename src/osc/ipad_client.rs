@@ -7,7 +7,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use super::client::{ReceivedOscMessage, format_osc_args};
+use super::client::{
+    ReceivedOscMessage, SendSocket, bounded_send, disconnected_error, format_osc_args,
+};
 use crate::model::osc_log::OscLog;
 
 /// Async iPad protocol UDP client (connects to console's iPad remote port).
@@ -58,10 +60,11 @@ impl IpadClient {
         let socket = std::sync::Arc::new(self.socket);
 
         let sender = IpadSender {
-            socket: socket.clone(),
+            socket: SendSocket::Connection(Arc::downgrade(&socket)),
             console_addr: self.console_addr,
             offline_mode: None,
             log: None,
+            connection: cancel.clone(),
         };
 
         tokio::spawn(receive_loop(socket, self.console_addr.ip(), tx, cancel));
@@ -73,23 +76,43 @@ impl IpadClient {
 /// Handle for sending iPad protocol OSC messages (can be cloned and shared).
 #[derive(Clone)]
 pub struct IpadSender {
-    socket: std::sync::Arc<UdpSocket>,
+    socket: SendSocket,
     console_addr: SocketAddr,
     /// When set and `true`, all sends become no-ops (offline mode).
     offline_mode: Option<Arc<AtomicBool>>,
     /// OSC Log handle — outbound iPad sends are logged as iPad → Console.
     log: Option<OscLog>,
+    /// Cancelled by Disconnect: whatever still holds a clone then sends
+    /// nothing more.
+    connection: CancellationToken,
 }
 
 impl IpadSender {
-    /// Create a sender from an existing socket (for Mode 3 where we manage the socket directly).
+    /// Create a sender from an existing socket.
     pub fn from_socket(socket: std::sync::Arc<UdpSocket>, console_addr: SocketAddr) -> Self {
+        Self::with_socket(SendSocket::Owned(socket), console_addr)
+    }
+
+    /// As [`Self::from_socket`], for a socket that a connection's own loops
+    /// keep open (Mode 3): the sender alone doesn't hold the port.
+    pub fn for_connection(socket: &std::sync::Arc<UdpSocket>, console_addr: SocketAddr) -> Self {
+        Self::with_socket(SendSocket::Connection(Arc::downgrade(socket)), console_addr)
+    }
+
+    fn with_socket(socket: SendSocket, console_addr: SocketAddr) -> Self {
         Self {
             socket,
             console_addr,
             offline_mode: None,
             log: None,
+            connection: CancellationToken::new(),
         }
+    }
+
+    /// Tie the sender to its connection: once the token is cancelled it sends
+    /// nothing more. [`IpadClient::into_parts_with_cancel`] does so itself.
+    pub fn set_connection_token(&mut self, token: CancellationToken) {
+        self.connection = token;
     }
 
     /// Attach the OSC Log so outbound iPad sends appear in the log table
@@ -104,7 +127,8 @@ impl IpadSender {
         self.offline_mode = Some(flag);
     }
 
-    fn is_offline(&self) -> bool {
+    /// Whether offline mode is on, so sends go nowhere.
+    pub fn is_offline(&self) -> bool {
         self.offline_mode
             .as_ref()
             .map(|f| f.load(Ordering::Relaxed))
@@ -113,26 +137,29 @@ impl IpadSender {
 
     /// Send raw bytes to the console (for forwarding non-standard packets as-is).
     pub async fn send_raw(&self, data: &[u8]) -> std::io::Result<()> {
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
+        }
         if self.is_offline() {
             trace!("iPad raw send dropped (offline mode)");
             return Ok(());
         }
-        self.socket.send_to(data, self.console_addr).await?;
+        let socket = self.socket.get()?;
+        bounded_send(socket.send_to(data, self.console_addr)).await?;
         debug!("Sent raw iPad packet ({} bytes)", data.len());
         Ok(())
     }
 
-    /// Get a reference to the underlying socket (for raw proxy recv).
-    pub fn socket(&self) -> &std::sync::Arc<UdpSocket> {
-        &self.socket
-    }
-
     /// Send an OSC message via the iPad protocol.
     pub async fn send(&self, path: &str, args: Vec<OscType>) -> std::io::Result<()> {
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
+        }
         if self.is_offline() {
             trace!(path, "iPad send dropped (offline mode)");
             return Ok(());
         }
+        let socket = self.socket.get()?;
         if let Some(ref log) = self.log {
             log.log_ipad_out(path, &format_osc_args(&args));
         }
@@ -147,7 +174,7 @@ impl IpadSender {
                 format!("OSC encode error: {e}"),
             )
         })?;
-        self.socket.send_to(&buf, self.console_addr).await?;
+        bounded_send(socket.send_to(&buf, self.console_addr)).await?;
         debug!(path, "Sent iPad OSC message");
         Ok(())
     }

@@ -15,9 +15,11 @@ on:
         description: "Release tag, e.g. v0.3.1. Created at the run's commit if it does not exist yet"
         required: true
 
-# Let the Release jobs upload assets with the default GITHUB_TOKEN.
+# The package jobs run third-party build code, so their token can only read.
+# Two jobs may write: verify-version, which creates the release, and publish,
+# which attaches the packages. Neither builds anything.
 permissions:
-  contents: write
+  contents: read
 
 # One release build per tag at a time; a re-publish supersedes an in-flight run.
 concurrency:
@@ -48,6 +50,8 @@ jobs:
   verify-version:
     name: verify tag == Cargo.toml version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -72,6 +76,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.tag.outputs.ref }}
+          persist-credentials: false
       - name: Check tag matches Cargo.toml version
         run: |
           VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
@@ -104,6 +109,13 @@ jobs:
   # repos), covering Raspberry Pi 3/4/5 and other aarch64 SBCs on a 64-bit OS.
   # build-linux-release.sh derives the arch from `uname -m`, so one script and
   # one installer serve both; only the runner differs.
+  #
+  # A binary needs at least the glibc it was built against, so the build runs
+  # in an Ubuntu 22.04 container (glibc 2.35) whatever the runner has. That
+  # covers Raspberry Pi OS / Debian 12 and Ubuntu 22.04 on. On ubuntu-latest
+  # it moved up with each new image: v0.3.16 no longer started even on Ubuntu
+  # 24.04 (audit 2026-12-25, surfaces-sessions-7). MAX_GLIBC makes the script
+  # fail rather than ship that again; README.md names the systems.
   linux:
     name: linux package (${{ matrix.arch }})
     needs: verify-version
@@ -116,26 +128,37 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    env:
+      MAX_GLIBC: "2.35"
     steps:
+      # The image is bare: a compiler, git for the checkout, and curl for
+      # rustup, besides libudev for hidapi-rs and libasound2 for midir.
+      - name: Install build deps
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
+            libudev-dev libasound2-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - name: Install build deps (libudev for hidapi-rs, libasound2 for midir)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libudev-dev libasound2-dev pkg-config
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Build Linux release
         run: scripts/build-linux-release.sh
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-linux-${{ matrix.arch }}.tar.gz
             dist/*-linux-${{ matrix.arch }}.tar.gz.sha256
 
@@ -157,6 +180,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
@@ -168,19 +192,22 @@ jobs:
           p12-file-base64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           p12-password: ${{ secrets.MACOS_CERT_PASSWORD }}
       - name: Materialize App Store Connect API key
+        env:
+          NOTARY_API_KEY_BASE64: ${{ secrets.NOTARY_API_KEY_BASE64 }}
         run: |
           mkdir -p "$RUNNER_TEMP/notary"
           KEY="$RUNNER_TEMP/notary/AuthKey.p8"
-          echo "${{ secrets.NOTARY_API_KEY_BASE64 }}" | base64 --decode > "$KEY"
+          printf '%s\n' "$NOTARY_API_KEY_BASE64" | base64 --decode > "$KEY"
           echo "NOTARY_API_KEY=$KEY" >> "$GITHUB_ENV"
       - name: Build, sign, notarize, staple
         run: scripts/build-macos-release.sh
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-macos
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-macos-universal.dmg
             dist/*-macos-universal.dmg.sha256
 
@@ -193,22 +220,79 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # Not pinned to a version: packaging/windows/s21_hijack.iss needs 6.3 or
+      # newer.
       - name: Install Inno Setup (for the installer)
         run: choco install innosetup -y --no-progress
       - name: Build Windows release
         shell: pwsh
         run: ./scripts/build-windows-release.ps1
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-windows
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-windows-x64.zip
             dist/*-windows-x64.zip.sha256
             dist/*-windows-x64-setup.exe
             dist/*-windows-x64-setup.exe.sha256
+
+  # ── Attach the packages to the release ────────────────────────────────────
+  # The only jobs that can write to the release. The macOS package has one of
+  # its own, so that the others don't wait for its approval and notarization.
+  # A package job that failed doesn't hold back the other. "Re-run failed jobs"
+  # runs the failed ones and the upload after them again.
+  publish:
+    name: attach the Linux and Windows packages
+    needs: [verify-version, linux, windows]
+    if: ${{ !cancelled() && needs.verify-version.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-{linux-*,windows}
+          merge-multiple: true
+          path: dist
+      - name: Upload to the release
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no package was built"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-macos:
+    name: attach the macOS package
+    needs: [verify-version, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: package-macos
+          path: dist
+      - name: Upload to the release
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no package was built"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

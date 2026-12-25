@@ -75,13 +75,14 @@ pub struct QLabCueSequence {
 /// Layout — mirrors WFS-DIY's `buildSnapshotLoadCue`:
 ///
 /// ```text
-/// Group "Snapshot 'Verse 1'" (mode 2: start first, then continue)
-///   ├─ Memo (instructions for the operator)
+/// Group "Snapshot 'Verse 1'" (mode 2: start first child, go to next cue)
 ///   ├─ Network: /snapshot/recall "Verse 1"   ("Reload 'Verse 1'")
+///   ├─ Memo (instructions for the operator)
 ///   └─ Network: /snapshot/recall_full "Verse 1"   ("Reload (no scope) 'Verse 1'")
 /// ```
 ///
-/// The third child is the Phase B "recall without scope" trigger — only
+/// GO on the group runs the reload cue; the other two only run when fired
+/// themselves. The third child is the Phase B "recall without scope" trigger — only
 /// useful for `SnapshotKind::ApplyOnRecall` snapshots, but harmless on
 /// others (the listener just skips paths outside the saved data).
 pub fn build_snapshot_load_cue(snapshot_name: &str, qlab_patch: i32) -> QLabCueSequence {
@@ -93,10 +94,26 @@ pub fn build_snapshot_load_cue(snapshot_name: &str, qlab_patch: i32) -> QLabCueS
         "/cue/selected/name",
         &format!("Snapshot '{snapshot_name}'"),
     ));
-    // Mode 2 = "start first and go to next" (matches WFS-DIY).
+    // Mode 2 = "start first and go to next" (matches WFS-DIY): GO starts the
+    // first child and moves on to the cue after the group.
     sequence
         .group_messages
         .push(cue_selected_int("/cue/selected/mode", 2));
+
+    // ── Reload child ──
+    // First: GO on the group starts its first child only.
+    sequence.network_cues.push(NetworkCue {
+        messages: vec![
+            new_cue("network"),
+            cue_selected_int("/cue/selected/patch", qlab_patch),
+            cue_selected_string(
+                "/cue/selected/customString",
+                &format!("{SNAPSHOT_RECALL_ADDR} \"{snapshot_name}\""),
+            ),
+            cue_selected_string("/cue/selected/name", &format!("Reload '{snapshot_name}'")),
+        ],
+        move_position: 1,
+    });
 
     // ── Memo child ──
     sequence.network_cues.push(NetworkCue {
@@ -108,20 +125,6 @@ pub fn build_snapshot_load_cue(snapshot_name: &str, qlab_patch: i32) -> QLabCueS
                 "Reload triggers /snapshot/recall on the daemon.\n\
                  The 'no scope' variant restores every stored parameter.",
             ),
-        ],
-        move_position: 1,
-    });
-
-    // ── Reload child ──
-    sequence.network_cues.push(NetworkCue {
-        messages: vec![
-            new_cue("network"),
-            cue_selected_int("/cue/selected/patch", qlab_patch),
-            cue_selected_string(
-                "/cue/selected/customString",
-                &format!("{SNAPSHOT_RECALL_ADDR} \"{snapshot_name}\""),
-            ),
-            cue_selected_string("/cue/selected/name", &format!("Reload '{snapshot_name}'")),
         ],
         move_position: 2,
     });
@@ -318,7 +321,7 @@ mod tests {
         assert_eq!(seq.group_messages.len(), 3);
         assert_eq!(seq.group_messages[0].addr, "/new");
         assert_eq!(first_string_arg(&seq.group_messages[0]), Some("group"));
-        // Three children: memo, reload, reload_full.
+        // Three children: reload, memo, reload_full.
         assert_eq!(seq.network_cues.len(), 3);
     }
 
@@ -343,11 +346,12 @@ mod tests {
     }
 
     #[test]
-    fn load_cue_reload_child_uses_snapshot_recall_addr() {
+    fn load_cue_go_on_the_group_runs_the_scoped_recall() {
         let seq = build_snapshot_load_cue("Verse 1", 7);
-        // Children are [memo, reload, reload_full] in that order.
-        let reload = &seq.network_cues[1];
-        assert_eq!(reload.move_position, 2);
+        // GO on a mode 2 group starts its first child, so that is the reload.
+        let reload = &seq.network_cues[0];
+        assert_eq!(reload.move_position, 1);
+        assert_eq!(first_string_arg(&reload.messages[0]), Some("network"));
         // The customString message is the third one (after /new network +
         // /cue/selected/patch).
         let custom_msg = reload
@@ -356,7 +360,7 @@ mod tests {
             .find(|m| m.addr == "/cue/selected/customString")
             .expect("reload should set customString");
         let custom = first_string_arg(custom_msg).unwrap();
-        assert!(custom.starts_with(SNAPSHOT_RECALL_ADDR));
+        assert_eq!(custom, format!("{SNAPSHOT_RECALL_ADDR} \"Verse 1\""));
         assert!(custom.contains("Verse 1"));
         // Patch is set to the requested patch number.
         let patch_msg = reload
@@ -386,10 +390,10 @@ mod tests {
     }
 
     #[test]
-    fn load_cue_memo_is_first_child() {
+    fn load_cue_memo_is_second_child() {
         let seq = build_snapshot_load_cue("Verse 1", 1);
-        let memo = &seq.network_cues[0];
-        assert_eq!(memo.move_position, 1);
+        let memo = &seq.network_cues[1];
+        assert_eq!(memo.move_position, 2);
         // First message is /new memo.
         assert_eq!(memo.messages[0].addr, "/new");
         assert_eq!(first_string_arg(&memo.messages[0]), Some("memo"));

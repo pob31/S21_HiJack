@@ -293,7 +293,8 @@ pub fn taper_to_norm(taper: &Taper, value: f32) -> f32 {
 
 /// A sensible default taper for a console parameter: the fader law for
 /// fader-family levels, −1..=1 for the pan family, ±18 dB for EQ band
-/// gain, otherwise a plain 0..=1 the operator can edit.
+/// gain, otherwise the parameter's own range. Where that isn't known, a plain
+/// 0..=1 the operator has to edit: see [`has_default_taper`].
 pub fn default_taper_for(addr: &ParameterAddress) -> Taper {
     let p = &addr.parameter;
     if p.is_fader_level() {
@@ -311,9 +312,28 @@ pub fn default_taper_for(addr: &ParameterAddress) -> Taper {
                 min: -18.0,
                 max: 18.0,
             },
-            _ => Taper::Linear { min: 0.0, max: 1.0 },
+            _ => {
+                let (min, max) = p.value_range().unwrap_or((0.0, 1.0));
+                Taper::Linear { min, max }
+            }
         }
     }
+}
+
+/// Whether [`default_taper_for`] fits the parameter. If not, a move made with
+/// it would throw the value to somewhere between 0 and 1.
+pub fn has_default_taper(addr: &ParameterAddress) -> bool {
+    let p = &addr.parameter;
+    p.is_fader_level()
+        || matches!(
+            p,
+            ParameterPath::Pan
+                | ParameterPath::SendPan(_)
+                | ParameterPath::Balance
+                | ParameterPath::Width
+                | ParameterPath::EqBandGain(_)
+        )
+        || p.value_range().is_some()
 }
 
 /// Where a hardware move goes.

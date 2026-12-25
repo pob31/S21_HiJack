@@ -244,6 +244,11 @@ async fn run_fade(
         // would emit out-of-range intermediate values straight to
         // the console.
         for target in &targets {
+            // Superseded in the middle of a tick: the rest of it would land on
+            // top of the new cue.
+            if cancel.is_cancelled() {
+                break;
+            }
             // Operator override: if the operator grabbed this exact parameter,
             // it's no longer in the registry — stop fading it (the rest keep
             // going) so the hands-on console value always wins. Generation-
@@ -298,6 +303,14 @@ async fn run_fade(
             }
         }
 
+        // Before the end is taken for reached: a tick cut short sent only some
+        // of the end values.
+        if cancel.is_cancelled() {
+            return FadeResult {
+                total_steps_sent: steps_sent,
+                cancelled: true,
+            };
+        }
         if t >= 1.0 {
             break;
         }
@@ -322,7 +335,8 @@ async fn run_fade(
     // fade no longer shadows the operator.
     if let Some(reg) = &registry {
         for target in &targets {
-            reg.deregister(&target.address);
+            reg.deregister(&target.address, gen_id);
+            reg.landed(&target.address, gen_id);
         }
     }
 

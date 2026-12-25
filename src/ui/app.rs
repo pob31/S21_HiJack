@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::console::cue_manager::CueManager;
 use crate::console::gang_manager::GangManager;
+use crate::console::macro_actions;
 use crate::console::macro_engine::MacroEngine;
 use crate::console::macro_manager::MacroManager;
 use crate::console::monitor_manager::MonitorManager;
@@ -231,6 +232,8 @@ pub struct HiJackApp {
     /// the operator edit show data safely without touching the desk.
     /// Defaults to OFF on every startup; not persisted.
     pub offline_mode: Arc<AtomicBool>,
+    /// When, and what, Offline mode last held back, for its banner.
+    offline_held_back: Option<(String, String)>,
     /// Auto-save dirty parameters into the previously-recalled snapshot
     /// when firing a new one. Mirrored from `ConnectionSettings`.
     pub auto_update_on_recall: Arc<AtomicBool>,
@@ -279,7 +282,7 @@ pub struct HiJackApp {
     /// Most recent inbound parameter address from the connection
     /// daemon. Drives the Macros tab "track latest OSC" affordance — UI
     /// reads this each frame and mirrors it into the Add Step form.
-    pub last_received: Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    pub last_received: Arc<RwLock<crate::console::inbound::LastReceived>>,
     /// Stream Deck integration: device selection + per-button macro
     /// sequences. Loaded from / saved to the show file. Mutated by the
     /// Macros tab UI (operator edits) and by `drain_events` when a
@@ -446,6 +449,8 @@ impl HiJackApp {
         prefs: AppPreferences,
         runtime: tokio::runtime::Handle,
         show_file: Option<std::path::PathBuf>,
+        cli_overrides: super::setup_tab::CliOverrides,
+        cli_allowlists: super::setup_tab::CliAllowlists,
     ) -> Self {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
 
@@ -461,9 +466,12 @@ impl HiJackApp {
             monitor_port,
             &prefs,
         );
+        super::setup_tab::apply_cli_overrides(&mut setup, cli_overrides.clone());
+        setup.cli_allowlists = cli_allowlists;
         if let Some(path) = show_file {
             // Queue an auto-load on the first frame the Setup tab draws. The
             // path field is filled once the load succeeds (audit M6).
+            setup.cli_overrides = Some((path.display().to_string(), cli_overrides));
             setup.pending_initial_load = Some(path);
         }
 
@@ -491,6 +499,13 @@ impl HiJackApp {
             cue_manager.clone(),
             Some(osc_log.clone()),
         );
+        let offline_mode = Arc::new(AtomicBool::new(false));
+        {
+            let ui_tx = ui_tx.clone();
+            trigger_dispatcher.set_offline_gate(offline_mode.clone(), move |what| {
+                let _ = ui_tx.send(UiEvent::OfflineHeldBack(what));
+            });
+        }
 
         // ── Fader sidecar: device engine + service, both app-lifetime ──
         // The service idles until a console connect delivers senders via
@@ -527,6 +542,7 @@ impl HiJackApp {
                     svc_rx: sidecar_svc_rx,
                     senders: sidecar_senders_rx,
                     cue_manager: cue_manager.clone(),
+                    offline: offline_mode.clone(),
                     learn: sidecar_learn.clone(),
                     motor: Arc::new(move |p, c, m, v| midi_for_motor.motor_move(p, c, m, v)),
                     surface: Arc::new(move |p, msgs| midi_for_surface.send(p, msgs)),
@@ -548,7 +564,8 @@ impl HiJackApp {
             palette_manager: Arc::new(RwLock::new(PaletteManager::new())),
             gang_manager: Arc::new(RwLock::new(GangManager::new())),
             pan_link_bindings: Arc::new(RwLock::new(PanLinkBindings::default())),
-            offline_mode: Arc::new(AtomicBool::new(false)),
+            offline_mode,
+            offline_held_back: None,
             auto_update_on_recall: Arc::new(AtomicBool::new(false)),
             snapshot_sync_direction: SharedSyncDirection::default(),
             parameter_safe: SharedParameterSafe::default(),
@@ -562,7 +579,7 @@ impl HiJackApp {
             macro_engine: None,
             pending_engines: Arc::new(std::sync::Mutex::new(None)),
             dirty_tracker: Arc::new(RwLock::new(DirtyTracker::new())),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             stream_deck_config: Arc::new(RwLock::new(
                 crate::model::streamdeck::StreamDeckConfig::default(),
             )),
@@ -983,6 +1000,46 @@ impl HiJackApp {
         self.capture_confirm = Some(cc);
     }
 
+    /// Take a loaded show's network settings into Setup. A live connection
+    /// stays as it is, except that the cues' Go.dot triggers go to this show's
+    /// Go.dot from now on.
+    fn take_show_connection(&mut self, conn: &crate::persistence::show_file::ConnectionSettings) {
+        super::setup_tab::apply_connection_settings(&mut self.setup, conn);
+        self.trigger_dispatcher
+            .set_godot_target(super::setup_tab::godot_trigger_target(&self.setup));
+    }
+
+    /// What the operator has to know about the connection after opening a show
+    /// saved for `family`.
+    fn show_connection_notes(&self, family: crate::model::family::ConsoleFamily) -> Vec<String> {
+        let mut notes = Vec::new();
+        if family != self.setup.console_family {
+            notes.push(format!(
+                "This show was saved for {}; Connect uses {}, as set here",
+                family.label(),
+                self.setup.console_family.label()
+            ));
+        }
+        if self.connected.load(Ordering::Relaxed) && super::setup_tab::needs_reconnect(&self.setup)
+        {
+            notes.push("Reconnect to apply this show's connection settings".into());
+        }
+        notes
+    }
+
+    /// Report progress on the Setup status line, unless it holds a warning:
+    /// "Trigger listener failed" was gone a moment later, under "Connected".
+    fn report_progress(&mut self, text: &str) {
+        if self
+            .setup
+            .status_message
+            .as_ref()
+            .is_none_or(|m| m.help.is_none())
+        {
+            self.setup.status_message = Some(text.into());
+        }
+    }
+
     /// Move any engine handles produced by the connect-console task into the
     /// per-tab fields. Called each frame before draining UI events so that a
     /// `ConnectionEstablished` event arriving in the same frame finds the
@@ -1159,7 +1216,13 @@ impl HiJackApp {
     fn drain_events(&mut self) {
         self.pickup_pending_engines();
         while let Ok(event) = self.ui_rx.try_recv() {
+            let event = match event {
+                UiEvent::OfConnection { token, .. } if token.is_cancelled() => continue,
+                UiEvent::OfConnection { event, .. } => *event,
+                event => event,
+            };
             match event {
+                UiEvent::OfConnection { .. } => {}
                 // Both are ignored once their connection has been cancelled:
                 // Disconnect was pressed meanwhile (audit M1/M2).
                 UiEvent::ConnectionEstablished { token } => {
@@ -1167,13 +1230,16 @@ impl HiJackApp {
                         continue;
                     }
                     self.connected.store(true, Ordering::Relaxed);
-                    self.setup.status_message = Some("Connected to console".into());
+                    self.report_progress("Connected to console");
                 }
                 UiEvent::ConnectionFailed { token, message } => {
                     if token.is_cancelled() {
                         continue;
                     }
                     self.connected.store(false, Ordering::Relaxed);
+                    // Nothing is connecting any more (see `CueNotFired`).
+                    token.cancel();
+                    self.cancel_token = None;
                     self.setup.status_message = Some(StatusMessage::with_help(
                         format!("Connection failed: {message}"),
                         HelpKey::SetupWarnConnectionFailed,
@@ -1210,6 +1276,7 @@ impl HiJackApp {
                         slot.take();
                     }
                     self.setup.ipad_connected = false;
+                    self.setup.ipad_silent = false;
                     self.setup.status_message = Some("Disconnected".into());
                     self.monitor.monitor_server_running = false;
                     self.monitor.web_server_running = false;
@@ -1365,7 +1432,8 @@ impl HiJackApp {
                 UiEvent::ShowFileLoaded {
                     from,
                     save_path,
-                    conn,
+                    mut conn,
+                    family,
                     recall,
                     parameter_safe,
                     cue_list_window,
@@ -1374,22 +1442,45 @@ impl HiJackApp {
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
                         format!("Opened {from}"),
                     ));
-                    self.setup.status_message = Some(
-                        if from == save_path {
-                            format!("Loaded: {from}")
-                        } else {
-                            format!("Recovered from {from}. Save writes to {save_path}")
+                    let mut status = if from == save_path {
+                        format!("Loaded: {from}")
+                    } else {
+                        format!("Recovered from {from}. Save writes to {save_path}")
+                    };
+                    // Flags given with the show on the command line win over
+                    // what it holds, but not over the next show opened.
+                    let flags = self.setup.cli_overrides.take();
+                    if let Some(conn) = &mut conn {
+                        let mut names = match flags {
+                            Some((path, flags)) if path == save_path => flags.apply(conn),
+                            _ => Vec::new(),
+                        };
+                        // The allowlists hold for every show; the show keeps
+                        // its own (see `CliAllowlists`).
+                        names.extend(self.setup.cli_allowlists.apply(&mut (**conn).clone()));
+                        if !names.is_empty() {
+                            status += &format!(". From the command line: {}", names.join(", "));
                         }
-                        .into(),
-                    );
+                    }
                     // Only now does the path change (audit M6).
                     self.setup.show_file_path = save_path;
                     self.setup.cue_list_window.set_from_show(cue_list_window);
                     // If this load resolved a recovery, flag it so the dialog
                     // can offer to repair the original path.
-                    if let Some(rd) = &mut self.recovery_dialog {
-                        rd.recovered = true;
+                    // Another show opened meanwhile ends it: it would offer to
+                    // write that one over the damaged file.
+                    match &mut self.recovery_dialog {
+                        Some(rd)
+                            if from != self.setup.show_file_path
+                                && rd.original_path == self.setup.show_file_path =>
+                        {
+                            rd.recovered = true;
+                        }
+                        dialog => *dialog = None,
                     }
+                    super::show_switch::applied();
+                    super::snapshots_tab::forget_show(&mut self.snapshots);
+                    self.macros.forget_show();
                     // The show brought a (possibly different) sidecar
                     // binding table — console wins over the motors.
                     let _ = self
@@ -1411,61 +1502,7 @@ impl HiJackApp {
                             .set(c.effective_sync_direction());
                     }
                     if let Some(conn) = conn {
-                        if !conn.local_ip.is_empty() {
-                            self.setup.local_ip = conn.local_ip;
-                        }
-                        if !conn.console_ip.is_empty() {
-                            self.setup.console_ip = conn.console_ip;
-                        }
-                        if conn.console_gp_port > 0 {
-                            self.setup.console_port = conn.console_gp_port.to_string();
-                        }
-                        if conn.local_gp_port > 0 {
-                            self.setup.local_port = conn.local_gp_port.to_string();
-                        }
-                        if conn.trigger_port > 0 {
-                            self.setup.trigger_port = conn.trigger_port.to_string();
-                        }
-                        self.setup.operating_mode = conn.operating_mode;
-                        if !conn.ipad_ip.is_empty() {
-                            self.setup.ipad_ip = conn.ipad_ip;
-                        }
-                        if conn.ipad_send_port > 0 {
-                            self.setup.ipad_console_port = conn.ipad_send_port.to_string();
-                        }
-                        if conn.ipad_receive_port > 0 {
-                            self.setup.ipad_local_port = conn.ipad_receive_port.to_string();
-                        }
-                        if conn.ipad_listen_port > 0 {
-                            self.setup.ipad_listen_port = conn.ipad_listen_port.to_string();
-                        }
-                        if conn.ipad_reply_port > 0 {
-                            self.setup.ipad_reply_port = conn.ipad_reply_port.to_string();
-                        }
-                        if conn.monitor_port > 0 {
-                            self.setup.monitor_port = conn.monitor_port.to_string();
-                        }
-                        if !conn.qlab_ip.is_empty() {
-                            self.setup.qlab_ip = conn.qlab_ip;
-                        }
-                        if conn.qlab_port > 0 {
-                            self.setup.qlab_port = conn.qlab_port.to_string();
-                        }
-                        if conn.qlab_patch_app > 0 {
-                            self.setup.qlab_patch_app = conn.qlab_patch_app.to_string();
-                        }
-                        if conn.qlab_patch_console > 0 {
-                            self.setup.qlab_patch_console = conn.qlab_patch_console.to_string();
-                        }
-                        // Always taken from the show: a show from before the
-                        // toggle is a QLab show, whatever the last one was.
-                        self.setup.cueing_system = conn.cueing_system;
-                        if !conn.godot_ip.is_empty() {
-                            self.setup.godot_ip = conn.godot_ip;
-                        }
-                        if conn.godot_port > 0 {
-                            self.setup.godot_port = conn.godot_port.to_string();
-                        }
+                        self.take_show_connection(&conn);
                         // One-time migration: pacing used to live on
                         // the show file. If the user opens an old show
                         // and prefs has no pacing yet, adopt the show's
@@ -1481,14 +1518,6 @@ impl HiJackApp {
                         let pace_to_save =
                             self.send_pace_us.load(std::sync::atomic::Ordering::Relaxed);
                         self.setup.send_pace_us = pace_to_save;
-                        self.setup.monitor_allow_cidrs = conn.monitor_allow_cidrs;
-                        self.setup.trigger_allow_cidrs = conn.trigger_allow_cidrs;
-                        self.setup.web_port = if conn.web_port > 0 {
-                            conn.web_port.to_string()
-                        } else {
-                            String::new()
-                        };
-                        self.setup.web_allow_cidrs = conn.web_allow_cidrs;
                         self.setup.ui_mode = conn.ui_mode;
                         // Mirror the loaded mode to app preferences so a later
                         // launch (without a show file) starts in this mode.
@@ -1518,6 +1547,15 @@ impl HiJackApp {
                             tracing::warn!(error = %e, "Failed to save app preferences after show load");
                         }
                     }
+                    let notes = self.show_connection_notes(family);
+                    self.setup.status_message = Some(if notes.is_empty() {
+                        status.into()
+                    } else {
+                        StatusMessage::with_help(
+                            format!("{status}. {}", notes.join(". ")),
+                            HelpKey::SetupWarnShowConnection,
+                        )
+                    });
                     if recovered {
                         // Saves still go to the corrupt original, so this
                         // content isn't saved anywhere yet: leaving must ask
@@ -1536,14 +1574,22 @@ impl HiJackApp {
                     }
                     self.snapshots.trigger_test_result = Some((row_id, result));
                 }
-                UiEvent::ShowFileSaved { path, fingerprint } => {
+                UiEvent::ShowFileSaved {
+                    path,
+                    fingerprint,
+                    show,
+                } => {
                     self.setup.status_message = Some(format!("Saved: {path}").into());
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
                         format!("Saved {path}"),
                     ));
-                    // Only now does a Save As move the show to its new path.
-                    self.setup.show_file_path = path;
-                    self.saved_fingerprint = Some(fingerprint);
+                    // Only now does a Save As move the show to its new path. Not
+                    // if another show has been opened while this was written:
+                    // that one's next Save would go over this file.
+                    if show == super::show_switch::current_show() {
+                        self.setup.show_file_path = path;
+                        self.saved_fingerprint = Some(fingerprint);
+                    }
                 }
                 // Dropping the guard ends the switch: autosave may run again.
                 UiEvent::ShowSwitchDone(_switch) => {}
@@ -1556,6 +1602,12 @@ impl HiJackApp {
                     self.snapshot_sync_direction
                         .set(defaults.effective_sync_direction());
                     self.setup.cue_list_window.set_from_show(None);
+                    self.recovery_dialog = None;
+                    // A save of the old show may have come in since New.
+                    self.setup.show_file_path.clear();
+                    super::show_switch::applied();
+                    super::snapshots_tab::forget_show(&mut self.snapshots);
+                    self.macros.forget_show();
                     self.snapshots.scope_editor.console_recall = Default::default();
                     self.snapshots
                         .scope_editor
@@ -1576,6 +1628,17 @@ impl HiJackApp {
                         msg,
                         HelpKey::SetupWarnShowFileError,
                     ));
+                }
+                UiEvent::FileDialogDone { purpose, path } => {
+                    self.file_dialog_done(purpose, path);
+                }
+                UiEvent::OfflineHeldBack(what) => {
+                    // One that was on its way when Offline mode ended is not
+                    // for the next time it is switched on.
+                    if self.offline_mode.load(Ordering::Relaxed) {
+                        let at = chrono::Local::now().format("%H:%M:%S").to_string();
+                        self.offline_held_back = Some((at, what));
+                    }
                 }
                 UiEvent::SessionReportDone(result) => {
                     self.setup.status_message = Some(match result {
@@ -1619,7 +1682,40 @@ impl HiJackApp {
                 }
                 UiEvent::IpadConnected => {
                     self.setup.ipad_connected = true;
-                    self.setup.status_message = Some("iPad protocol connected".into());
+                    self.setup.ipad_silent = false;
+                    let silent = Some(HelpKey::SetupWarnIpadSilent);
+                    self.setup.status_message.take_if(|m| m.help == silent);
+                    self.report_progress("iPad protocol connected");
+                }
+                UiEvent::IpadSilent { lost } => {
+                    self.setup.ipad_connected = false;
+                    self.setup.ipad_silent = true;
+                    self.setup.status_message = Some(StatusMessage::with_help(
+                        if lost {
+                            "The console's iPad port has stopped answering"
+                        } else {
+                            "No reply from the console's iPad port"
+                        },
+                        HelpKey::SetupWarnIpadSilent,
+                    ));
+                }
+                UiEvent::CueNotFired => {
+                    let why = if self.cancel_token.is_some() {
+                        "still connecting to the console"
+                    } else {
+                        "not connected to a console"
+                    };
+                    // Not over a failed save, which has to stay until read.
+                    if self
+                        .setup
+                        .show_file_toast
+                        .as_ref()
+                        .is_none_or(|t| t.kind != super::setup_tab::ShowFileToastKind::Failed)
+                    {
+                        self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::notice(
+                            format!("Cue not fired: {why}"),
+                        ));
+                    }
                 }
                 UiEvent::IpadConnectionFailed(msg) => {
                     self.setup.ipad_connected = false;
@@ -1643,7 +1739,7 @@ impl HiJackApp {
                 }
                 UiEvent::MonitorServerStarted => {
                     self.monitor.monitor_server_running = true;
-                    self.setup.status_message = Some("Monitor server started".into());
+                    self.report_progress("Monitor server started");
                 }
                 UiEvent::MonitorServerFailed(msg) => {
                     self.monitor.monitor_server_running = false;
@@ -1654,7 +1750,7 @@ impl HiJackApp {
                 }
                 UiEvent::WebServerStarted => {
                     self.monitor.web_server_running = true;
-                    self.setup.status_message = Some("Web monitor server started".into());
+                    self.report_progress("Web monitor server started");
                 }
                 UiEvent::WebServerFailed(msg) => {
                     self.monitor.web_server_running = false;
@@ -1678,8 +1774,6 @@ impl HiJackApp {
                     self.setup.status_message = Some(notice.sentence().into());
                 }
                 UiEvent::GoDotCaptured {
-                    snapshot_id,
-                    cue_id,
                     outcome,
                     number,
                     name,
@@ -1696,23 +1790,6 @@ impl HiJackApp {
                         format!("Go.dot {what} {outcome}: {name}{number} ({messages} {noun})")
                             .into(),
                     );
-                    // Kept on the snapshot (an edit: the show now differs
-                    // from what was saved), so the next capture updates
-                    // this cue.
-                    let cue_manager = self.cue_manager.clone();
-                    self.runtime.spawn(async move {
-                        if !cue_manager
-                            .write()
-                            .await
-                            .set_godot_cue_id(snapshot_id, cue_id.clone())
-                        {
-                            tracing::warn!(
-                                %snapshot_id,
-                                cue_id,
-                                "Go.dot capture: the snapshot was deleted meanwhile"
-                            );
-                        }
-                    });
                 }
                 UiEvent::GoDotCaptureFailed(message) => {
                     tracing::warn!("{message}");
@@ -1787,79 +1864,41 @@ impl HiJackApp {
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
                     self.runtime.spawn(async move {
-                        let Some(engine) = engine else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(
-                                "Macro: snapshot recall — engine not available".into(),
-                            ));
-                            return;
-                        };
-                        let mgr = cue_mgr.read().await;
-                        let snapshot = mgr.snapshots.get(&snapshot_id).cloned();
-                        drop(mgr);
-                        let Some(snapshot) = snapshot else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                                "Macro: snapshot recall — id {snapshot_id} not found"
-                            )));
-                            return;
-                        };
-                        // Build a synthetic Cue wrapping this
-                        // snapshot — `recall_cue` is the path that
-                        // already handles fades + dirty tracking +
-                        // recall scope. Cue number `0.0` signals "no
-                        // cue context" since we're bypassing the
-                        // list.
-                        let cue = crate::model::snapshot::Cue::new(
-                            0.0,
-                            format!("(macro) {}", snapshot.name),
-                        )
-                        .with_snapshot_id(snapshot_id);
-                        // Clone palettes and drop the read guard before the
-                        // recall await (avoids the palette<->state ABBA deadlock
-                        // with the absorb loop; see palette_tracker.rs).
-                        let palettes = pmgr.read().await.palettes.clone();
-                        let _ = engine
-                            .recall_cue(&cue, Some(&snapshot), &palettes, false)
-                            .await;
+                        if let Err(e) =
+                            macro_actions::recall_snapshot(engine, &cue_mgr, &pmgr, snapshot_id)
+                                .await
+                        {
+                            let _ = tx.send(UiEvent::MacroExecutionFailed(e));
+                        }
                     });
                 }
                 UiEvent::MacroRecallPalette {
                     palette_id,
                     channel,
                 } => {
-                    // Palette apply path — surface a status message
-                    // and defer the actual write to a runtime task
-                    // that locates the palette and applies its
-                    // values to the channel via the snapshot engine.
                     let pmgr = self.palette_manager.clone();
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
+                    // Its place in the order of GOs is taken here: a GO step
+                    // right after it must play after it.
+                    let ready = pmgr.try_read().ok().map(|mgr| {
+                        macro_actions::PaletteRecall::claim(engine.clone(), &mgr, palette_id)
+                    });
                     self.runtime.spawn(async move {
-                        let Some(_engine) = engine else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(
-                                "Macro: palette recall — engine not available".into(),
-                            ));
-                            return;
+                        let recall = match ready {
+                            Some(recall) => recall,
+                            None => macro_actions::PaletteRecall::claim(
+                                engine,
+                                &*pmgr.read().await,
+                                palette_id,
+                            ),
                         };
-                        let mgr = pmgr.read().await;
-                        let palette = mgr.palettes.get(&palette_id).cloned();
-                        drop(mgr);
-                        match palette {
-                            Some(p) => {
-                                let _ = tx.send(UiEvent::PaletteUpdated {
-                                    name: p.name.clone(),
-                                    affected_count: 1,
-                                });
-                                tracing::info!(
-                                    palette = %p.name,
-                                    %channel,
-                                    "Macro: palette recall queued (apply not yet implemented)"
-                                );
-                            }
-                            None => {
-                                let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                                    "Macro: palette recall — id {palette_id} not found"
-                                )));
-                            }
+                        let done = match recall {
+                            Ok(recall) => recall.run(&channel).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = done {
+                            let _ = tx.send(UiEvent::MacroExecutionFailed(e));
                         }
                     });
                 }
@@ -1868,9 +1907,18 @@ impl HiJackApp {
                     string_arg,
                     label,
                 } => {
-                    if self.setup.cueing_system == CueingSystem::GoDot {
+                    let to_godot = self.setup.cueing_system == CueingSystem::GoDot;
+                    let label = if to_godot {
+                        label.replacen("QLab", "Go.dot", 1)
+                    } else {
+                        label
+                    };
+                    if self.offline_mode.load(Ordering::Relaxed) {
+                        tracing::info!("Offline mode: macro step '{label}' not sent");
+                        let what = format!("macro step '{label}' not sent");
+                        let _ = self.ui_tx.send(UiEvent::OfflineHeldBack(what));
+                    } else if to_godot {
                         // The same step, said to Go.dot (contract §7.3).
-                        let label = label.replacen("QLab", "Go.dot", 1);
                         match crate::osc::godot_cue_builder::macro_step_messages(
                             &addr,
                             string_arg.as_deref(),
@@ -1931,6 +1979,13 @@ impl HiJackApp {
                     self.sidecar_tab.status_message =
                         Some(format!("Port {}: connected to {input}", port + 1));
                 }
+                UiEvent::SidecarOutputConnected { port } => {
+                    let _ = self
+                        .sidecar_svc_tx
+                        .send(crate::console::sidecar_service::SvcCmd::OutputConnected { port });
+                    self.sidecar_tab.status_message =
+                        Some(format!("Port {}: feedback output connected", port + 1));
+                }
                 UiEvent::SidecarMidiDisconnected { port } => {
                     tracing::info!(port = port + 1, "Sidecar MIDI disconnected");
                     self.sidecar_tab.status_message =
@@ -1957,19 +2012,9 @@ impl HiJackApp {
         let tx = self.ui_tx.clone();
         let label = label.to_string();
         self.runtime.spawn(async move {
-            match crate::osc::godot_client::GoDotClient::new(&godot_ip, godot_port).await {
-                Ok(client) => {
-                    if let Err(e) = client.send_all(&msgs).await {
-                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                            "{label} failed: {e}"
-                        )));
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                        "{label}: connect failed: {e}"
-                    )));
-                }
+            if let Err(e) = macro_actions::send_to_godot(&godot_ip, godot_port, &msgs, &label).await
+            {
+                let _ = tx.send(UiEvent::MacroExecutionFailed(e));
             }
         });
     }
@@ -1987,20 +2032,9 @@ impl HiJackApp {
         let tx = self.ui_tx.clone();
         let label = label.to_string();
         self.runtime.spawn(async move {
-            match crate::osc::qlab_client::QLabClient::new(&qlab_ip, qlab_port).await {
-                Ok(client) => {
-                    let msg = rosc::OscMessage { addr, args };
-                    if let Err(e) = client.send_message(msg).await {
-                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                            "{label} failed: {e}"
-                        )));
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                        "{label}: connect failed: {e}"
-                    )));
-                }
+            let msg = rosc::OscMessage { addr, args };
+            if let Err(e) = macro_actions::send_to_qlab(&qlab_ip, qlab_port, msg, &label).await {
+                let _ = tx.send(UiEvent::MacroExecutionFailed(e));
             }
         });
     }
@@ -2107,7 +2141,9 @@ impl HiJackApp {
     /// is repainted from the new show's buttons: `sync_streamdeck_target`
     /// only reconnects when the device changes, so the same deck kept the old
     /// show's labels. The desk changes marked dirty and the last recall's
-    /// undo belonged to the old show too.
+    /// undo belonged to the old show too, and so did the record of palettes
+    /// the desk already has: another version of the same show has the same
+    /// palette ids, and revisions start at 0 with every load.
     fn after_show_switch(&self) {
         if let Some(device) = self.stream_deck_engine.connected_device() {
             let labels = self.streamdeck_resize_and_collect_labels(device.key_count as usize);
@@ -2115,6 +2151,9 @@ impl HiJackApp {
         }
         let dirty = self.dirty_tracker.clone();
         let engine = self.snapshot_engine.clone();
+        if let Some(engine) = &engine {
+            engine.clear_last_sent_palettes();
+        }
         self.runtime.spawn(async move {
             dirty.write().await.clear();
             if let Some(engine) = engine {
@@ -2458,7 +2497,11 @@ impl HiJackApp {
             return;
         };
         let age = toast.since.elapsed();
-        if toast.kind == ShowFileToastKind::Done && age >= DONE_FOR {
+        if matches!(
+            toast.kind,
+            ShowFileToastKind::Done | ShowFileToastKind::Notice
+        ) && age >= DONE_FOR
+        {
             self.setup.show_file_toast = None;
             return;
         }
@@ -2474,6 +2517,7 @@ impl HiJackApp {
             ),
             ShowFileToastKind::Busy => (toast.text.clone(), super::theme::label_color()),
             ShowFileToastKind::Done => (format!("✔ {}", toast.text), super::theme::ACCENT_GREEN),
+            ShowFileToastKind::Notice => (toast.text.clone(), super::theme::TEXT_WARNING),
             ShowFileToastKind::Failed => (format!("✖ {}", toast.text), super::theme::TEXT_WARNING),
         };
         let failed = toast.kind == ShowFileToastKind::Failed;
@@ -2590,29 +2634,15 @@ impl HiJackApp {
                 self.recovery_dialog = None;
             }
             Action::Load(path) => {
-                // Saves keep going to the original, not into `.s21backups/`
-                // where rotation would delete them (audit M6).
-                let save_path = self
-                    .recovery_dialog
-                    .as_ref()
-                    .map(|rd| rd.original_path.clone())
-                    .unwrap_or_default();
-                super::setup_tab::load_show_file(
-                    &self.state,
-                    &self.cue_manager,
-                    &self.macro_manager,
-                    &self.monitor_manager,
-                    &self.palette_manager,
-                    &self.gang_manager,
-                    &self.pan_link_bindings,
-                    &self.stream_deck_config,
-                    &self.sidecar_config,
-                    &self.connected,
-                    path,
-                    save_path,
-                    &self.runtime,
-                    &self.ui_tx,
-                );
+                // By the way of any Open, so that unsaved changes are asked
+                // about first.
+                self.setup.pending_show_action =
+                    self.recovery_dialog
+                        .as_ref()
+                        .map(|rd| super::setup_tab::ShowAction::Recover {
+                            path,
+                            save_path: rd.original_path.clone(),
+                        });
             }
             Action::SaveToOriginal => {
                 let orig = self
@@ -2942,8 +2972,31 @@ impl HiJackApp {
     /// When the current state can't be read in time, it says yes: asking is
     /// safer than losing work.
     fn has_unsaved_changes(&self) -> bool {
-        self.saved_fingerprint
-            .is_some_and(|saved| self.current_edit_fingerprint() != Some(saved))
+        self.snapshots.has_cue_edits()
+            || self
+                .saved_fingerprint
+                .is_some_and(|saved| self.current_edit_fingerprint() != Some(saved))
+    }
+
+    /// Load the show in `path`; saves then go to `save_path`.
+    fn open_show(&self, path: std::path::PathBuf, save_path: String) {
+        super::setup_tab::load_show_file(
+            &self.state,
+            &self.cue_manager,
+            &self.macro_manager,
+            &self.monitor_manager,
+            &self.palette_manager,
+            &self.gang_manager,
+            &self.pan_link_bindings,
+            &self.stream_deck_config,
+            &self.sidecar_config,
+            &self.parameter_safe,
+            &self.connected,
+            path,
+            save_path,
+            &self.runtime,
+            &self.ui_tx,
+        );
     }
 
     /// Carry out an Open or New from the Setup tab (after the unsaved-changes
@@ -2953,22 +3006,12 @@ impl HiJackApp {
             super::setup_tab::ShowAction::Open(path) => {
                 // The path field changes once the load succeeds (audit M6).
                 let save_path = path.display().to_string();
-                super::setup_tab::load_show_file(
-                    &self.state,
-                    &self.cue_manager,
-                    &self.macro_manager,
-                    &self.monitor_manager,
-                    &self.palette_manager,
-                    &self.gang_manager,
-                    &self.pan_link_bindings,
-                    &self.stream_deck_config,
-                    &self.sidecar_config,
-                    &self.connected,
-                    path,
-                    save_path,
-                    &self.runtime,
-                    &self.ui_tx,
-                );
+                self.open_show(path, save_path);
+            }
+            // Saves keep going to the original, not into `.s21backups/` where
+            // rotation would delete them (audit M6).
+            super::setup_tab::ShowAction::Recover { path, save_path } => {
+                self.open_show(path, save_path);
             }
             super::setup_tab::ShowAction::New => super::setup_tab::new_show(
                 &mut self.setup,
@@ -2981,35 +3024,120 @@ impl HiJackApp {
                 &self.pan_link_bindings,
                 &self.stream_deck_config,
                 &self.sidecar_config,
+                &self.parameter_safe,
                 &self.runtime,
                 &self.ui_tx,
             ),
         }
     }
 
-    /// Save the show now, on the UI thread, for the unsaved-changes prompt.
-    /// Asks for a path first if the show has none. `Ok(false)` means the
-    /// operator cancelled the file dialog.
-    fn save_blocking(&mut self) -> Result<bool, String> {
-        // A new path is only adopted once the save succeeds, so a failed one
-        // leaves the show where it was.
-        let target = if self.setup.show_file_path.is_empty() {
-            let dlg = super::setup_tab::seed_last_open_dir(
-                rfd::FileDialog::new()
-                    .add_filter("Show files", &["s21show", "json"])
-                    .set_file_name("show.s21show"),
-                &self.setup,
-            );
-            let Some(path) = dlg.save_file() else {
-                return Ok(false);
-            };
-            super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
-            let mut target = path.display().to_string();
-            super::setup_tab::ensure_show_file_extension(&mut target);
-            target
-        } else {
-            self.setup.show_file_path.clone()
+    /// Carry out what a file dialog was opened for. `path` is `None` if it was
+    /// cancelled.
+    fn file_dialog_done(
+        &mut self,
+        purpose: super::file_dialog::Purpose,
+        path: Option<std::path::PathBuf>,
+    ) {
+        use super::file_dialog::Purpose;
+        // The unsaved-changes prompt opened this dialog and is still up. If it
+        // was cancelled meanwhile, the show is saved and nothing more.
+        let for_prompt = matches!(purpose, Purpose::SaveShow { .. })
+            && self
+                .unsaved_prompt
+                .as_mut()
+                .is_some_and(|p| std::mem::take(&mut p.picking_path));
+        let Some(path) = path else {
+            return;
         };
+        match purpose {
+            Purpose::OpenShow => {
+                super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
+                // Carried out once unsaved changes are checked for (audit H8).
+                self.setup.pending_show_action = Some(super::setup_tab::ShowAction::Open(path));
+            }
+            Purpose::SaveShow { show } => {
+                if show != super::show_switch::current_show() {
+                    let msg = "Not saved: another show was opened while the file dialog was up";
+                    self.setup.show_file_toast =
+                        Some(super::setup_tab::ShowFileToast::failed(msg.into()));
+                    self.setup.status_message = Some(msg.into());
+                    return;
+                }
+                super::setup_tab::remember_last_open_dir(&mut self.setup, &path);
+                let mut target = path.display().to_string();
+                super::setup_tab::ensure_show_file_extension(&mut target);
+                match self.egui_ctx.get().cloned() {
+                    Some(ctx) if for_prompt => self.save_from_prompt(target, &ctx),
+                    _ => self.save_show_to(target),
+                }
+            }
+            Purpose::ReportSession => super::setup_tab::pick_report_output(
+                &mut self.setup,
+                path,
+                &self.runtime,
+                &self.ui_tx,
+            ),
+            Purpose::ReportOutput { session } => {
+                if let Some(ctx) = self.egui_ctx.get() {
+                    super::setup_tab::write_session_report(
+                        &mut self.setup,
+                        session,
+                        path,
+                        &self.runtime,
+                        &self.ui_tx,
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Save the show to `target` in the background, as Setup's Save does.
+    fn save_show_to(&mut self, target: String) {
+        super::setup_tab::save_show_file(
+            &mut self.setup,
+            target,
+            &self.state,
+            &self.cue_manager,
+            &self.macro_manager,
+            &self.monitor_manager,
+            &self.palette_manager,
+            &self.gang_manager,
+            &self.pan_link_bindings,
+            &self.stream_deck_config,
+            &self.sidecar_config,
+            self.auto_update_on_recall.load(Ordering::Relaxed),
+            self.snapshot_sync_direction.get(),
+            self.snapshots.scope_editor.console_recall.clone(),
+            (*self.parameter_safe.get()).clone(),
+            &self.runtime,
+            &self.ui_tx,
+        );
+    }
+
+    /// Save for the unsaved-changes prompt, then go on with what it guards. A
+    /// failure is shown in it.
+    fn save_from_prompt(&mut self, target: String, ctx: &egui::Context) {
+        match self.save_blocking(target) {
+            Ok(()) => {
+                if let Some(prompt) = self.unsaved_prompt.take() {
+                    self.continue_after_prompt(prompt.after, ctx);
+                }
+            }
+            Err(e) => {
+                if let Some(prompt) = &mut self.unsaved_prompt {
+                    prompt.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Save the show to `target` now, on the UI thread, for the
+    /// unsaved-changes prompt.
+    fn save_blocking(&mut self, target: String) -> Result<(), String> {
+        if super::show_switch::replacing() {
+            return Err("Not saved: another show is being opened. Try again".into());
+        }
         let conn = super::setup_tab::connection_settings_from_setup(
             &self.setup,
             self.auto_update_on_recall.load(Ordering::Relaxed),
@@ -3050,8 +3178,10 @@ impl HiJackApp {
                 tracing::info!("Show file saved: {}", path.display());
                 self.saved_fingerprint = Some(fingerprint);
                 self.setup.status_message = Some(format!("Saved: {}", path.display()).into());
+                // A new path is only adopted here: a failed save leaves the
+                // show where it was.
                 self.setup.show_file_path = target;
-                Ok(true)
+                Ok(())
             }
             Ok(Err(e)) => {
                 tracing::error!("Save failed for {}: {e}", path.display());
@@ -3073,6 +3203,7 @@ impl HiJackApp {
         };
         let after = prompt.after.clone();
         let error = prompt.error.clone();
+        let picking_path = prompt.picking_path;
 
         enum Choice {
             Waiting,
@@ -3082,12 +3213,14 @@ impl HiJackApp {
         }
         let mut choice = Choice::Waiting;
         let untitled = self.setup.show_file_path.is_empty();
+        let cue_edits = self.snapshots.has_cue_edits();
         let connected = self.connected.load(Ordering::Relaxed);
         let (title, discard_label) = match &after {
             AfterUnsavedPrompt::Quit => ("Quit with unsaved changes?", "Quit without saving"),
-            AfterUnsavedPrompt::Show(super::setup_tab::ShowAction::Open(_)) => {
-                ("Open another show?", "Open without saving")
-            }
+            AfterUnsavedPrompt::Show(
+                super::setup_tab::ShowAction::Open(_)
+                | super::setup_tab::ShowAction::Recover { .. },
+            ) => ("Open another show?", "Open without saving"),
             AfterUnsavedPrompt::Show(super::setup_tab::ShowAction::New) => {
                 ("Start a new show?", "Discard changes")
             }
@@ -3108,6 +3241,15 @@ impl HiJackApp {
                 "The show has changes that haven't been saved. Continuing without \
                  saving loses them."
             });
+            if cue_edits {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    super::theme::TEXT_WARNING,
+                    "The Cue Editor holds edits that are not in the cue yet, and saving \
+                     the show does not save them. To keep them, cancel and press Save \
+                     Cue Changes first.",
+                );
+            }
             if matches!(after, AfterUnsavedPrompt::Quit) && connected {
                 ui.label("Quitting also drops the console link.");
             }
@@ -3129,15 +3271,22 @@ impl HiJackApp {
                 ui.add_space(6.0);
                 ui.colored_label(super::theme::ACCENT_RED, err);
             }
+            if picking_path {
+                ui.add_space(6.0);
+                ui.label("Choose where to save it in the file dialog.");
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let save_label = if untitled { "Save As…" } else { "Save" };
                 if ui
-                    .add(super::theme::action_button(
-                        save_label,
-                        super::theme::ACCENT_GREEN,
-                        egui::Vec2::new(120.0, 28.0),
-                    ))
+                    .add_enabled(
+                        !picking_path,
+                        super::theme::action_button(
+                            save_label,
+                            super::theme::ACCENT_GREEN,
+                            egui::Vec2::new(120.0, 28.0),
+                        ),
+                    )
                     .clicked()
                 {
                     choice = Choice::Save;
@@ -3172,19 +3321,24 @@ impl HiJackApp {
                 self.unsaved_prompt = None;
                 self.continue_after_prompt(after, ctx);
             }
-            Choice::Save => match self.save_blocking() {
-                Ok(true) => {
-                    self.unsaved_prompt = None;
-                    self.continue_after_prompt(after, ctx);
+            // Never saved: ask where first. `file_dialog_done` goes on from
+            // there; cancelling the dialog leaves the prompt up.
+            Choice::Save if untitled => {
+                let opened = super::file_dialog::open(
+                    super::setup_tab::first_save_dialog(&self.setup),
+                    super::file_dialog::Kind::Save,
+                    super::file_dialog::Purpose::SaveShow {
+                        show: super::show_switch::current_show(),
+                    },
+                    &self.runtime,
+                    &self.ui_tx,
+                );
+                if let Some(prompt) = &mut self.unsaved_prompt {
+                    prompt.picking_path = opened;
+                    prompt.error = (!opened).then(|| super::file_dialog::ALREADY_OPEN.into());
                 }
-                // File dialog cancelled: leave the prompt up.
-                Ok(false) => {}
-                Err(e) => {
-                    if let Some(prompt) = &mut self.unsaved_prompt {
-                        prompt.error = Some(e);
-                    }
-                }
-            },
+            }
+            Choice::Save => self.save_from_prompt(self.setup.show_file_path.clone(), ctx),
         }
     }
 
@@ -3272,6 +3426,13 @@ impl eframe::App for HiJackApp {
         // each tab having to opt in. Cheap when nothing changed —
         // egui's diff is layout-only.
         ctx.request_repaint_after(std::time::Duration::from_millis(20));
+
+        // A macro step's value still being typed counts, wherever the operator
+        // goes from here.
+        if self.active_tab != Tab::Macros || ctx.input(|i| i.viewport().close_requested()) {
+            self.macros
+                .flush_step_edit(&self.macro_manager, &self.runtime);
+        }
 
         // Drain async events
         self.drain_events();
@@ -3488,6 +3649,7 @@ impl eframe::App for HiJackApp {
                         {
                             is_offline = !is_offline;
                             self.offline_mode.store(is_offline, Ordering::Relaxed);
+                            self.offline_held_back = None;
                         }
 
                         // ── Cue transport strip — centred in the slack
@@ -3769,7 +3931,7 @@ impl eframe::App for HiJackApp {
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("⚠ OFFLINE MODE")
                                 .strong()
@@ -3777,12 +3939,19 @@ impl eframe::App for HiJackApp {
                         );
                         ui.label(
                             egui::RichText::new(
-                                "— no OSC in/out. State mirror is frozen. \
-                                 Edits will not affect the console.",
+                                "— no OSC in/out, no cue triggers. State mirror is \
+                                 frozen. Edits will not affect the console.",
                             )
                             .color(super::theme::TEXT_ON_BRIGHT),
                         )
                         .on_hover_help_inline(HelpKey::BannerOffline);
+                        if let Some((at, what)) = &self.offline_held_back {
+                            ui.label(
+                                egui::RichText::new(format!("Last held back ({at}): {what}"))
+                                    .strong()
+                                    .color(super::theme::TEXT_ON_BRIGHT),
+                            );
+                        }
                     });
                 });
         }
@@ -3896,7 +4065,7 @@ impl eframe::App for HiJackApp {
 
         // Gang overlap warning — fires (regardless of active tab)
         // whenever two or more *active* gangs share a channel AND
-        // share at least one linked section. That's a configuration
+        // share at least one linked section or the pan link. That's a configuration
         // bug: a parameter change on the shared channel propagates
         // through both gangs in the same dispatch cycle, and any
         // difference between the two paths becomes a race. Always
@@ -4163,6 +4332,7 @@ impl eframe::App for HiJackApp {
                         &self.state,
                         &self.ipad_sender,
                         &self.osc_log,
+                        self.offline_mode.load(Ordering::Relaxed),
                         &self.setup.console_ip,
                         &self.runtime,
                     );
@@ -4295,7 +4465,11 @@ impl eframe::App for HiJackApp {
 
         // The safe acts as it is edited: hand the recall engine every change
         // made in the scope window or with the Snapshots tab's SAFE switch.
-        self.publish_parameter_safe();
+        // Not while a show is being replaced: the editor still has the safe of
+        // the one before.
+        if !super::show_switch::replacing() {
+            self.publish_parameter_safe();
+        }
 
         // A show double-clicked in Finder (macOS) opens like Open… does.
         if let Some(path) = super::open_documents::take() {
@@ -4361,11 +4535,17 @@ struct UnsavedPrompt {
     after: AfterUnsavedPrompt,
     /// Why the last Save from the modal failed, shown in it.
     error: Option<String>,
+    /// Its Save As… dialog is open.
+    picking_path: bool,
 }
 
 impl UnsavedPrompt {
     fn new(after: AfterUnsavedPrompt) -> Self {
-        Self { after, error: None }
+        Self {
+            after,
+            error: None,
+            picking_path: false,
+        }
     }
 }
 
@@ -4492,5 +4672,469 @@ mod scale_tests {
         // ... but the final result is clamped both ways.
         approx(compute_target_ppp(1.0, Some(110.0), 100.0), MAX_PPP);
         approx(compute_target_ppp(1.0, Some(110.0), 0.001), MIN_PPP);
+    }
+}
+
+#[cfg(test)]
+mod macro_step_tests {
+    use super::*;
+    use crate::model::channel::ChannelId;
+    use crate::model::macro_def::{MacroDef, MacroStep, MacroStepKind};
+    use crate::model::palette::ChannelPalette;
+    use crate::model::parameter::{PaletteKind, ParameterAddress, ParameterPath, ParameterValue};
+    use crate::model::snapshot::{ChannelScope, ScopeTemplate, Snapshot, SnapshotData};
+
+    /// The app without its launch update check: that is a blocking task, and
+    /// the only blocking thread of the runtime it is given is kept busy until
+    /// that runtime has been shut down.
+    fn offline_app(rt: &tokio::runtime::Runtime) -> HiJackApp {
+        let launch = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        launch.spawn_blocking(move || {
+            let _ = wait.recv();
+        });
+        let mut app = HiJackApp::new(
+            "127.0.0.1",
+            1,
+            0,
+            0,
+            OperatingMode::default(),
+            None,
+            0,
+            0,
+            0,
+            AppPreferences::default(),
+            launch.handle().clone(),
+            None,
+            Default::default(),
+            Default::default(),
+        );
+        launch.shutdown_background();
+        drop(release);
+        app.runtime = rt.handle().clone();
+        app
+    }
+
+    /// The banner tells what Offline mode held back. A macro's QLab step is
+    /// held back too, and nothing is left over once back online.
+    #[test]
+    fn offline_mode_holds_back_macro_qlab_steps_and_says_so() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let qlab = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        qlab.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        app.setup.qlab_port = qlab.local_addr().unwrap().port().to_string();
+        let go = |app: &mut HiJackApp| {
+            app.ui_tx
+                .send(UiEvent::MacroQLabSend {
+                    addr: "/go".into(),
+                    string_arg: None,
+                    label: "QLab GO".into(),
+                })
+                .unwrap();
+            app.drain_events();
+            qlab.recv_from(&mut [0u8; 256]).is_ok()
+        };
+        assert!(go(&mut app), "control: online it is sent");
+        assert!(app.offline_held_back.is_none());
+
+        app.offline_mode.store(true, Ordering::Relaxed);
+        assert!(!go(&mut app));
+        let (_, what) = app.offline_held_back.clone().unwrap();
+        assert!(what.contains("QLab GO"), "{what}");
+
+        // One a cue sent just before going online says nothing any more.
+        app.offline_held_back = None;
+        app.offline_mode.store(false, Ordering::Relaxed);
+        app.ui_tx
+            .send(UiEvent::OfflineHeldBack("late".into()))
+            .unwrap();
+        app.drain_events();
+        assert!(app.offline_held_back.is_none());
+    }
+
+    /// The app goes on while a file dialog is open, so its answer may come to
+    /// another show, or to a prompt that has gone.
+    #[test]
+    fn a_file_dialogs_answer_is_checked_against_what_changed_meanwhile() {
+        use crate::ui::file_dialog::Purpose;
+        use crate::ui::show_switch::current_show;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let _ = app.egui_ctx.set(egui::Context::default());
+        let dir = std::env::temp_dir().join(format!("s21_hijack_dialog_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The folder it remembers already, so the preferences aren't written.
+        app.setup.last_open_dir = Some(dir.clone());
+        let answer = |app: &mut HiJackApp, purpose, path: Option<std::path::PathBuf>| {
+            app.ui_tx
+                .send(UiEvent::FileDialogDone { purpose, path })
+                .unwrap();
+            app.drain_events();
+        };
+        let quit_prompt = || {
+            let mut prompt = UnsavedPrompt::new(AfterUnsavedPrompt::Quit);
+            prompt.picking_path = true;
+            Some(prompt)
+        };
+        let save = || Purpose::SaveShow {
+            show: current_show(),
+        };
+
+        // The name was picked for another show.
+        let file = dir.join("other.s21show");
+        app.unsaved_prompt = quit_prompt();
+        answer(
+            &mut app,
+            Purpose::SaveShow { show: u64::MAX },
+            Some(file.clone()),
+        );
+        assert!(!file.exists() && !app.close_confirmed);
+        let status = app.setup.status_message.as_ref().unwrap().text.clone();
+        assert!(status.starts_with("Not saved"), "{status}");
+
+        // Cancelled: the prompt stays, and can ask again.
+        app.unsaved_prompt = quit_prompt();
+        answer(&mut app, save(), None);
+        assert!(app.unsaved_prompt.as_ref().is_some_and(|p| !p.picking_path));
+        assert!(!app.close_confirmed);
+
+        // Answered for a prompt that was cancelled meanwhile: saved, no quit.
+        app.unsaved_prompt = None;
+        answer(&mut app, save(), Some(dir.join("a.s21show")));
+        for task in std::mem::take(&mut app.setup.save_tasks) {
+            rt.block_on(task).unwrap();
+        }
+        assert!(dir.join("a.s21show").exists());
+        assert!(!app.close_confirmed);
+
+        // Answered for the prompt: saved, then on with quitting.
+        app.unsaved_prompt = quit_prompt();
+        answer(&mut app, save(), Some(dir.join("b")));
+        assert!(dir.join("b.s21show").exists());
+        assert!(app.unsaved_prompt.is_none() && app.close_confirmed);
+
+        // Open goes through the check for unsaved changes.
+        answer(&mut app, Purpose::OpenShow, Some(file.clone()));
+        assert_eq!(
+            app.setup.pending_show_action,
+            Some(crate::ui::setup_tab::ShowAction::Open(file))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A "Recall Palette" step puts the palette on the channel it names,
+    /// which need not be the palette's own, or says why not.
+    #[test]
+    fn a_recall_palette_step_reaches_the_channel_it_names() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let desk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(std::time::Duration::from_millis(1000)))
+            .unwrap();
+        // `into_parts` spawns the receive loop, so it needs the runtime too.
+        let _in_runtime = rt.enter();
+        let (sender, _rx) = rt
+            .block_on(crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            ))
+            .unwrap()
+            .into_parts();
+        app.snapshot_engine = Some(Arc::new(SnapshotEngine::new(
+            app.state.clone(),
+            sender.clone(),
+            app.send_pace_us.clone(),
+        )));
+        let engine = MacroEngine::new(
+            app.state.clone(),
+            sender,
+            app.macro_manager.clone(),
+            app.ui_tx.clone(),
+            app.send_pace_us.clone(),
+        );
+
+        // The same EQ gain in a palette and in a snapshot, for Input 5.
+        let channel = ChannelId::Input(5);
+        let gain = ParameterPath::EqBandGain(1);
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            channel.clone(),
+            &[PaletteKind::Eq],
+            std::collections::HashMap::from([(gain.clone(), ParameterValue::Float(6.0))]),
+        );
+        let palette_id = palette.id;
+        app.palette_manager
+            .blocking_write()
+            .palettes
+            .insert(palette_id, palette);
+        let mut data = SnapshotData::new();
+        data.values.insert(
+            ParameterAddress {
+                channel: channel.clone(),
+                parameter: gain.clone(),
+            },
+            ParameterValue::Float(6.0),
+        );
+        let snap = Snapshot::new(
+            "Vox snapshot".into(),
+            ScopeTemplate::new(
+                "s".into(),
+                vec![ChannelScope::new(
+                    channel.clone(),
+                    std::collections::HashSet::from([gain]),
+                )],
+            ),
+            data,
+            crate::model::snapshot::SnapshotKind::ApplyOnRecall,
+        );
+        let snap_id = snap.id;
+        app.cue_manager.blocking_write().add_snapshot(snap);
+
+        // Run a one-step macro and let the app handle what it emits: the
+        // engine's (executed, skipped), and what the desk received.
+        let run = |app: &mut HiJackApp, kind: MacroStepKind| {
+            app.macros.status_message = None;
+            app.palettes_ui.status_message = None;
+            let result = rt.block_on(engine.execute(&MacroDef::new(
+                "M".into(),
+                vec![MacroStep { kind, delay_ms: 0 }],
+            )));
+            let mut heard = Vec::new();
+            let mut buf = [0u8; 512];
+            app.drain_events();
+            while let Ok((n, _)) = desk.recv_from(&mut buf) {
+                let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+                heard.push(format!("{p:?}"));
+            }
+            app.drain_events();
+            (result.steps_executed, result.steps_skipped, heard)
+        };
+
+        let (_, _, heard) = run(&mut app, MacroStepKind::RecallSnapshot { id: snap_id });
+        assert!(
+            heard.iter().any(|m| m.contains("/channel/5/eq/0/gain")),
+            "control: the snapshot step reaches the desk; heard {heard:?}"
+        );
+
+        let palette_on = |channel| MacroStepKind::RecallPalette {
+            id: palette_id,
+            channel,
+        };
+        let failure = |app: &HiJackApp| app.macros.status_message.as_ref().map(|m| m.text.clone());
+        for n in [5, 7] {
+            let (_, _, heard) = run(&mut app, palette_on(ChannelId::Input(n)));
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(heard[0].contains(&format!("/channel/{n}/eq/0/gain")));
+            assert_eq!(failure(&app), None);
+        }
+
+        // A control group has no EQ.
+        let (_, _, heard) = run(&mut app, palette_on(ChannelId::ControlGroup(1)));
+        assert_eq!(heard, Vec::<String>::new());
+        assert!(failure(&app).is_some_and(|m| m.contains("'Vox EQ' not sent")));
+    }
+
+    fn show_loaded(family: crate::model::family::ConsoleFamily) -> UiEvent {
+        // No connection settings: with them, the app would write this
+        // machine's preferences file.
+        UiEvent::ShowFileLoaded {
+            from: "a.s21show".into(),
+            save_path: "a.s21show".into(),
+            conn: None,
+            family,
+            recall: Default::default(),
+            parameter_safe: Default::default(),
+            cue_list_window: None,
+        }
+    }
+
+    /// Audit x-recall-1: palette revisions start at 0 with every load, so
+    /// after opening another version of the show a palette with new values
+    /// looked like the one the desk already had.
+    #[test]
+    fn opening_a_show_sends_its_palettes_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let desk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        let _in_runtime = rt.enter();
+        let (sender, _rx) = rt
+            .block_on(crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            ))
+            .unwrap()
+            .into_parts();
+        let engine = Arc::new(SnapshotEngine::new(
+            app.state.clone(),
+            sender,
+            app.send_pace_us.clone(),
+        ));
+        app.snapshot_engine = Some(engine.clone());
+
+        let channel = ChannelId::Input(5);
+        let palette = |db: f32| {
+            ChannelPalette::new(
+                "Vox EQ".into(),
+                channel.clone(),
+                &[PaletteKind::Eq],
+                std::collections::HashMap::from([(
+                    ParameterPath::EqBandGain(1),
+                    ParameterValue::Float(db),
+                )]),
+            )
+        };
+        let first = palette(3.0);
+        let id = first.id;
+        let mut snap = Snapshot::new(
+            "Vox".into(),
+            ScopeTemplate::new("s".into(), Vec::new()),
+            SnapshotData::new(),
+            crate::model::snapshot::SnapshotKind::ApplyOnRecall,
+        );
+        snap.palette_refs
+            .insert((channel.clone(), PaletteKind::Eq), id);
+        let cue = crate::model::snapshot::Cue::new(1.0, "one".into()).with_snapshot_id(snap.id);
+        let recall = |palette: ChannelPalette| {
+            let palettes = std::collections::HashMap::from([(id, palette)]);
+            rt.block_on(engine.recall_cue(&cue, Some(&snap), &palettes, false));
+            let mut buf = [0u8; 512];
+            let mut heard = 0;
+            while let Ok((n, _)) = desk.recv_from(&mut buf) {
+                let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+                heard += usize::from(format!("{p:?}").contains("/channel/5/eq/0/gain"));
+            }
+            heard
+        };
+        assert_eq!(recall(first.clone()), 1, "control: the first recall");
+        assert_eq!(recall(first.clone()), 0, "control: already on the desk");
+
+        // The show's other version: same palette, other values, revision 0.
+        let mut other = palette(-6.0);
+        other.id = id;
+        assert_eq!(other.content_rev(), first.content_rev());
+        app.ui_tx.send(show_loaded(Default::default())).unwrap();
+        app.drain_events();
+        assert_eq!(recall(other), 1);
+    }
+
+    /// Audit ui-main-3: the operator is told when the show is for another
+    /// family, and Setup keeps its own.
+    #[test]
+    fn a_show_for_another_family_is_pointed_out() {
+        use crate::model::family::ConsoleFamily;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        for (family, noted) in [
+            (ConsoleFamily::SSeries, false),
+            (ConsoleFamily::Quantum, true),
+        ] {
+            app.ui_tx.send(show_loaded(family)).unwrap();
+            app.drain_events();
+            let status = &app.setup.status_message.as_ref().unwrap().text;
+            assert_eq!(status.contains("was saved for"), noted, "{status}");
+            assert_eq!(app.setup.console_family, ConsoleFamily::SSeries);
+        }
+    }
+
+    /// Audit ui-main-15: a Go.dot show opened while connected takes over the
+    /// cues' Go.dot triggers, and says what needs a reconnect.
+    #[test]
+    fn a_show_opened_while_connected_moves_the_godot_triggers() {
+        use crate::persistence::show_file::CueingSystem;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let mut conn = super::super::setup_tab::connection_settings_from_setup(
+            &app.setup,
+            false,
+            Default::default(),
+        );
+        app.setup.live_connection = Some(conn.clone());
+        app.connected.store(true, Ordering::Relaxed);
+
+        // Only the next message to QLab uses this one.
+        conn.qlab_port = 53100;
+        app.take_show_connection(&conn);
+        assert_eq!(app.trigger_dispatcher.godot_target(), None);
+        assert!(app.show_connection_notes(Default::default()).is_empty());
+
+        conn.cueing_system = CueingSystem::GoDot;
+        conn.godot_ip = "10.0.0.7".into();
+        app.take_show_connection(&conn);
+        assert_eq!(
+            app.trigger_dispatcher.godot_target(),
+            Some(("10.0.0.7".into(), conn.godot_port))
+        );
+        let notes = app.show_connection_notes(Default::default());
+        assert!(notes[0].starts_with("Reconnect"), "{notes:?}");
+        // Opening a show leaves the connection alone.
+        assert!(app.connected.load(Ordering::Relaxed));
+    }
+
+    /// GO without an engine did nothing, silently.
+    #[test]
+    fn go_without_an_engine_says_so() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        app.cancel_token = Some(CancellationToken::new());
+        app.ui_tx.send(UiEvent::MacroFireGo).unwrap();
+        app.drain_events();
+        let toast = &app.setup.show_file_toast.as_ref().unwrap().text;
+        assert!(toast.contains("still connecting"), "{toast}");
+    }
+
+    /// Audit console-link-6: what a connection reports after Disconnect is
+    /// not shown.
+    #[test]
+    fn a_cancelled_connections_reports_are_ignored() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let mut report = |token: &CancellationToken| {
+            for event in [UiEvent::IpadConnected, UiEvent::WebServerStarted] {
+                let event = UiEvent::OfConnection {
+                    token: token.clone(),
+                    event: Box::new(event),
+                };
+                app.ui_tx.send(event).unwrap();
+            }
+            app.drain_events();
+            (app.setup.ipad_connected, app.monitor.web_server_running)
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        assert_eq!(report(&token), (false, false));
+        assert_eq!(report(&CancellationToken::new()), (true, true));
+    }
+
+    /// "Connected" used to wipe a listener's failure off the status line.
+    #[test]
+    fn a_listener_failure_stays_on_the_status_line() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        app.setup.status_message = Some("Connecting...".into());
+        let events = [
+            UiEvent::TriggerListenerFailed("port 53001 in use".into()),
+            UiEvent::MonitorServerStarted,
+            UiEvent::ConnectionEstablished {
+                token: CancellationToken::new(),
+            },
+        ];
+        for event in events {
+            app.ui_tx.send(event).unwrap();
+        }
+        app.drain_events();
+        let status = &app.setup.status_message.as_ref().unwrap().text;
+        assert!(status.contains("53001"), "{status}");
     }
 }

@@ -4,19 +4,21 @@
 //! Triggered from the OSC inbound dispatch in `connection::process_message`
 //! after the gang engine has had its turn. Skipped entirely while the
 //! snapshot engine's dirty-suppression flag is active so memory recalls
-//! (snapshots, cues, macros) are never modified by pan link.
+//! (snapshots, cues) are never modified by pan link. What a macro writes
+//! isn't inbound, so it never comes through here.
 //!
 //! Pan-link bindings are per-input. When the moved input is a member of
-//! a smart-gang group whose `linked_sections` include `FaderMutePan`,
-//! the engine *fans out* the binding's aux writes to every sibling in
-//! that gang — using each sibling's current main-pan value (which the
-//! gang engine has already written) so Relative-mode gangs propagate
-//! correctly. Operators only have to set a binding once on a gang
-//! representative for every member's matching aux to follow.
+//! a smart-gang group that links pan (its own pan mode, not a section),
+//! the engine *fans out* the aux writes to every sibling in that gang —
+//! using each sibling's current main-pan value (which the gang engine
+//! has already written) so Relative-mode gangs propagate correctly.
+//! A sibling's auxes are those bound to the moved input and those bound
+//! to the sibling itself.
 //!
 //! Stereo / mono filter: mix-output buses must be stereo to be
 //! pan-linkable in Mode 2 / Mode 3 (iPad protocol active), since
-//! that's where the bus mode is discoverable. In Mode 1 (GP OSC only)
+//! that's where the bus mode is discoverable; one whose mode has not been
+//! reported counts as stereo. In Mode 1 (GP OSC only)
 //! the desk doesn't expose channel mode, so the auto-detection is
 //! bypassed and every aux is allowed. The operator can override on a
 //! per-aux basis via `PanLinkBindings.mono_overrides` — useful both
@@ -29,7 +31,7 @@
 //! the operator next enables the send — otherwise the aux pan would
 //! be whatever stale value it held while the send was off.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -37,10 +39,11 @@ use tracing::debug;
 
 use super::gang_manager::GangManager;
 use crate::console::console_tx::ConsoleTx;
+use crate::console::mirror_sync::Held;
 use crate::model::channel::ChannelId;
 use crate::model::config::ChannelMode;
 use crate::model::dirty_tracker::DirtyTracker;
-use crate::model::gang::GangGroup;
+use crate::model::gang::{GangGroup, GangPanMode};
 use crate::model::pan_link::PanLinkBindings;
 use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterSection, ParameterValue};
 use crate::model::state::ConsoleState;
@@ -107,8 +110,16 @@ impl PanLinkEngine {
 
     /// Process an inbound parameter update. Only main pan on input
     /// channels is interesting; everything else is a no-op.
-    pub async fn process_pan_update(&self, addr: &ParameterAddress, new_value: &ParameterValue) {
-        let writes = self.compute_pan_writes(addr, new_value).await;
+    ///
+    /// A gang sibling follows its own main pan, so it is left out while `held.sync`
+    /// doesn't vouch for that.
+    pub async fn process_pan_update(
+        &self,
+        addr: &ParameterAddress,
+        new_value: &ParameterValue,
+        held: Held<'_>,
+    ) {
+        let writes = self.compute_pan_writes_with(addr, new_value, held).await;
         if !writes.is_empty() {
             // info-level so it's visible without enabling debug, but
             // doesn't fire on every parameter — only when we actually
@@ -120,7 +131,8 @@ impl PanLinkEngine {
             );
         }
         for (target, value) in writes {
-            self.send_to_console(&target, &value).await;
+            held.release(&target);
+            self.send_to_console(&target, &value, held).await;
         }
     }
 
@@ -129,15 +141,16 @@ impl PanLinkEngine {
     /// the targets without needing to capture OSC sends.
     ///
     /// The list always starts with the moved input's own bindings (if
-    /// any), then appends the same auxes for every pan-shared gang
-    /// sibling, using each sibling's *current* main-pan value rather
+    /// any), then appends the same auxes and the sibling's own for every
+    /// pan-shared gang sibling, using each sibling's *current* main-pan value rather
     /// than the moved input's. This matters for Relative-mode gangs
     /// where siblings shift by the same delta but end up at different
     /// absolute pans.
-    async fn compute_pan_writes(
+    async fn compute_pan_writes_with(
         &self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
+        held: Held<'_>,
     ) -> Vec<(ParameterAddress, ParameterValue)> {
         let ChannelId::Input(input_n) = addr.channel else {
             return Vec::new();
@@ -152,16 +165,15 @@ impl PanLinkEngine {
             return Vec::new();
         }
 
-        // Snapshot the active aux list for the moved input plus the
-        // operator's mono-override set. The override blocks pan-link
-        // for marked auxes regardless of console-reported mode.
-        let (auxes, mono_overrides) = {
-            let b = self.bindings.read().await;
-            (b.auxes_for(input_n), b.mono_overrides.clone())
-        };
-        if auxes.is_empty() {
+        // Copy the bindings (a gang sibling may have some where the moved
+        // input has none) plus the operator's mono-override set. The override
+        // blocks pan-link for marked auxes regardless of console-reported mode.
+        let bindings = self.bindings.read().await.clone();
+        if bindings.active.is_empty() {
             return Vec::new();
         }
+        let mono_overrides = &bindings.mono_overrides;
+        let auxes = bindings.auxes_for(input_n);
 
         // Copy the gangs before taking the state lock, and never hold both:
         // the inbound path used to take them in the opposite order, and the
@@ -169,15 +181,10 @@ impl PanLinkEngine {
         let moved = ChannelId::Input(input_n);
         let (pan_gangs, sends_gangs): (Vec<GangGroup>, Vec<GangGroup>) = {
             let gm = self.gang_manager.read().await;
-            let copy = |section| {
-                gm.find_gangs_for_channel_and_section(&moved, &section)
-                    .into_iter()
-                    .cloned()
-                    .collect()
-            };
+            let copy = |gangs: Vec<&GangGroup>| gangs.into_iter().cloned().collect();
             (
-                copy(ParameterSection::FaderMutePan),
-                copy(ParameterSection::Sends),
+                copy(gm.find_gangs_for_channel_pan(&moved)),
+                copy(gm.find_gangs_for_channel_and_section(&moved, &ParameterSection::Sends)),
             )
         };
 
@@ -185,18 +192,19 @@ impl PanLinkEngine {
         let mix_modes = state.config.mix_output_modes.clone();
         let mix_types = state.config.mix_output_types.clone();
 
-        // Build the (channel, pan_value) targets list. The moved input
+        // Build the (channel, pan_value, auxes) targets list. The moved input
         // is always first; gang siblings follow according to two rules:
         //
-        //  1. **FaderMutePan-shared** siblings — the gang shares the
-        //     main pan, so each sibling's own main pan was just
-        //     updated by the gang engine. Pan-link writes the
+        //  1. **Pan-shared** siblings — the gang links the main pan
+        //     (its pan mode is not Off), so each sibling's own main pan
+        //     was just updated by the gang engine. Pan-link writes the
         //     sibling's `SendPan(X)` = sibling's main pan (read from
-        //     state), so the aux follows the new main pan.
+        //     state), so the aux follows the new main pan. That goes for
+        //     the auxes bound to the sibling itself, too.
         //
         //  2. **Sends-shared** siblings — the gang shares aux send
         //     levels / pans across members. The sibling's main pan
-        //     didn't move (FaderMutePan isn't shared), but the gang's
+        //     didn't move (pan isn't shared), but the gang's
         //     Sends rule says all members must hold the same send
         //     pan. Pan-link writes the sibling's `SendPan(X)` = A's
         //     new pan (Absolute mode). Relative-mode Sends gangs
@@ -204,16 +212,21 @@ impl PanLinkEngine {
         //     `SendPan(X)` to compute a per-sibling delta.
         //
         // Dedupe by sibling channel number so a sibling that appears
-        // in both a FaderMutePan gang AND a Sends gang only generates
-        // one write — FaderMutePan wins because its rule is processed
+        // in both a pan-linked gang AND a Sends gang only generates
+        // one write — the pan link wins because its rule is processed
         // first (and in Absolute mode the two rules agree anyway).
-        let mut targets: Vec<(u16, ParameterValue)> = vec![(input_n, new_value.clone())];
+        let mut targets: Vec<(u16, ParameterValue, Vec<u16>)> =
+            vec![(input_n, new_value.clone(), auxes.clone())];
         let mut seen: HashSet<u16> = HashSet::new();
         seen.insert(input_n);
         {
-            // FaderMutePan-shared fan-out (sibling's own main pan).
+            // Pan-shared fan-out (sibling's own main pan).
             for gang in &pan_gangs {
-                if gang.paused {
+                // The gang engine leaves a Reversed gang alone unless it's a pair.
+                if gang.paused
+                    || (gang.effective_pan_mode() == GangPanMode::Reversed
+                        && gang.members.len() != 2)
+                {
                     continue;
                 }
                 for sibling in gang.other_members(&ChannelId::Input(input_n)) {
@@ -223,16 +236,20 @@ impl PanLinkEngine {
                     if !seen.insert(*sib_n) {
                         continue;
                     }
-                    let sib_pan = state
-                        .get(&ParameterAddress {
-                            channel: ChannelId::Input(*sib_n),
-                            parameter: ParameterPath::Pan,
-                        })
-                        .cloned();
+                    let sib_addr = ParameterAddress {
+                        channel: ChannelId::Input(*sib_n),
+                        parameter: ParameterPath::Pan,
+                    };
+                    if !held.sync.is_trusted(&sib_addr) {
+                        continue;
+                    }
+                    let sib_pan = state.get(&sib_addr).cloned();
                     if let Some(p) = sib_pan {
                         // Defensive clamp — see above.
                         let p = ParameterPath::Pan.clamp_value(p);
-                        targets.push((*sib_n, p));
+                        let own = bindings.auxes_for(*sib_n);
+                        let both: BTreeSet<u16> = auxes.iter().copied().chain(own).collect();
+                        targets.push((*sib_n, p, both.into_iter().collect()));
                     }
                     // If the sibling's main pan isn't in state yet,
                     // skip — we don't want to invent a value for an
@@ -257,7 +274,7 @@ impl PanLinkEngine {
                     if !seen.insert(*sib_n) {
                         continue;
                     }
-                    targets.push((*sib_n, a_pan.clone()));
+                    targets.push((*sib_n, a_pan.clone(), auxes.clone()));
                 }
             }
         }
@@ -266,12 +283,13 @@ impl PanLinkEngine {
         // mode of mix-output buses isn't reported, so we can't tell
         // mono from stereo — assume stereo and let the operator decide
         // by binding (or not) in the Pan Link tab. Mode 2 / Mode 3
-        // (iPad protocol active) still enforces the stereo filter.
+        // (iPad protocol active) still enforces the stereo filter, for
+        // the buses whose mode the console has reported.
         let assume_all_stereo = !self.tx.has_pad();
 
         let mut writes: Vec<(ParameterAddress, ParameterValue)> = Vec::new();
-        for (ch_n, pan_value) in targets {
-            for &aux in &auxes {
+        for (ch_n, pan_value, auxes) in targets {
+            for aux in auxes {
                 // Operator's manual mono-mark always wins.
                 if mono_overrides.contains(&aux) {
                     continue;
@@ -285,7 +303,7 @@ impl PanLinkEngine {
                     || idx0
                         .and_then(|i| mix_modes.get(i))
                         .map(|m| *m == ChannelMode::Stereo)
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                 if !is_stereo {
                     continue;
                 }
@@ -308,14 +326,35 @@ impl PanLinkEngine {
         writes
     }
 
-    async fn send_to_console(&self, addr: &ParameterAddress, value: &ParameterValue) {
+    #[cfg(test)]
+    async fn compute_pan_writes(
+        &self,
+        addr: &ParameterAddress,
+        new_value: &ParameterValue,
+    ) -> Vec<(ParameterAddress, ParameterValue)> {
+        let sync = crate::console::mirror_sync::MirrorSync::default();
+        let held = Held {
+            sync: &sync,
+            automation: None,
+            changed: None,
+        };
+        self.compute_pan_writes_with(addr, new_value, held).await
+    }
+
+    async fn send_to_console(
+        &self,
+        addr: &ParameterAddress,
+        value: &ParameterValue,
+        held: Held<'_>,
+    ) {
         // Gate the optimistic mirror update on success so a failed send
         // doesn't leave the mirror ahead of the desk.
         let sent = self.tx.send_parameter_logged("PanLink", addr, value).await;
         // Optimistically reflect our own send into the mirror — the desk doesn't
         // echo OSC-set values back (mirrors the gang engine's mirror update).
         if sent {
-            self.state.write().await.update(addr.clone(), value.clone());
+            let old = self.state.write().await.update(addr.clone(), value.clone());
+            held.note_set(addr, old.as_ref(), value);
         }
     }
 }
@@ -324,7 +363,6 @@ impl PanLinkEngine {
 mod tests {
     use super::*;
     use crate::model::config::ConsoleConfig;
-    use crate::model::gang::GangGroup;
     use std::net::SocketAddr;
 
     fn make_engine() -> PanLinkEngine {
@@ -484,6 +522,75 @@ mod tests {
         assert_eq!(writes[0].0, send_pan_addr(1, 5));
     }
 
+    /// The gang's pan mode decides whether siblings follow, whatever sections
+    /// it links.
+    #[tokio::test]
+    async fn the_gangs_pan_mode_decides_the_fan_out() {
+        for (section, mode, follows) in [
+            (ParameterSection::FaderMutePan, GangPanMode::Off, false),
+            (ParameterSection::Eq, GangPanMode::On, true),
+            (ParameterSection::Eq, GangPanMode::Reversed, true),
+        ] {
+            let engine = make_engine();
+            engine.bindings.write().await.set_active(1, 5, true);
+            let mut group = GangGroup::new(
+                "Vox".into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([section]),
+            );
+            group.pan_mode = Some(mode);
+            engine.gang_manager.write().await.add_group(group);
+            engine
+                .state
+                .write()
+                .await
+                .update(pan_addr(2), ParameterValue::Float(-0.5));
+
+            let writes = engine
+                .compute_pan_writes(&pan_addr(1), &ParameterValue::Float(0.5))
+                .await;
+            let sibling = writes.iter().find(|(a, _)| *a == send_pan_addr(2, 5));
+            assert_eq!(
+                sibling.map(|(_, v)| v),
+                follows.then_some(&ParameterValue::Float(-0.5)),
+                "pan {mode:?}"
+            );
+        }
+    }
+
+    /// A sibling moved by the gang takes its own bound auxes along, also when
+    /// the input the operator moved has none.
+    #[tokio::test]
+    async fn a_siblings_own_bindings_follow_its_pan() {
+        let engine = make_engine();
+        engine.bindings.write().await.set_active(2, 6, true);
+        engine.gang_manager.write().await.add_group(GangGroup::new(
+            "Vox".into(),
+            vec![ChannelId::Input(1), ChannelId::Input(2)],
+            HashSet::from([ParameterSection::FaderMutePan]),
+        ));
+        engine
+            .state
+            .write()
+            .await
+            .update(pan_addr(2), ParameterValue::Float(0.3));
+        let (pan, to) = (pan_addr(1), ParameterValue::Float(0.5));
+        let moved = || engine.compute_pan_writes(&pan, &to);
+
+        let on_sibling = |aux| (send_pan_addr(2, aux), ParameterValue::Float(0.3));
+        assert_eq!(moved().await, vec![on_sibling(6)]);
+
+        engine.bindings.write().await.set_active(1, 5, true);
+        assert_eq!(
+            moved().await,
+            vec![
+                (send_pan_addr(1, 5), ParameterValue::Float(0.5)),
+                on_sibling(5),
+                on_sibling(6),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn dedupes_sibling_in_multiple_gangs() {
         let engine = make_engine();
@@ -544,6 +651,22 @@ mod tests {
             .compute_pan_writes(&pan_addr(1), &ParameterValue::Float(0.5))
             .await;
         assert!(writes.is_empty());
+    }
+
+    /// Audit console-link-4: with the iPad port silent and no modes in the
+    /// show, pan link skipped every aux without a word.
+    #[tokio::test]
+    async fn an_aux_with_no_reported_mode_counts_as_stereo() {
+        let mut engine = make_engine();
+        attach_dummy_ipad_sender(&mut engine).await;
+        engine.state.write().await.config.mix_output_modes = Vec::new();
+        engine.bindings.write().await.set_active(1, 5, true);
+
+        let writes = engine
+            .compute_pan_writes(&pan_addr(1), &ParameterValue::Float(0.5))
+            .await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, send_pan_addr(1, 5));
     }
 
     #[tokio::test]

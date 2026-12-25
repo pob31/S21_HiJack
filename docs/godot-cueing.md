@@ -96,6 +96,10 @@ console, is the snapshot's cue in Go.dot. The status line says what Go.dot answe
 recall cue created: Recall 'Verse 1' (1 message)*), or Go.dot's reason for refusing (`locked`,
 `unknown-id`, ...), or that it did not answer within 2 s.
 
+If an answer is lost, or a long capture stops part-way, the cue may be in Go.dot all the same,
+perhaps without its last messages. The app keeps the identifier then too, so capturing again
+completes that cue instead of making a second one.
+
 A long console capture is sent in several datagrams of at most 1,200 bytes, the first carrying
 the cue's head, the rest appending to the same cue; each waits for Go.dot's answer.
 
@@ -152,7 +156,6 @@ Go.dot:
 | Panic | `run/killAll` (double Esc) |
 | Pause, Resume | nothing: Go.dot has no pause or resume of everything, and the step fails with a sentence saying so |
 
-Headless sends these to Go.dot as well in a Go.dot show (a QLab show still drops them headless,
-as it always has). Under Go.dot the Macros tab names the steps by what they send: "Go.dot: GO",
+Headless sends these to Go.dot as well in a Go.dot show, and to QLab in a QLab show. Under Go.dot the Macros tab names the steps by what they send: "Go.dot: GO",
 "Go.dot: GO cue #", "Go.dot: Esc", "Go.dot: double Esc", and "QLab Pause (not sent to Go.dot)" and
 "QLab Resume (not sent to Go.dot)" for the two that Go.dot does not take.

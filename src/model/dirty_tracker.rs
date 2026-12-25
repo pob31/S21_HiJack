@@ -27,17 +27,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::channel::ChannelId;
-use super::parameter::{ParameterAddress, ParameterPath, ParameterSection};
+use super::parameter::{ParameterAddress, ParameterPath, ParameterSection, ParameterValue};
 
 /// Per-channel dirty parameter set, with suppression and a monotonic
 /// generation counter the UI uses to decide when to refresh.
 #[derive(Debug, Default)]
 pub struct DirtyTracker {
     dirty: HashMap<ChannelId, HashSet<ParameterPath>>,
+    /// The operator's value of dirty cells that a macro has since written to
+    /// without being tracked. This, not the live value, is what to save.
+    kept: HashMap<ParameterAddress, ParameterValue>,
     /// While non-zero, `mark()` is a no-op. Suppression brackets any
-    /// daemon-initiated writes (snapshot recall, cue fire, macro playback, …)
+    /// daemon-initiated writes (snapshot recall, cue fire, palette step, …)
     /// so console echoes don't pollute the dirty set. A depth counter — not a
-    /// bool — so overlapping brackets (e.g. a macro running while a cue
+    /// bool — so overlapping brackets (e.g. a palette applied while a cue
     /// recalls) can nest safely: suppression only lifts when the LAST bracket
     /// closes. Shared with each [`SuppressionGuard`] so the guard can close
     /// its bracket on drop without the tracker's lock.
@@ -60,6 +63,7 @@ impl DirtyTracker {
         if self.is_suppressed() {
             return;
         }
+        self.kept.remove(addr);
         let inserted = self
             .dirty
             .entry(addr.channel.clone())
@@ -70,12 +74,25 @@ impl DirtyTracker {
         }
     }
 
+    /// An untracked write has replaced `value`: keep it if the cell is dirty.
+    pub fn keep_value(&mut self, addr: &ParameterAddress, value: ParameterValue) {
+        if self.is_dirty(&addr.channel, &addr.parameter) {
+            self.kept.entry(addr.clone()).or_insert(value);
+        }
+    }
+
+    /// See [`Self::keep_value`].
+    pub fn kept_values(&self) -> &HashMap<ParameterAddress, ParameterValue> {
+        &self.kept
+    }
+
     /// Clear every dirty cell. Bumps the generation if the set was non-empty.
     pub fn clear(&mut self) {
         if self.dirty.is_empty() {
             return;
         }
         self.dirty.clear();
+        self.kept.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -84,6 +101,8 @@ impl DirtyTracker {
     /// showing as changed and the live palette-absorb loop doesn't re-capture
     /// them. Bumps the generation if anything was removed.
     pub fn clear_channel_section(&mut self, channel: &ChannelId, section: ParameterSection) {
+        self.kept
+            .retain(|a, _| a.channel != *channel || a.parameter.section() != section);
         let mut changed = false;
         if let Some(paths) = self.dirty.get_mut(channel) {
             let before = paths.len();
@@ -113,7 +132,7 @@ impl DirtyTracker {
 
     /// Begin suppression. Every `mark` is a no-op until the returned guard
     /// is dropped. Guards nest, so overlapping suppressors (cue recall +
-    /// macro playback) can't turn marks back on while the other is still
+    /// palette step) can't turn marks back on while the other is still
     /// writing.
     ///
     /// The bracket closes on drop, so a recall that panics or whose future
@@ -130,7 +149,7 @@ impl DirtyTracker {
 
     /// True while the tracker is suppressing marks. The pan link engine
     /// uses this as a "recall in progress" guard so it doesn't fight
-    /// snapshot/cue/macro recalls.
+    /// snapshot/cue recalls.
     pub fn is_suppressed(&self) -> bool {
         self.suppress_depth.load(Ordering::SeqCst) > 0
     }
@@ -243,7 +262,7 @@ mod tests {
     #[test]
     fn suppression_nests_and_lifts_only_on_last_end() {
         let mut t = DirtyTracker::new();
-        // Two overlapping brackets (e.g. macro playback + cue recall).
+        // Two overlapping brackets (e.g. palette step + cue recall).
         let first = t.suppress();
         let last = t.suppress();
         drop(first); // first bracket closes — still suppressed

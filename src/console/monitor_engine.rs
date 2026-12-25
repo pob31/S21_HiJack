@@ -25,6 +25,10 @@ pub enum SendParam {
     On,
 }
 
+/// How long after a client's last refused move its true state is pushed. The
+/// Android app ignores what arrives within 300 ms of a touch.
+const REFUSED_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Processes monitoring client commands: validates permissions, forwards to
 /// the console, and publishes transport-neutral [`MonitorStateEvent`]s for the
 /// client-facing transports (the UDP fan-out today, WebSocket later) to deliver.
@@ -37,9 +41,19 @@ pub struct MonitorEngine {
     /// The last change a client made to each send `(input, aux)`, so the
     /// poll doesn't push it back to that client (audit A5).
     own_changes: std::sync::Mutex<HashMap<(u16, u16), OwnChange>>,
-    /// When each client last got a full snapshot, so a heartbeat only brings
-    /// one every [`HEARTBEAT_RESYNC`] (audit A5).
-    snapshots: std::sync::Mutex<HashMap<ClientEndpoint, std::time::Instant>>,
+    /// Sends (input, aux) and aux masters (`None`, aux) a client tried to move
+    /// in Offline mode, and when last. Their true state is pushed once it has
+    /// let go ([`REFUSED_QUIET`]), or it would go on from a level the desk
+    /// never got.
+    refused: std::sync::Mutex<HashMap<(Option<u16>, u16), std::time::Instant>>,
+    /// When each client last got a full snapshot and the auxes and inputs in
+    /// it, so a heartbeat only brings one every [`HEARTBEAT_RESYNC`] or once
+    /// the profile's channels or their order have changed (audit A5).
+    snapshots: std::sync::Mutex<HashMap<ClientEndpoint, (std::time::Instant, Vec<u16>, Vec<u16>)>>,
+    /// Whether the desk was live at the last poll.
+    last_link: std::sync::Mutex<Option<bool>>,
+    /// The input and aux names last pushed.
+    last_names: std::sync::Mutex<HashMap<ChannelId, String>>,
 }
 
 /// A client's own change to one field of a send.
@@ -58,6 +72,16 @@ const OWN_CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1)
 /// heartbeat used to, every 10 s; a phone that missed an update (UDP) is still
 /// put right within a minute.
 const HEARTBEAT_RESYNC: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The inputs a client sees, in its profile's order.
+fn visible_inputs(client: &MonitorClient, state: &ConsoleState) -> Vec<u16> {
+    if client.visible_inputs.is_empty() {
+        // All the desk's inputs (not a fixed 60: audit M15).
+        (1..=state.config.input_channel_count).collect()
+    } else {
+        client.visible_inputs.clone()
+    }
+}
 
 impl MonitorEngine {
     pub fn new(
@@ -79,7 +103,10 @@ impl MonitorEngine {
             tx,
             events,
             own_changes: Default::default(),
+            refused: Default::default(),
             snapshots: Default::default(),
+            last_link: Default::default(),
+            last_names: Default::default(),
         }
     }
 
@@ -120,9 +147,15 @@ impl MonitorEngine {
                 }
                 // Each heartbeat is a Connect: only a new connection is news
                 // (audit M13: this logged at info every 10 s per phone).
-                let was_connected = manager
-                    .find_by_name(&client_name)
-                    .is_some_and(|c| c.is_connected() && c.endpoint == Some(endpoint));
+                let was_connected =
+                    manager
+                        .find_by_name(&client_name)
+                        .is_some_and(|c| match endpoint {
+                            ClientEndpoint::Udp(addr) => c.live_phones().any(|a| a == addr),
+                            ClientEndpoint::Ws(_) => {
+                                c.is_connected() && c.endpoint == Some(endpoint)
+                            }
+                        });
                 manager.update_last_seen(&client_name, endpoint);
                 if was_connected {
                     debug!(name = %client_name, ?endpoint, "Monitor client heartbeat");
@@ -131,18 +164,23 @@ impl MonitorEngine {
                 }
 
                 // Full permitted state for a new connection; for a heartbeat
-                // only now and then (audit A5).
+                // only now and then, or if its channels changed (audit A5).
+                let Some(client) = manager.find_by_name(&client_name).cloned() else {
+                    return;
+                };
+                let inputs = visible_inputs(&client, &*self.state.read().await);
                 let resync_due = self
                     .snapshots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&endpoint)
-                    .is_none_or(|at| at.elapsed() >= HEARTBEAT_RESYNC);
-                if (!was_connected || resync_due)
-                    && let Some(client) = manager.find_by_name(&client_name)
-                {
-                    let client = client.clone();
-                    self.publish_client_state(&client).await;
+                    .is_none_or(|(at, sent_auxes, sent_inputs)| {
+                        at.elapsed() >= HEARTBEAT_RESYNC
+                            || *sent_auxes != client.permitted_auxes
+                            || *sent_inputs != inputs
+                    });
+                if !was_connected || resync_due {
+                    self.publish_client_state(&client, endpoint).await;
                 }
             }
             MonitorCommand::RequestState {
@@ -152,7 +190,7 @@ impl MonitorEngine {
                 manager.update_last_seen(&client_name, endpoint);
                 if let Some(client) = manager.find_by_name(&client_name) {
                     let client = client.clone();
-                    self.publish_client_state(&client).await;
+                    self.publish_client_state(&client, endpoint).await;
                 } else {
                     warn_throttled!(name = %client_name, "Monitor state: unknown client");
                 }
@@ -171,6 +209,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::Level,
                     ParameterValue::Float(value),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -189,6 +228,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::Pan,
                     ParameterValue::Float(value),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -207,6 +247,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::On,
                     ParameterValue::Bool(on),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -260,11 +301,7 @@ impl MonitorEngine {
             MonitorCommand::QueryConsoleStatus { endpoint } => {
                 // A live link, as the web Welcome reports it. Every caller
                 // used to pass `true` (audit, missed Low).
-                let connected = matches!(
-                    self.state.read().await.health,
-                    crate::model::state::ConnectionHealth::Connected
-                        | crate::model::state::ConnectionHealth::Idle
-                );
+                let connected = self.desk_live(&*self.state.read().await);
                 self.publish(MonitorStateEvent::ConsoleStatus {
                     endpoint,
                     connected,
@@ -326,12 +363,22 @@ impl MonitorEngine {
         // intent without waiting for the network round-trip. UDP sendto
         // rarely fails in practice; on failure the next echo from the
         // console (or another operator action) heals any discrepancy.
+        // Not in Offline mode, where the desk won't get it.
+        if self.tx.is_offline() {
+            self.note_refused(None, aux_ch);
+            return;
+        }
         self.state.write().await.update(addr.clone(), value.clone());
 
         // Forward to console via GP OSC (with iPad fallback)
         self.tx
             .send_parameter_logged("Monitor aux", &addr, &value)
             .await;
+    }
+
+    /// Whether moves reach the desk: the link is live and not in offline mode.
+    fn desk_live(&self, state: &ConsoleState) -> bool {
+        state.health.is_live() && !self.tx.is_offline()
     }
 
     /// Whether the desk has this input (if given) and aux. A profile with an
@@ -344,7 +391,8 @@ impl MonitorEngine {
             && ChannelId::Aux(aux).is_within_bounds(config)
     }
 
-    /// Process a send parameter change: validate, forward, echo.
+    /// Process a send parameter change from `source`: validate, forward, echo.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_send_change(
         &self,
         client_name: &str,
@@ -352,6 +400,7 @@ impl MonitorEngine {
         aux_ch: u16,
         param: SendParam,
         value: ParameterValue,
+        source: ClientEndpoint,
         manager: &MonitorManager,
     ) {
         // NaN or ±inf from a phone (OSC) or a browser (JSON `1e39` parses as
@@ -365,10 +414,7 @@ impl MonitorEngine {
             warn_throttled!(name = %client_name, input_ch, aux_ch, "Monitor send change: no such input or aux on the desk");
             return;
         }
-        // Validate, and capture the originating endpoint so the echo can skip
-        // the source. `update_last_seen` ran just before this, so a connected
-        // client has its endpoint set.
-        let source = match manager.find_by_name(client_name) {
+        match manager.find_by_name(client_name) {
             Some(c) => {
                 if !c.is_permitted(input_ch, aux_ch) {
                     warn_throttled!(
@@ -377,13 +423,12 @@ impl MonitorEngine {
                     );
                     return;
                 }
-                c.endpoint
             }
             None => {
                 warn_throttled!(name = %client_name, "Monitor send change: unknown client");
                 return;
             }
-        };
+        }
 
         // Forward to console.
         let forwarded = self
@@ -399,51 +444,45 @@ impl MonitorEngine {
             // Echo to other connected clients with overlapping aux permissions.
             // The fan-out/WS subscribers apply the per-client permission filter
             // and skip the source endpoint.
-            if let Some(source) = source {
-                self.own_changes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        (input_ch, aux_ch),
-                        OwnChange {
-                            source,
-                            param,
-                            value: value.clone(),
-                            at: std::time::Instant::now(),
-                        },
-                    );
-                self.publish(MonitorStateEvent::SendEcho {
-                    source,
-                    input: input_ch,
-                    aux: aux_ch,
-                    param,
-                    value,
-                });
-            }
+            self.own_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (input_ch, aux_ch),
+                    OwnChange {
+                        source,
+                        param,
+                        value: value.clone(),
+                        at: std::time::Instant::now(),
+                    },
+                );
+            self.publish(MonitorStateEvent::SendEcho {
+                source,
+                input: input_ch,
+                aux: aux_ch,
+                param,
+                value,
+            });
         }
     }
 
     /// Build and publish the full permitted-state snapshot for a client
-    /// (reply to `Connect`/`RequestState`). The transport delivers it to the
-    /// client identified by `client.endpoint`.
-    async fn publish_client_state(&self, client: &MonitorClient) {
-        let Some(endpoint) = client.endpoint else {
-            return;
-        };
+    /// (reply to `Connect`/`RequestState`), for the one that asked: several
+    /// phones and web pages may share a profile.
+    async fn publish_client_state(&self, client: &MonitorClient, endpoint: ClientEndpoint) {
+        let state = self.state.read().await;
+        let inputs = visible_inputs(client, &state);
         self.snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint, std::time::Instant::now());
-
-        let state = self.state.read().await;
-
-        // Determine input range
-        let inputs: Vec<u16> = if client.visible_inputs.is_empty() {
-            // All the desk's inputs (not a fixed 60: audit M15).
-            (1..=state.config.input_channel_count).collect()
-        } else {
-            client.visible_inputs.clone()
-        };
+            .insert(
+                endpoint,
+                (
+                    std::time::Instant::now(),
+                    client.permitted_auxes.clone(),
+                    inputs.clone(),
+                ),
+            );
 
         let mut sends = Vec::new();
         for &input in &inputs {
@@ -562,6 +601,11 @@ impl MonitorEngine {
             parameter,
         };
 
+        // Offline: the desk won't get it, so the mirror must not take it.
+        if self.tx.is_offline() {
+            self.note_refused(Some(input_ch), aux_ch);
+            return false;
+        }
         // Optimistic mirror update — see contract comment above.
         self.state.write().await.update(addr.clone(), value.clone());
 
@@ -602,6 +646,13 @@ impl MonitorEngine {
         }
     }
 
+    fn note_refused(&self, input: Option<u16>, aux: u16) {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((input, aux), std::time::Instant::now());
+    }
+
     /// PRD 5.7 step 5: Poll ConsoleState for send + aux parameter changes and push updates.
     /// Uses a generation counter to skip scanning when nothing changed.
     /// Per-parameter rate limited to 20Hz via `last_push_times`.
@@ -616,9 +667,45 @@ impl MonitorEngine {
     ) {
         let state = self.state.read().await;
 
+        // Neither the health nor offline mode moves the generation.
+        let live = self.desk_live(&state);
+        let was_live = self
+            .last_link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(live);
+        if was_live != Some(live) {
+            self.publish(MonitorStateEvent::ConsoleLink { connected: live });
+        }
+
+        // Controls a client moved without effect count as changed.
+        let mut corrections = false;
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(input, aux), at| {
+                if at.elapsed() < REFUSED_QUIET {
+                    return true;
+                }
+                // Not to be held back by the rate limit: this push isn't
+                // repeated.
+                match input {
+                    Some(input) => {
+                        last_send_state.remove(&(*input, *aux));
+                        last_push_times.remove(&(*input, *aux));
+                    }
+                    None => {
+                        last_aux_state.remove(aux);
+                        last_aux_push_times.remove(aux);
+                    }
+                }
+                corrections = true;
+                false
+            });
+
         // Skip entirely if nothing changed since the last complete poll.
         let current_gen = state.generation();
-        if current_gen == *last_generation {
+        if current_gen == *last_generation && !corrections {
             return;
         }
 
@@ -648,16 +735,30 @@ impl MonitorEngine {
             }
         }
 
+        let inputs = if has_all_inputs {
+            (1..=state.config.input_channel_count).collect()
+        } else {
+            inputs_of_interest
+        };
+
+        // Forget what no connected client sees: it isn't followed below, so a
+        // client that returns after it changed would miss a change back.
+        last_send_state
+            .retain(|(input, aux), _| inputs.contains(input) && auxes_of_interest.contains(aux));
+        last_aux_state.retain(|aux, _| auxes_of_interest.contains(aux));
+        self.last_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|channel, _| match channel {
+                ChannelId::Input(n) => inputs.contains(n),
+                ChannelId::Aux(n) => auxes_of_interest.contains(n),
+                _ => false,
+            });
+
         if auxes_of_interest.is_empty() {
             *last_generation = current_gen;
             return;
         }
-
-        let inputs: Vec<u16> = if has_all_inputs {
-            (1..=state.config.input_channel_count).collect()
-        } else {
-            inputs_of_interest.into_iter().collect()
-        };
 
         for &input in &inputs {
             for &aux in &auxes_of_interest {
@@ -719,6 +820,31 @@ impl MonitorEngine {
                     on,
                     skip,
                 });
+            }
+        }
+
+        // Names. They used to reach clients only in a full snapshot.
+        {
+            let mut last_names = self.last_names.lock().unwrap_or_else(|e| e.into_inner());
+            let channels = inputs
+                .iter()
+                .map(|&n| ChannelId::Input(n))
+                .chain(auxes_of_interest.iter().map(|&n| ChannelId::Aux(n)));
+            for channel in channels {
+                let addr = ParameterAddress {
+                    channel,
+                    parameter: ParameterPath::Name,
+                };
+                let Some(ParameterValue::String(name)) = state.get(&addr) else {
+                    continue;
+                };
+                if last_names.get(&addr.channel) != Some(name) {
+                    last_names.insert(addr.channel.clone(), name.clone());
+                    self.publish(MonitorStateEvent::NameState {
+                        channel: addr.channel,
+                        name: name.clone(),
+                    });
+                }
             }
         }
 
@@ -796,6 +922,7 @@ mod tests {
 
         let mut drummer = MonitorClient::new("Drummer".into(), vec![1, 2], vec![]);
         drummer.endpoint = Some(ClientEndpoint::Udp("192.168.1.100:9000".parse().unwrap()));
+        drummer.note_phone("192.168.1.100:9000".parse().unwrap());
         drummer.last_seen = Some(Instant::now());
         mgr.add_client(drummer);
 
@@ -1061,6 +1188,59 @@ mod tests {
         assert_eq!(state.read().await.parameter_count(), 1);
     }
 
+    /// A phone and a web page on one profile: each gets the state it asks for,
+    /// and a move on one is news to the other. Without its state, the page
+    /// shows every send off, and drags start from there.
+    #[tokio::test]
+    async fn a_phone_and_a_page_on_one_profile_are_told_apart() {
+        let local_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = OscSender::new(local_sock, "127.0.0.1:1".parse().unwrap());
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let (events, mut rx) = broadcast::channel(16);
+        let engine = MonitorEngine::new(state, sender, events);
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(MonitorClient::new("A".into(), vec![1], vec![5]));
+        let phone = ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap());
+        let page = ClientEndpoint::Ws(1);
+
+        for (cmd, to) in [
+            (
+                MonitorCommand::Connect {
+                    client_name: "A".into(),
+                    endpoint: phone,
+                },
+                phone,
+            ),
+            (
+                MonitorCommand::RequestState {
+                    client_name: "A".into(),
+                    endpoint: page,
+                },
+                page,
+            ),
+        ] {
+            engine.handle_command(cmd, &mut mgr).await;
+            match rx.try_recv() {
+                Ok(MonitorStateEvent::ClientState { endpoint, .. }) => assert_eq!(endpoint, to),
+                other => panic!("{other:?}"),
+            }
+        }
+        for from in [page, phone] {
+            let cmd = MonitorCommand::SetSendLevel {
+                client_name: "A".into(),
+                input_ch: 5,
+                aux_ch: 1,
+                value: -6.0,
+                endpoint: from,
+            };
+            engine.handle_command(cmd, &mut mgr).await;
+            match rx.try_recv() {
+                Ok(MonitorStateEvent::SendEcho { source, .. }) => assert_eq!(source, from),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// Audit M15: a send or aux the desk doesn't have is refused before it
     /// reaches the mirror, even for a profile that may see every input.
     #[tokio::test]
@@ -1147,6 +1327,7 @@ mod tests {
         let mut mgr = MonitorManager::new();
         let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
         client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
         client.last_seen = Some(Instant::now());
         mgr.add_client(client);
 
@@ -1207,6 +1388,192 @@ mod tests {
         assert!(poll!().is_empty());
     }
 
+    /// A value that changed while its client was away and changes back once it
+    /// has returned is pushed, though the last push had the same value. The
+    /// other client, on another aux, stays connected throughout.
+    #[tokio::test]
+    async fn a_change_back_after_a_reconnect_is_pushed() {
+        let (engine, state, mut rx, mut mgr, _console) = engine_with_two_clients().await;
+        let b = mgr.find_by_name_mut("B").unwrap();
+        b.permitted_auxes = vec![2];
+        let level = ParameterAddress {
+            channel: ChannelId::Input(5),
+            parameter: ParameterPath::SendLevel(2),
+        };
+        let fader = ParameterAddress {
+            channel: ChannelId::Aux(2),
+            parameter: ParameterPath::Fader,
+        };
+        let name = ParameterAddress {
+            channel: ChannelId::Aux(2),
+            parameter: ParameterPath::Name,
+        };
+        let (mut sends, mut auxes, mut generation, mut send_times, mut aux_times) = (
+            HashMap::new(),
+            HashMap::new(),
+            0,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        // Sets all three, polls, and returns how many of them were pushed.
+        macro_rules! set_and_poll {
+            ($db:expr, $name:expr) => {{
+                {
+                    let mut st = state.write().await;
+                    st.update(level.clone(), ParameterValue::Float($db));
+                    st.update(fader.clone(), ParameterValue::Float($db));
+                    st.update(name.clone(), ParameterValue::String($name.into()));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                engine
+                    .poll_and_push_state_changes(
+                        &mut sends,
+                        &mut auxes,
+                        &mut generation,
+                        &mut send_times,
+                        &mut aux_times,
+                        &mgr,
+                    )
+                    .await;
+                let mut pushed = 0;
+                while let Ok(event) = rx.try_recv() {
+                    pushed += match event {
+                        MonitorStateEvent::SendState {
+                            input: 5, aux: 2, ..
+                        }
+                        | MonitorStateEvent::AuxState { aux: 2, .. }
+                        | MonitorStateEvent::NameState {
+                            channel: ChannelId::Aux(2),
+                            ..
+                        } => 1,
+                        _ => 0,
+                    };
+                }
+                pushed
+            }};
+        }
+
+        assert_eq!(set_and_poll!(-20.0, "Keys"), 3);
+        mgr.find_by_name_mut("B").unwrap().last_seen = None;
+        assert_eq!(set_and_poll!(-6.0, "Piano"), 0);
+        mgr.find_by_name_mut("B").unwrap().last_seen = Some(Instant::now());
+        assert_eq!(set_and_poll!(-20.0, "Keys"), 3);
+    }
+
+    /// Polls `engine` once with fresh bookkeeping and returns the desk-link
+    /// and name events.
+    async fn poll_link_and_names(
+        engine: &MonitorEngine,
+        rx: &mut broadcast::Receiver<MonitorStateEvent>,
+        generation: &mut u64,
+        mgr: &MonitorManager,
+    ) -> (Vec<bool>, Vec<(ChannelId, String)>) {
+        engine
+            .poll_and_push_state_changes(
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                generation,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                mgr,
+            )
+            .await;
+        let (mut links, mut names) = (Vec::new(), Vec::new());
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                MonitorStateEvent::ConsoleLink { connected } => links.push(connected),
+                MonitorStateEvent::NameState { channel, name } => names.push((channel, name)),
+                _ => {}
+            }
+        }
+        (links, names)
+    }
+
+    /// Losing the desk and entering offline mode are published once each,
+    /// although neither changes a parameter; a status query says the same.
+    #[tokio::test]
+    async fn losing_the_desk_or_going_offline_is_published() {
+        use crate::model::state::ConnectionHealth;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sender = OscSender::new(socket, "127.0.0.1:1".parse().unwrap());
+        let offline = Arc::new(AtomicBool::new(false));
+        sender.set_offline_flag(offline.clone());
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let (events, mut rx) = broadcast::channel(64);
+        let engine = MonitorEngine::new(state.clone(), sender, events);
+        let mut mgr = MonitorManager::new();
+        let mut generation = 0;
+        macro_rules! links {
+            () => {
+                poll_link_and_names(&engine, &mut rx, &mut generation, &mgr)
+                    .await
+                    .0
+            };
+        }
+
+        assert_eq!(links!(), vec![false], "no desk yet");
+        state.write().await.health = ConnectionHealth::Connected;
+        assert_eq!(links!(), vec![true]);
+        state.write().await.health = ConnectionHealth::Idle;
+        assert!(links!().is_empty(), "a quiet desk is still there");
+        state.write().await.health = ConnectionHealth::Lost;
+        assert_eq!(links!(), vec![false]);
+        state.write().await.health = ConnectionHealth::Connected;
+        assert_eq!(links!(), vec![true]);
+        offline.store(true, Ordering::Relaxed);
+        assert_eq!(links!(), vec![false]);
+
+        let endpoint = ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap());
+        engine
+            .handle_command(MonitorCommand::QueryConsoleStatus { endpoint }, &mut mgr)
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MonitorStateEvent::ConsoleStatus {
+                connected: false,
+                ..
+            })
+        ));
+    }
+
+    /// A name received or changed after the client's snapshot is pushed, once.
+    #[tokio::test]
+    async fn name_changes_are_pushed() {
+        let (engine, state, mut rx, mut mgr, _console) = engine_with_two_clients().await;
+        // Both clients see inputs 5 and 6 only.
+        for client in mgr.clients.values_mut() {
+            client.visible_inputs = vec![5, 6];
+        }
+        let mut generation = 0;
+        macro_rules! names {
+            () => {
+                poll_link_and_names(&engine, &mut rx, &mut generation, &mgr)
+                    .await
+                    .1
+            };
+        }
+        let rename = async |channel: ChannelId, name: &str| {
+            state.write().await.update(
+                ParameterAddress {
+                    channel,
+                    parameter: ParameterPath::Name,
+                },
+                ParameterValue::String(name.into()),
+            );
+        };
+
+        rename(ChannelId::Input(5), "Kick").await;
+        rename(ChannelId::Input(9), "Not theirs").await;
+        assert_eq!(names!(), vec![(ChannelId::Input(5), "Kick".to_string())]);
+        rename(ChannelId::Aux(1), "Drums").await;
+        assert_eq!(names!(), vec![(ChannelId::Aux(1), "Drums".to_string())]);
+        rename(ChannelId::Input(5), "Snare").await;
+        assert_eq!(names!(), vec![(ChannelId::Input(5), "Snare".to_string())]);
+        assert!(names!().is_empty());
+    }
+
     /// An engine whose console link reaches a real socket (so forwards
     /// succeed), with clients A and B connected on aux 1.
     async fn engine_with_two_clients() -> (
@@ -1228,6 +1595,7 @@ mod tests {
             c.endpoint = Some(ClientEndpoint::Udp(
                 format!("127.0.0.1:{port}").parse().unwrap(),
             ));
+            c.note_phone(format!("127.0.0.1:{port}").parse().unwrap());
             c.last_seen = Some(Instant::now());
             mgr.add_client(c);
         }
@@ -1353,11 +1721,81 @@ mod tests {
             )
             .await;
         assert_eq!(snapshots(), 1, "an explicit request");
+
+        // A profile the operator changed or reordered comes with the next
+        // heartbeat, once.
+        for auxes in [vec![1, 2], vec![2, 1]] {
+            mgr.find_by_name_mut("A").unwrap().permitted_auxes = auxes;
+            engine.handle_command(connect(), &mut mgr).await;
+            assert_eq!(snapshots(), 1, "a changed profile");
+            engine.handle_command(connect(), &mut mgr).await;
+            assert_eq!(snapshots(), 0, "and then heartbeats again");
+        }
     }
 
     /// A send the desk hasn't reported yet reads as off, never 0 dB: clients
     /// drag relative to the value shown, so a false unity would turn a nudge
     /// on a muted send into about −3 dB in someone's ears (audit R0).
+    /// A move made in Offline mode goes nowhere. The client is told so once it
+    /// has let go, although nothing else has changed.
+    #[tokio::test]
+    async fn a_move_refused_offline_is_put_right_at_the_client() {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sender = OscSender::new(socket, "127.0.0.1:1".parse().unwrap());
+        sender.set_offline_flag(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(5),
+            parameter: ParameterPath::SendLevel(1),
+        };
+        state
+            .write()
+            .await
+            .update(addr, ParameterValue::Float(-10.0));
+        let (events, mut rx) = broadcast::channel(64);
+        let engine = MonitorEngine::new(state, sender, events);
+        let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
+        client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
+        client.last_seen = Some(Instant::now());
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(client);
+
+        let (mut sends, mut auxes) = (HashMap::new(), HashMap::new());
+        let (mut send_times, mut aux_times) = (HashMap::new(), HashMap::new());
+        let mut generation = 0;
+        let mut pushed = Vec::new();
+        for ms in (0..700).step_by(10) {
+            // A drag of 100 ms, once the first state is out.
+            if (100..200).contains(&ms) {
+                let value = ParameterValue::Float(-40.0);
+                assert!(
+                    !engine
+                        .forward_send_change(5, 1, SendParam::Level, &value)
+                        .await
+                );
+            }
+            engine
+                .poll_and_push_state_changes(
+                    &mut sends,
+                    &mut auxes,
+                    &mut generation,
+                    &mut send_times,
+                    &mut aux_times,
+                    &mgr,
+                )
+                .await;
+            while let Ok(event) = rx.try_recv() {
+                if let MonitorStateEvent::SendState { level, .. } = event {
+                    pushed.push((ms, level));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pushed.len(), 2, "{pushed:?}");
+        assert!(pushed[1].0 > 400 && pushed[1].1 == -10.0, "{pushed:?}");
+    }
+
     #[tokio::test]
     async fn unmirrored_sends_read_as_off() {
         let local_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1367,10 +1805,12 @@ mod tests {
         let engine = MonitorEngine::new(state.clone(), sender, events);
         let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
         client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
         client.last_seen = Some(Instant::now());
 
         // Snapshot: nothing mirrored at all.
-        engine.publish_client_state(&client).await;
+        let endpoint = client.endpoint.unwrap();
+        engine.publish_client_state(&client, endpoint).await;
         let mut snapshot = None;
         while let Ok(event) = rx.try_recv() {
             if let MonitorStateEvent::ClientState { snapshot: s, .. } = event {

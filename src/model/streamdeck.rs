@@ -95,6 +95,38 @@ impl StreamDeckButton {
         }
     }
 
+    /// Delete a step. The queued step stays queued; deleting the queued one
+    /// itself queues the one after it.
+    pub fn remove_step(&mut self, idx: usize) {
+        if idx >= self.steps.len() {
+            return;
+        }
+        self.steps.remove(idx);
+        if idx < self.current_step as usize {
+            self.current_step -= 1;
+        }
+        if self.current_step as usize >= self.steps.len() {
+            self.current_step = 0;
+        }
+    }
+
+    /// Move a step to another place. The queued step stays queued.
+    pub fn move_step(&mut self, from: usize, to: usize) {
+        if from >= self.steps.len() || to >= self.steps.len() {
+            return;
+        }
+        let item = self.steps.remove(from);
+        self.steps.insert(to, item);
+        let current = self.current_step as usize;
+        if current == from {
+            self.current_step = to as u32;
+        } else if from < current && current <= to {
+            self.current_step -= 1;
+        } else if to <= current && current < from {
+            self.current_step += 1;
+        }
+    }
+
     /// The step that will fire on the next press, if any.
     pub fn next_step(&self) -> Option<&StreamDeckStep> {
         if self.steps.is_empty() {
@@ -172,6 +204,43 @@ mod tests {
             current_step: 1,
         };
         assert_eq!(b.next_step().unwrap().macro_id, make_uuid(8));
+    }
+
+    fn four_steps(current_step: u32) -> StreamDeckButton {
+        StreamDeckButton {
+            steps: (0..4)
+                .map(|n| StreamDeckStep {
+                    macro_id: make_uuid(n),
+                    ..Default::default()
+                })
+                .collect(),
+            current_step,
+        }
+    }
+
+    /// Audit ui-editors-18.
+    #[test]
+    fn editing_steps_keeps_the_queued_one_queued() {
+        for current in 0..4u8 {
+            let queued = make_uuid(current);
+            for a in 0..4 {
+                let mut b = four_steps(current.into());
+                b.remove_step(a);
+                assert_eq!(b.steps.len(), 3);
+                if a == current as usize {
+                    let after = make_uuid((current + 1) % 4);
+                    assert_eq!(b.next_step().unwrap().macro_id, after);
+                } else {
+                    assert_eq!(b.next_step().unwrap().macro_id, queued);
+                }
+                for to in 0..4 {
+                    let mut b = four_steps(current.into());
+                    b.move_step(a, to);
+                    assert_eq!(b.steps[to].macro_id, make_uuid(a as u8));
+                    assert_eq!(b.next_step().unwrap().macro_id, queued);
+                }
+            }
+        }
     }
 
     #[test]

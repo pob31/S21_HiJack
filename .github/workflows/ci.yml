@@ -10,6 +10,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -39,11 +42,34 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
+      # --locked, as the release builds use: a stale Cargo.lock shows up here
+      # and not on release day.
       - name: cargo check
-        run: cargo check --all-targets
+        run: cargo check --all-targets --locked
 
       - name: cargo test
         run: cargo test --all-targets
+
+  # The oldest Rust the package says it builds with (rust-version in
+  # Cargo.toml; README.md names it too). Warnings don't fail it: older
+  # versions don't know every lint named in Cargo.toml.
+  msrv:
+    name: cargo check (Rust 1.89)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Linux build deps (libudev for hidapi-rs, libasound2 for midir)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libasound2-dev pkg-config
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - run: cargo check --all-targets --locked
 
   fmt:
     name: cargo fmt --check
@@ -77,6 +103,10 @@ jobs:
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
+    # The action publishes its result as a check, and fails when it can't.
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # NOTE: pinned at v2 (Node 20) deliberately — rustsec/audit-check has no

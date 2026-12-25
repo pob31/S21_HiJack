@@ -77,6 +77,9 @@ impl MonitorManager {
     pub fn update_last_seen(&mut self, name: &str, endpoint: ClientEndpoint) {
         if let Some(client) = self.find_by_name_mut(name) {
             client.last_seen = Some(Instant::now());
+            if let ClientEndpoint::Udp(addr) = endpoint {
+                client.note_phone(addr);
+            }
             client.endpoint = Some(endpoint);
             debug!(name, ?endpoint, "Monitor client heartbeat");
         }
@@ -188,6 +191,33 @@ mod tests {
         assert_eq!(client.endpoint, Some(ClientEndpoint::Udp(addr)));
         assert!(client.last_seen.is_some());
         assert!(client.is_connected());
+    }
+
+    /// Two phones and a web page on one profile: neither the other phone nor
+    /// the page takes the pushes away from a phone, until it is gone.
+    #[test]
+    fn every_phone_on_a_profile_is_kept() {
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(make_client("Drummer"));
+        let a: SocketAddr = "192.168.1.100:9000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.101:9000".parse().unwrap();
+        let phones = |mgr: &MonitorManager| {
+            let client = mgr.find_by_name("Drummer").unwrap();
+            client.live_phones().collect::<Vec<_>>()
+        };
+        for endpoint in [
+            ClientEndpoint::Udp(a),
+            ClientEndpoint::Udp(b),
+            ClientEndpoint::Ws(1),
+            ClientEndpoint::Udp(a),
+        ] {
+            mgr.update_last_seen("Drummer", endpoint);
+        }
+        assert_eq!(phones(&mgr), [b, a]);
+
+        let long_ago = Instant::now() - std::time::Duration::from_secs(60);
+        mgr.find_by_name_mut("Drummer").unwrap().phones[0].1 = long_ago;
+        assert_eq!(phones(&mgr), [a]);
     }
 
     #[test]

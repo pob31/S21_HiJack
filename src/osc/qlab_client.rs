@@ -66,6 +66,8 @@ pub enum QLabError {
     /// A `/cue/selected/uniqueID` query went unanswered within the timeout.
     /// The payload names which cue was being created, for context.
     Timeout(String),
+    /// The trigger port isn't open, so no reply could arrive. Nothing was sent.
+    NotListening,
 }
 
 impl std::fmt::Display for QLabError {
@@ -77,6 +79,9 @@ impl std::fmt::Display for QLabError {
                 f,
                 "QLab did not reply to the {ctx} uniqueID query within {} ms. {QLAB_REPLY_HELP}",
                 QUERY_TIMEOUT.as_millis()
+            ),
+            Self::NotListening => f.write_str(
+                "nothing sent. QLab's replies arrive on this app's trigger port, which is open only while connected to an S-Series console. Connect first",
             ),
         }
     }
@@ -162,8 +167,14 @@ impl QLabClient {
     /// unanswered (e.g. QLab isn't set up to reply on the trigger port, or
     /// its OSC passcode is rejecting us — see [`QLAB_REPLY_HELP`]).
     ///
+    /// Refuses with [`QLabError::NotListening`] when no reply could arrive:
+    /// it would leave an empty group in QLab.
+    ///
     /// Returns the total number of messages sent, for status reporting.
     pub async fn send_sequence(&self, sequence: &QLabCueSequence) -> Result<usize, QLabError> {
+        if !sequence.group_messages.is_empty() && !self.reply_bus.has_listener() {
+            return Err(QLabError::NotListening);
+        }
         let mut sent = 0usize;
 
         // ── Group cue ──
@@ -291,6 +302,7 @@ mod tests {
         let fake_port = fake_qlab.local_addr().unwrap().port();
 
         let bus = QLabReplyBus::default();
+        let _listening = bus.listening();
         let client = QLabClient::new("127.0.0.1", fake_port)
             .await
             .unwrap()
@@ -336,6 +348,29 @@ mod tests {
         assert_eq!(mv.1, vec![OscType::Int(1), OscType::String("UID-1".into())]);
     }
 
+    /// Audit osc-integration-7: with the trigger port closed, an export left an
+    /// empty group in QLab and blamed QLab's settings.
+    #[tokio::test]
+    async fn nothing_is_exported_while_no_reply_could_arrive() {
+        let fake_qlab = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bus = QLabReplyBus::default();
+        drop(bus.listening());
+        let client = QLabClient::new("127.0.0.1", fake_qlab.local_addr().unwrap().port())
+            .await
+            .unwrap()
+            .with_reply_bus(bus);
+        let seq = QLabCueSequence {
+            group_messages: vec![new_cue("/new", "group")],
+            network_cues: vec![],
+        };
+        let refused = client.send_sequence(&seq).await.unwrap_err();
+        assert!(matches!(refused, QLabError::NotListening), "{refused}");
+        let mut buf = [0u8; 256];
+        let heard =
+            tokio::time::timeout(Duration::from_millis(100), fake_qlab.recv_from(&mut buf)).await;
+        assert!(heard.is_err(), "something was sent to QLab");
+    }
+
     /// When QLab never replies, the export aborts with a Timeout error.
     #[tokio::test]
     async fn send_sequence_times_out_without_reply() {
@@ -347,10 +382,12 @@ mod tests {
             while fake_qlab.recv_from(&mut buf).await.is_ok() {}
         });
 
+        let bus = QLabReplyBus::default();
+        let _listening = bus.listening();
         let client = QLabClient::new("127.0.0.1", fake_port)
             .await
             .unwrap()
-            .with_reply_bus(QLabReplyBus::default())
+            .with_reply_bus(bus)
             .with_query_timeout(Duration::from_millis(50));
 
         let seq = QLabCueSequence {

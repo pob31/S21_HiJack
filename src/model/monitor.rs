@@ -4,6 +4,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::channel::ChannelId;
+
 /// Connection timeout: a client is considered disconnected after this duration of silence.
 const CONNECTION_TIMEOUT_SECS: u64 = 30;
 
@@ -42,6 +44,10 @@ pub struct MonitorClient {
     /// Timestamp of the last received message (runtime only).
     #[serde(skip)]
     pub last_seen: Option<Instant>,
+    /// The UDP clients (phones) on this profile and when each was last heard
+    /// (runtime only). Several may share it, also with web pages.
+    #[serde(skip)]
+    pub phones: Vec<(std::net::SocketAddr, Instant)>,
 }
 
 impl MonitorClient {
@@ -55,6 +61,7 @@ impl MonitorClient {
             pin: None,
             endpoint: None,
             last_seen: None,
+            phones: Vec::new(),
         }
     }
 
@@ -67,12 +74,40 @@ impl MonitorClient {
         aux_ok && input_ok
     }
 
+    /// Whether this input or aux is part of the client's view.
+    pub fn sees_channel(&self, channel: &ChannelId) -> bool {
+        match channel {
+            ChannelId::Input(n) => {
+                self.visible_inputs.is_empty() || self.visible_inputs.contains(n)
+            }
+            ChannelId::Aux(n) => self.permitted_auxes.contains(n),
+            _ => false,
+        }
+    }
+
     /// Whether the client is currently connected (has been seen within the timeout window).
     pub fn is_connected(&self) -> bool {
-        self.last_seen
-            .map(|t| t.elapsed().as_secs() < CONNECTION_TIMEOUT_SECS)
-            .unwrap_or(false)
+        self.last_seen.is_some_and(is_recent)
     }
+
+    /// A message came from the phone at `addr`.
+    pub fn note_phone(&mut self, addr: std::net::SocketAddr) {
+        self.phones
+            .retain(|(a, seen)| *a != addr && is_recent(*seen));
+        self.phones.push((addr, Instant::now()));
+    }
+
+    /// The phones using this profile now.
+    pub fn live_phones(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        self.phones
+            .iter()
+            .filter(|(_, seen)| is_recent(*seen))
+            .map(|(addr, _)| *addr)
+    }
+}
+
+fn is_recent(seen: Instant) -> bool {
+    seen.elapsed().as_secs() < CONNECTION_TIMEOUT_SECS
 }
 
 #[cfg(test)]

@@ -13,9 +13,11 @@ pub mod assets;
 pub mod oscquery;
 pub mod protocol;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -29,7 +31,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
@@ -39,7 +41,7 @@ use crate::console::monitor_event::MonitorStateEvent;
 use crate::console::monitor_manager::MonitorManager;
 use crate::model::cidr::{self, Ipv4Cidr};
 use crate::model::monitor::ClientEndpoint;
-use crate::model::state::{ConnectionHealth, ConsoleState};
+use crate::model::state::ConsoleState;
 use crate::osc::monitor_server::MonitorCommand;
 
 /// Shared handles the web server needs to bridge browsers to the monitor
@@ -70,6 +72,45 @@ pub struct WebContext {
 struct ServerState {
     ctx: WebContext,
     shutdown: CancellationToken,
+    /// Each open page's current connection, by the `page` id in its Hello.
+    pages: Pages,
+}
+
+/// Connection id and the token that ends it, per page.
+type Pages = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
+
+/// Spots frames that a dead network held up. The page stamps what it sends with
+/// its own clock; the quickest frame so far tells how far that is from ours.
+struct LinkDelay {
+    start: Instant,
+    least_ms: Option<f64>,
+}
+
+impl LinkDelay {
+    /// The page itself gives a connection up after 6 s without an answer.
+    const LATE_MS: f64 = 3000.0;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            least_ms: None,
+        }
+    }
+
+    /// Note a frame sent at `sent_ms`; true if it is an old one. Also true
+    /// once the page's clock has been set back, until it reconnects.
+    fn frame(&mut self, now: Instant, sent_ms: f64) -> bool {
+        let delay = now.duration_since(self.start).as_secs_f64() * 1000.0 - sent_ms;
+        let least = self.least_ms.map_or(delay, |least| least.min(delay));
+        self.least_ms = Some(least);
+        delay - least > Self::LATE_MS
+    }
+}
+
+/// When the page sent a message, by its own clock. Older pages don't say.
+#[derive(serde::Deserialize)]
+struct SentAt {
+    t: Option<f64>,
 }
 
 /// Start the web monitor server: static page + `/ws`, gated by a source-IP CIDR
@@ -108,6 +149,7 @@ pub async fn start_web_server(
         .with_state(ServerState {
             ctx,
             shutdown: cancel.clone(),
+            pages: Pages::default(),
         });
 
     tokio::spawn(async move {
@@ -175,7 +217,7 @@ async fn oscquery_handler(State(server): State<ServerState>, uri: axum::http::Ur
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(server): State<ServerState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, server.ctx, server.shutdown))
+    ws.on_upgrade(move |socket| handle_ws(socket, server))
 }
 
 /// Serialize a server message to a WebSocket text frame.
@@ -190,20 +232,25 @@ fn text(msg: &protocol::ServerMsg) -> Message {
 /// browser reconnects to the next server. Upgraded sessions aren't covered by
 /// the server's graceful shutdown, and used to stay "online" after a
 /// Disconnect, sending into a channel nothing read (audit M17).
-async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationToken) {
+async fn handle_ws(socket: WebSocket, server: ServerState) {
+    let ServerState {
+        ctx,
+        shutdown,
+        pages,
+    } = server;
     let id = ctx.conn_counter.fetch_add(1, Ordering::Relaxed);
     let endpoint = ClientEndpoint::Ws(id);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // 1. First frame must be a Hello.
-    let (name, pin) = loop {
+    let (name, pin, page) = loop {
         let frame = tokio::select! {
             () = shutdown.cancelled() => return,
             frame = ws_rx.next() => frame,
         };
         match frame {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<protocol::ClientMsg>(&t) {
-                Ok(protocol::ClientMsg::Hello { name, pin }) => break (name, pin),
+                Ok(protocol::ClientMsg::Hello { name, pin, page }) => break (name, pin, page),
                 _ => {
                     debug!(conn = id, "WS: first message was not a Hello; closing");
                     return;
@@ -232,18 +279,33 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
     };
     info!(conn = id, name = %perms.name, "WS: monitor client connected");
 
+    // A page that lost its link opens a new connection while the old one may
+    // still hold moves the network has yet to deliver. They must not arrive
+    // on top of newer ones, so the old connection ends here.
+    let replaced = CancellationToken::new();
+    if let Some(page) = &page {
+        let old = lock_pages(&pages).insert(page.clone(), (id, replaced.clone()));
+        if let Some((_, old)) = old {
+            old.cancel();
+        }
+    }
+
+    // Subscribe before the Welcome reads the desk's status, so a change right
+    // after it isn't missed, and before registering below, so the snapshot the
+    // engine publishes in response to Connect is captured.
+    let mut events_rx = ctx.events.subscribe();
+
     // 3. Welcome.
     if ws_tx
         .send(text(&welcome(&ctx, &perms).await))
         .await
         .is_err()
     {
+        forget_page(&pages, page.as_deref(), id);
         return;
     }
 
-    // 4. Subscribe BEFORE registering, so the snapshot the engine publishes in
-    //    response to Connect is captured by this connection.
-    let mut events_rx = ctx.events.subscribe();
+    // 4. Register with the engine.
     let _ = ctx
         .commands
         .send(MonitorCommand::Connect {
@@ -261,6 +323,10 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
         Result<protocol::ClientPerms, protocol::AuthErrorReason>,
     >(Ok(perms.clone()));
 
+    // Set by the read loop when a heartbeat is to be answered.
+    let answer = Arc::new(Notify::new());
+    let answer_w = answer.clone();
+
     // 5. Write task: broadcast events → filtered JSON → socket.
     let mut perms_w = perms.clone();
     let ctx_w = ctx.clone();
@@ -270,6 +336,9 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
     let mut write = tokio::spawn(async move {
         loop {
             let event = tokio::select! {
+                // In order: a heartbeat's answer comes after what it changed,
+                // and before a backlog of events.
+                biased;
                 () = shutdown_w.cancelled() => {
                     let _ = ws_tx
                         .send(Message::Close(Some(CloseFrame {
@@ -307,6 +376,12 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
                     }
                     continue;
                 }
+                () = answer_w.notified() => {
+                    if ws_tx.send(text(&protocol::ServerMsg::Pong)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 event = events_rx.recv() => event,
             };
             match event {
@@ -321,6 +396,11 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
                     // Fell behind: request a fresh snapshot to resync, never
                     // block peers or the desk.
                     debug!(conn = id, skipped = n, "WS: lagged, requesting resync");
+                    let connected = desk_live(&ctx_w, &*ctx_w.state.read().await);
+                    let status = protocol::ServerMsg::ConsoleStatus { connected };
+                    if ws_tx.send(text(&status)).await.is_err() {
+                        break;
+                    }
                     let _ = commands_w
                         .send(MonitorCommand::RequestState {
                             client_name: name_w.clone(),
@@ -334,8 +414,15 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
     });
 
     // 6. Read loop: socket → commands. Runs until the client goes away.
+    let mut link = LinkDelay::new(Instant::now());
     loop {
         tokio::select! {
+            // First, or frames already received would be read before it.
+            biased;
+            () = replaced.cancelled() => {
+                debug!(conn = id, "WS: replaced by the page's new connection");
+                break;
+            }
             // The write task sends the Close frame; wait for it below.
             () = shutdown.cancelled() => break,
             // If the write task ends (socket send failed, or the Close frame
@@ -344,6 +431,10 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
             frame = ws_rx.next() => {
                 match frame {
                     Some(Ok(Message::Text(t))) => {
+                        let held_up = serde_json::from_str::<SentAt>(&t)
+                            .ok()
+                            .and_then(|sent| sent.t)
+                            .is_some_and(|at| link.frame(Instant::now(), at));
                         match serde_json::from_str::<protocol::ClientMsg>(&t) {
                             Ok(protocol::ClientMsg::Heartbeat)
                             | Ok(protocol::ClientMsg::Hello { .. }) => {
@@ -363,8 +454,14 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
                                 if changed {
                                     let _ = perms_tx.send_replace(fresh);
                                 }
+                                answer.notify_one();
                             }
                             Ok(msg) => {
+                                if held_up && !matches!(msg, protocol::ClientMsg::RequestState) {
+                                    // The page reconnects and shows the real levels.
+                                    info!(conn = id, name = %perms.name, "WS: moves held up by a dead link; closing");
+                                    break;
+                                }
                                 if let Some(cmd) = protocol::to_command(&msg, &perms.name, endpoint) {
                                     let _ = ctx.commands.send(cmd).await;
                                 }
@@ -380,8 +477,30 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
         }
     }
 
+    forget_page(&pages, page.as_deref(), id);
     stop_write_task(write, shutdown.is_cancelled()).await;
     info!(conn = id, name = %perms.name, "WS: monitor client disconnected");
+}
+
+fn lock_pages(
+    pages: &Pages,
+) -> std::sync::MutexGuard<'_, HashMap<String, (u64, CancellationToken)>> {
+    pages.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drop the page's entry, unless a newer connection has taken it over.
+fn forget_page(pages: &Pages, page: Option<&str>, id: u64) {
+    let Some(page) = page else { return };
+    let mut pages = lock_pages(pages);
+    if pages.get(page).is_some_and(|(current, _)| *current == id) {
+        pages.remove(page);
+    }
+}
+
+/// "Connected" = a live link (healthy/idle ping) and not in offline mode, not
+/// merely that a session was started.
+fn desk_live(ctx: &WebContext, state: &ConsoleState) -> bool {
+    state.health.is_live() && !ctx.offline_mode.load(Ordering::Relaxed)
 }
 
 /// The `Welcome` for `perms`: its permissions, plus the desk's input count and
@@ -389,16 +508,7 @@ async fn handle_ws(socket: WebSocket, ctx: WebContext, shutdown: CancellationTok
 async fn welcome(ctx: &WebContext, perms: &protocol::ClientPerms) -> protocol::ServerMsg {
     let (input_count, console_connected) = {
         let st = ctx.state.read().await;
-        // "Connected" = a live link (healthy/idle ping) and not in offline mode,
-        // not merely that a session was started.
-        let live = matches!(
-            st.health,
-            ConnectionHealth::Connected | ConnectionHealth::Idle
-        );
-        (
-            st.config.input_channel_count,
-            live && !ctx.offline_mode.load(Ordering::Relaxed),
-        )
+        (st.config.input_channel_count, desk_live(ctx, &st))
     };
     protocol::ServerMsg::Welcome {
         client_name: perms.name.clone(),
@@ -415,7 +525,7 @@ async fn welcome(ctx: &WebContext, perms: &protocol::ClientPerms) -> protocol::S
 /// `JoinHandle` again panics (audit R1).
 async fn stop_write_task(mut write: tokio::task::JoinHandle<()>, shutting_down: bool) {
     if shutting_down && !write.is_finished() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut write).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut write).await;
     }
     write.abort();
 }
@@ -426,12 +536,25 @@ mod tests {
     use crate::console::monitor_event::ClientStateSnapshot;
     use crate::model::config::ConsoleConfig;
     use crate::model::monitor::MonitorClient;
-    use std::time::Duration;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as TMsg;
 
     /// Read the next text frame as JSON, failing the test on timeout/non-text.
+    /// Heartbeat answers are skipped.
     async fn recv_json<S>(ws: &mut S) -> serde_json::Value
+    where
+        S: futures_util::Stream<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        loop {
+            let json = recv_any_json(ws).await;
+            if json["type"] != "pong" {
+                return json;
+            }
+        }
+    }
+
+    /// As [`recv_json`], heartbeat answers included.
+    async fn recv_any_json<S>(ws: &mut S) -> serde_json::Value
     where
         S: futures_util::Stream<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
     {
@@ -498,6 +621,122 @@ mod tests {
             Some(1001),
             "a Close frame saying the server went away"
         );
+    }
+
+    /// Each heartbeat is answered, and a change of the desk link reaches every
+    /// browser.
+    #[tokio::test]
+    async fn heartbeats_are_answered_and_the_desk_link_is_reported() {
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(MonitorClient::new("Drummer".into(), vec![1], vec![]));
+        let (url, events_tx, _cmd_rx) = serve(mgr).await;
+        let (mut ws, _) = connect_async(url).await.unwrap();
+        ws.send(TMsg::Text(r#"{"type":"hello","name":"Drummer"}"#.into()))
+            .await
+            .unwrap();
+        let welcome = recv_any_json(&mut ws).await;
+        assert_eq!(welcome["console_connected"], false);
+        for _ in 0..2 {
+            ws.send(TMsg::Text(r#"{"type":"heartbeat"}"#.into()))
+                .await
+                .unwrap();
+            assert_eq!(recv_any_json(&mut ws).await["type"], "pong");
+        }
+        events_tx
+            .send(MonitorStateEvent::ConsoleLink { connected: true })
+            .unwrap();
+        let status = recv_any_json(&mut ws).await;
+        assert_eq!(status["type"], "console_status");
+        assert_eq!(status["connected"], true);
+    }
+
+    /// A page that reconnects ends its old connection, so moves still on the
+    /// way there don't land on top of newer ones. Other pages are left alone,
+    /// also on the same profile.
+    #[tokio::test]
+    async fn a_reconnecting_page_ends_its_old_connection() {
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(MonitorClient::new("Drummer".into(), vec![1], vec![]));
+        let (url, _events_tx, mut cmd_rx) = serve(mgr).await;
+        let mut sockets = Vec::new();
+        for page in ["phone", "tablet", "phone"] {
+            let (mut ws, _) = connect_async(&url).await.unwrap();
+            let hello = format!(r#"{{"type":"hello","name":"Drummer","page":"{page}"}}"#);
+            ws.send(TMsg::Text(hello.into())).await.unwrap();
+            assert_eq!(recv_json(&mut ws).await["type"], "welcome");
+            sockets.push(ws);
+        }
+        for (n, ws) in sockets.iter_mut().enumerate() {
+            let set = format!(r#"{{"type":"set_send_on","input":{n},"aux":1,"on":true}}"#);
+            let _ = ws.send(TMsg::Text(set.into())).await;
+        }
+        let mut inputs = Vec::new();
+        while let Ok(Some(cmd)) =
+            tokio::time::timeout(Duration::from_millis(300), cmd_rx.recv()).await
+        {
+            if let MonitorCommand::SetSendOn { input_ch, .. } = cmd {
+                inputs.push(input_ch);
+            }
+        }
+        inputs.sort_unstable();
+        assert_eq!(inputs, vec![1, 2], "not the phone's first connection");
+    }
+
+    /// Moves that arrive in a burst after a long silence are old; a page that
+    /// was only idle (its heartbeats keep coming) or throttled is not cut off
+    /// for long.
+    #[test]
+    fn frames_held_up_by_a_dead_link_are_spotted() {
+        let start = Instant::now();
+        let mut link = LinkDelay::new(start);
+        // The page's clock is not ours.
+        let mut frame = |at: u64, sent: u64| {
+            link.frame(
+                start + Duration::from_millis(at),
+                1_700_000_000_000.0 + sent as f64,
+            )
+        };
+        assert!(!frame(20, 0));
+        assert!(!frame(2500, 2000), "slow, but not held up");
+        // A phone that slept: a long gap, then a fresh move.
+        assert!(!frame(60_010, 60_000));
+        // Sent into a dead link, delivered when it came back.
+        assert!(frame(90_000, 70_000));
+        assert!(frame(90_001, 80_000));
+        assert!(!frame(90_020, 90_000), "sent after it");
+    }
+
+    /// Start a web server on a free port with these profiles. Returns the
+    /// WebSocket URL, the event channel and the command stream.
+    async fn serve(
+        mgr: MonitorManager,
+    ) -> (
+        String,
+        broadcast::Sender<MonitorStateEvent>,
+        mpsc::Receiver<MonitorCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MonitorCommand>(64);
+        let (events_tx, _) = broadcast::channel::<MonitorStateEvent>(64);
+        let ctx = WebContext {
+            state: Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default()))),
+            manager: Arc::new(RwLock::new(mgr)),
+            commands: cmd_tx,
+            events: events_tx.clone(),
+            offline_mode: Arc::new(AtomicBool::new(false)),
+            conn_counter: Arc::new(AtomicU64::new(0)),
+            cue_manager: Arc::new(RwLock::new(CueManager::new(Default::default()))),
+            macro_manager: Arc::new(RwLock::new(MacroManager::new())),
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        start_web_server(addr, CancellationToken::new(), Vec::new(), ctx)
+            .await
+            .unwrap();
+        (format!("ws://127.0.0.1:{port}/ws"), events_tx, cmd_rx)
     }
 
     /// Audit R1: when the read loop has already seen the write task finish

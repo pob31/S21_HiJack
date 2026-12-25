@@ -29,7 +29,14 @@ use crate::model::state::ConsoleState;
 ///   catches a lone channel the dump skipped;
 /// - for a master nothing arrived for, what the groups received, sends
 ///   apart. It has no sibling to compare with, and is modelled on a group.
-pub fn missing_after_dump(state: &ConsoleState) -> Vec<ParameterAddress> {
+///
+/// `arrived` says whether the dump brought a value. The mirror alone can't: on
+/// a reconnect it still holds the last session's values, which hid what the
+/// new dump had skipped.
+pub fn missing_after_dump(
+    state: &ConsoleState,
+    arrived: impl Fn(&ParameterAddress) -> bool,
+) -> Vec<ParameterAddress> {
     const BASICS: [ParameterPath; 4] = [
         ParameterPath::Name,
         ParameterPath::Fader,
@@ -40,7 +47,7 @@ pub fn missing_after_dump(state: &ConsoleState) -> Vec<ParameterAddress> {
 
     let mut received: HashMap<&ChannelId, HashSet<&ParameterPath>> = HashMap::new();
     for (addr, _) in state.iter_parameters() {
-        if is_dumped(&addr.parameter) {
+        if is_dumped(&addr.parameter) && arrived(addr) {
             received
                 .entry(&addr.channel)
                 .or_default()
@@ -241,7 +248,7 @@ mod tests {
     #[test]
     fn a_complete_dump_has_nothing_missing() {
         let state = dumped(&small_desk(), &all_channels());
-        assert_eq!(missing_after_dump(&state), vec![]);
+        assert_eq!(missing_after_dump(&state, |_| true), vec![]);
     }
 
     /// What the operator's S21+ does: Control Group 1 arrives with its mute
@@ -256,7 +263,7 @@ mod tests {
         );
 
         assert_eq!(
-            missing_after_dump(&state),
+            missing_after_dump(&state, |_| true),
             vec![
                 addr(cg1.clone(), ParameterPath::Name),
                 addr(cg1.clone(), ParameterPath::Fader),
@@ -281,7 +288,7 @@ mod tests {
                 state.update(addr(channel.clone(), parameter), value);
             }
         }
-        assert_eq!(missing_after_dump(&state), vec![]);
+        assert_eq!(missing_after_dump(&state, |_| true), vec![]);
 
         // One input reports its EQ switch: the other input owes it too, and
         // no other channel type does.
@@ -290,7 +297,7 @@ mod tests {
             ParameterValue::Bool(true),
         );
         assert_eq!(
-            missing_after_dump(&state),
+            missing_after_dump(&state, |_| true),
             vec![addr(ChannelId::Input(2), ParameterPath::EqEnabled)]
         );
     }
@@ -300,7 +307,7 @@ mod tests {
     #[test]
     fn the_basics_are_expected_of_every_channel() {
         let state = ConsoleState::new(small_desk());
-        let missing = missing_after_dump(&state);
+        let missing = missing_after_dump(&state, |_| true);
         assert_eq!(missing.len(), 4 * all_channels().len());
         // Names lead, across all channels.
         assert!(
@@ -320,7 +327,7 @@ mod tests {
             addr(ChannelId::Group(1), ParameterPath::SendLevel(2)),
             ParameterValue::Float(-5.0),
         );
-        let missing = missing_after_dump(&state);
+        let missing = missing_after_dump(&state, |_| true);
 
         assert_eq!(
             missing.first(),
@@ -342,7 +349,7 @@ mod tests {
             ParameterValue::Float(0.0),
         );
         assert_eq!(
-            missing_after_dump(&state),
+            missing_after_dump(&state, |_| true),
             vec![
                 addr(master.clone(), ParameterPath::Name),
                 addr(master.clone(), ParameterPath::Mute),
@@ -360,7 +367,7 @@ mod tests {
             ParameterValue::Float(-10.0),
         );
         assert_eq!(
-            missing_after_dump(&state),
+            missing_after_dump(&state, |_| true),
             vec![addr(ChannelId::Input(2), ParameterPath::SendLevel(3))]
         );
     }
@@ -373,7 +380,7 @@ mod tests {
             addr(ChannelId::Input(1), ParameterPath::Phantom),
             ParameterValue::Bool(true),
         );
-        assert_eq!(missing_after_dump(&state), vec![]);
+        assert_eq!(missing_after_dump(&state, |_| true), vec![]);
     }
 
     /// A console without the GP surface has no master the app can reach.

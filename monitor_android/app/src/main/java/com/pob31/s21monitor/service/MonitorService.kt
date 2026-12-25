@@ -309,11 +309,15 @@ class MonitorService : Service() {
             }
         }
 
-        // Watchdog: turns silence into NO_REPLY or LOST.
+        // Watchdog: turns silence into NO_REPLY or LOST, and fetches values
+        // that arrived while their control was in use.
         scope.launch {
             while (isActive && running) {
                 delay(WATCHDOG_MS)
-                refreshLink(SystemClock.elapsedRealtime())
+                val now = SystemClock.elapsedRealtime()
+                refreshLink(now)
+                // The desk moved a control while it was in use here: catch up.
+                if (holds.takeMissed(now)) send(MonitorProtocol.requestState(c.name))
             }
         }
     }
@@ -444,13 +448,15 @@ class MonitorService : Service() {
         tracker.received(
             when (ev) {
                 is Inbound.SendFull, is Inbound.SendEcho, is Inbound.AuxStrip,
-                is Inbound.NameInput, is Inbound.NameAux -> Reply.PROFILE
+                is Inbound.NameInput, is Inbound.NameAux,
+                is Inbound.Auxes, is Inbound.Inputs -> Reply.PROFILE
                 is Inbound.Error ->
                     if (ev.kind == "unknown_client") Reply.UNKNOWN_NAME else Reply.PONG
                 else -> Reply.PONG
             },
             now,
         )
+        if (ev is Inbound.Pong) tracker.deskReported(ev.desk)
         refreshLink(now)
 
         // A control the musician is using keeps its own value (audit A5).
@@ -495,9 +501,13 @@ class MonitorService : Service() {
 
             is Inbound.NameAux -> updateAux(ev.aux) { it.copy(name = ev.name) }
 
+            is Inbound.Auxes -> _state.update { it.copy(auxOrder = ev.auxes) }
+
+            is Inbound.Inputs -> _state.update { it.copy(inputOrder = ev.inputs) }
+
             is Inbound.Discovered -> _state.update { it.copy(console = ev.console) }
 
-            is Inbound.Error, Inbound.Pong, null -> {}
+            is Inbound.Error, is Inbound.Pong, null -> {}
         }
     }
 
@@ -590,7 +600,13 @@ class MonitorService : Service() {
         daemonAddr = null
         releaseAwake()
         outbound.clear()
-        _state.update { it.copy(connected = false, problem = null, replyFrom = null) }
+        // The next daemon may be an older one that doesn't send the orders.
+        _state.update {
+            it.copy(
+                connected = false, problem = null, replyFrom = null,
+                auxOrder = null, inputOrder = null,
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -640,6 +656,7 @@ class MonitorService : Service() {
             s.problem == LinkProblem.UNKNOWN_NAME -> "The daemon doesn't know the name \u201c$name\u201d"
             s.problem == LinkProblem.NO_REPLY -> "No reply from the daemon"
             s.problem == LinkProblem.LOST -> "Connection lost, retrying…"
+            s.problem == LinkProblem.NO_DESK -> "The daemon can't reach the desk"
             s.problem == LinkProblem.OTHER_ADDRESS -> "The daemon answers from ${s.replyFrom}"
             s.problem == LinkProblem.STOPPED -> "Android stopped the monitor link"
             else -> "Connecting to $label…"

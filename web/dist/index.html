@@ -140,6 +140,14 @@
       .card .err { color: var(--danger); font-size: 0.85rem; min-height: 1.1em; }
       .hint { color: var(--muted); font-size: 0.78rem; text-align: center; }
       .empty { margin: auto; color: var(--muted); }
+
+      /* ── Locked: moves would not reach the desk ───────────── */
+      .notice {
+        flex: 0 0 auto; padding: 0.5rem 0.9rem; font-size: 0.85rem;
+        background: rgba(226, 84, 75, 0.25);
+      }
+      .grid.locked .strip { opacity: 0.45; }
+      .grid.locked .fader, .grid.locked input, .grid.locked button { pointer-events: none; }
     </style>
   </head>
   <body>
@@ -151,6 +159,7 @@
         <span class="status"><span class="dot" id="dot-sock"></span><span id="lbl-sock">offline</span></span>
         <span class="status"><span class="dot" id="dot-con"></span>console</span>
       </header>
+      <div class="notice" id="notice" style="display:none"></div>
       <div class="tabs" id="tabs"></div>
       <div class="body"><div class="grid" id="grid"><div class="empty" id="empty">Not connected.</div></div></div>
     </div>
@@ -182,7 +191,7 @@
       // The daemon's "off" level. Anything not received yet shows as off, never
       // unity: faders drag relative to the value shown (audit R0).
       const OFF_DB = -150;
-      const dbText = (v) => (v <= FADER_MIN + 0.05 ? "-∞" : (v > 0 ? "+" : "") + v.toFixed(1));
+      const dbText = (v) => (v <= OFF_DB + 10 ? "-∞" : (v > 0 ? "+" : "") + v.toFixed(1));
       // Pan fill grows from the centre out to the thumb (bidirectional).
       function panGradient(v) {
         const pct = (clamp(v, -1, 1) + 1) / 2 * 100;
@@ -196,9 +205,18 @@
         ws: null, name: "", pin: null, connected: false, consoleConnected: false,
         permittedAuxes: [], visibleInputs: [], inputCount: 48, activeAux: null,
         sends: new Map(), aux: new Map(), inputNames: new Map(), auxNames: new Map(),
-        reconnectDelay: 1000, heartbeatTimer: null, wantOpen: false, lastSent: new Map(),
+        reconnectDelay: 1000, retryTimer: null, heartbeatTimer: null, wantOpen: false,
+        welcomed: false, // logged in at least once
+        // Heartbeats: whether this daemon answers them, and since when one has gone unanswered.
+        answers: false, unanswered: null,
+        page: Date.now().toString(36) + Math.random().toString(36).slice(2), lastSent: new Map(), trailing: new Map(),
         faders: new Map(), // strip key / "master" -> fader controller
+        heldPans: new Map(), // pointer id -> [input, aux] of the pan it is on
       };
+
+      // Whether moves reach the desk. If not, the controls are locked. A daemon
+      // that doesn't answer heartbeats doesn't say when the desk is back either.
+      const live = () => S.connected && (S.consoleConnected || !S.answers);
 
       // ── A wide, RELATIVE fader: drag adjusts from the current value (no
       //    jump-to-touch). Direction-locked so a vertical drag moves the fader
@@ -212,9 +230,9 @@
         const db = document.createElement("div"); db.className = "db";
         el.append(fill, vname, thumb, db);
 
-        let value = clamp(initial, FADER_MIN, FADER_MAX);
+        let value = Math.min(initial, FADER_MAX);
         const paint = () => {
-          const pct = (value - FADER_MIN) / (FADER_MAX - FADER_MIN);
+          const pct = (clamp(value, FADER_MIN, FADER_MAX) - FADER_MIN) / (FADER_MAX - FADER_MIN);
           fill.style.height = (pct * 100).toFixed(2) + "%";
           thumb.style.bottom = "calc(" + (pct * 100).toFixed(2) + "% - 1.5px)";
           db.textContent = dbText(value);
@@ -225,10 +243,11 @@
         const span = FADER_MAX - FADER_MIN;
 
         el.addEventListener("pointerdown", (e) => {
-          down = true; mode = null; startX = e.clientX; startY = e.clientY; startVal = value; pid = e.pointerId;
+          down = true; mode = null; startX = e.clientX; startY = e.clientY; startVal = clamp(value, FADER_MIN, FADER_MAX); pid = e.pointerId;
         });
         el.addEventListener("pointermove", (e) => {
           if (!down) return;
+          if (!live()) { el.classList.remove("active"); down = false; mode = null; return; }
           const dx = e.clientX - startX, dy = e.clientY - startY;
           if (mode === null) {
             if (Math.abs(dy) < 5 && Math.abs(dx) < 5) return; // wait for intent
@@ -238,50 +257,77 @@
           }
           // Relative: dragging the full fader height == full dB range.
           const h = el.clientHeight || 1;
+          // The bottom of the travel is off, not a very low level.
           value = clamp(startVal + (startY - e.clientY) / h * span, FADER_MIN, FADER_MAX);
+          if (value <= FADER_MIN) value = OFF_DB;
           paint(); onChange(value);
           e.preventDefault();
         });
         const end = () => {
-          if (mode === "v") { el.classList.remove("active"); onChange(value); }
+          if (mode === "v") { el.classList.remove("active"); if (live()) onChange(value); }
           down = false; mode = null;
         };
         el.addEventListener("pointerup", end);
         el.addEventListener("pointercancel", end);
 
         paint();
-        return { el, set: (v) => { if (!down || mode !== "v") { value = clamp(v, FADER_MIN, FADER_MAX); paint(); } } };
+        return { el, setLabel: (t) => { vname.textContent = t; }, set: (v) => { if (!down || mode !== "v") { value = Math.min(v, FADER_MAX); paint(); } } };
       }
 
       // ── WebSocket ──────────────────────────────────────────
       const wsUrl = () => (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws";
+      const HEARTBEAT_MS = 2000, SILENCE_MS = 6000, WELCOME_MS = 10000;
       function connect(name, pin) { S.name = name; S.pin = pin; S.wantOpen = true; openSocket(); }
-      function openSocket() {
-        if (S.ws) { try { S.ws.close(); } catch (e) {} }
-        const ws = new WebSocket(wsUrl()); S.ws = ws;
-        ws.onopen = () => { S.reconnectDelay = 1000; send({ type: "hello", name: S.name, pin: S.pin || undefined }); startHeartbeat(); };
-        ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) {} };
-        ws.onclose = () => {
-          S.connected = false; stopHeartbeat(); renderStatus();
-          if (S.wantOpen) { setTimeout(openSocket, S.reconnectDelay); S.reconnectDelay = Math.min(S.reconnectDelay * 2, 10000); }
-        };
-        ws.onerror = () => { try { ws.close(); } catch (e) {} };
+      // Lets go of the current socket and any pending retry. Its late events
+      // must not count: they used to schedule yet another reconnect.
+      function dropSocket() {
+        clearTimeout(S.retryTimer); stopHeartbeat();
+        const ws = S.ws; S.ws = null;
+        if (!ws) return;
+        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        try { ws.close(); } catch (e) {}
       }
-      function send(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify(obj)); }
-      function startHeartbeat() { stopHeartbeat(); S.heartbeatTimer = setInterval(() => send({ type: "heartbeat" }), 10000); }
-      function stopHeartbeat() { if (S.heartbeatTimer) { clearInterval(S.heartbeatTimer); S.heartbeatTimer = null; } }
+      function openSocket() {
+        dropSocket();
+        S.connected = false; S.answers = false; renderStatus();
+        const ws = new WebSocket(wsUrl()); S.ws = ws;
+        ws.onopen = () => { S.reconnectDelay = 1000; send({ type: "hello", name: S.name, pin: S.pin || undefined, page: S.page }); };
+        ws.onmessage = (ev) => { S.unanswered = null; try { handle(JSON.parse(ev.data)); } catch (e) {} };
+        ws.onclose = ws.onerror = lost;
+        S.retryTimer = setTimeout(lost, WELCOME_MS);
+      }
+      function lost() {
+        dropSocket();
+        S.connected = false; renderStatus();
+        if (S.wantOpen) { S.retryTimer = setTimeout(openSocket, S.reconnectDelay); S.reconnectDelay = Math.min(S.reconnectDelay * 2, 10000); }
+      }
+      function send(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify({ ...obj, t: Date.now() })); }
+      function startHeartbeat() { stopHeartbeat(); heartbeat(); S.heartbeatTimer = setInterval(heartbeat, HEARTBEAT_MS); }
+      function stopHeartbeat() { clearInterval(S.heartbeatTimer); S.heartbeatTimer = null; S.unanswered = null; }
+      // A dead Wi-Fi link closes no socket for minutes, so silence counts as
+      // lost, unless the daemon is an older one that never answers.
+      function heartbeat() {
+        const now = performance.now();
+        if (S.answers && S.unanswered !== null && now - S.unanswered >= SILENCE_MS) { lost(); return; }
+        if (S.unanswered === null) S.unanswered = now;
+        send({ type: "heartbeat" });
+      }
+      // Browsers slow the timer of a hidden page.
+      document.addEventListener("visibilitychange", () => { if (!document.hidden && S.heartbeatTimer !== null) heartbeat(); });
 
       // ── Inbound ────────────────────────────────────────────
       function handle(m) {
         switch (m.type) {
           case "welcome":
-            S.connected = true;
+            clearTimeout(S.retryTimer);
+            S.connected = S.welcomed = true;
             S.permittedAuxes = m.permitted_auxes || [];
             S.visibleInputs = m.visible_inputs || [];
             S.inputCount = m.input_count || 48;
             S.consoleConnected = !!m.console_connected;
             if (S.activeAux == null || !S.permittedAuxes.includes(S.activeAux)) S.activeAux = S.permittedAuxes[0] ?? null;
             hideLogin(); send({ type: "request_state" }); renderAll();
+            if (S.heartbeatTimer === null) startHeartbeat(); // a changed profile brings another welcome
             break;
           case "state":
             S.sends.clear(); S.aux.clear(); S.inputNames.clear(); S.auxNames.clear();
@@ -306,16 +352,29 @@
           case "aux":
             S.aux.set(m.aux, { fader: m.fader, mute: m.mute }); if (m.aux === S.activeAux) renderMaster(); break;
           case "console_status": S.consoleConnected = !!m.connected; renderStatus(); break;
-          case "auth_error": S.wantOpen = false; stopHeartbeat(); showLogin(m.reason); break;
+          case "input_name": S.inputNames.set(m.channel, m.name); renderNames(); break;
+          case "aux_name": S.auxNames.set(m.channel, m.name); renderNames(); break;
+          case "pong": if (!S.answers) { S.answers = true; renderStatus(); } break;
+          case "auth_error": S.wantOpen = false; S.welcomed = false; lost(); showLogin(m.reason); break;
         }
       }
 
       // ── Outbound (throttled ~30 Hz per control) ────────────
-      function throttled(key, fn) { const n = Date.now(); if (n - (S.lastSent.get(key) || 0) >= 33) { S.lastSent.set(key, n); fn(); } }
-      const setSend = (i, a, field, v) => throttled("s" + sendKey(i, a) + field, () => send({ type: "set_send", input: i, aux: a, field, value: v }));
-      const setSendOn = (i, a, on) => send({ type: "set_send_on", input: i, aux: a, on });
-      const setAuxFader = (a, v) => throttled("af" + a, () => send({ type: "set_aux_fader", aux: a, value: v }));
-      const setAuxMute = (a, mute) => send({ type: "set_aux_mute", aux: a, mute });
+      // The last value of a quick move is sent late rather than dropped.
+      function throttled(key, fn) {
+        clearTimeout(S.trailing.get(key));
+        const now = () => { S.lastSent.set(key, Date.now()); fn(); };
+        const wait = 33 - (Date.now() - (S.lastSent.get(key) || 0));
+        if (wait <= 0) now(); else S.trailing.set(key, setTimeout(now, wait));
+      }
+      // The daemon doesn't send our own changes back, so they are kept here:
+      // the strips are rebuilt from these maps when the aux tab changes.
+      const keepSend = (i, a, change) => { const k = sendKey(i, a); S.sends.set(k, { level: OFF_DB, pan: 0, on: false, ...S.sends.get(k), ...change }); };
+      const keepAux = (a, change) => S.aux.set(a, { fader: OFF_DB, mute: false, ...S.aux.get(a), ...change });
+      const setSend = (i, a, field, v) => { if (!live()) return; keepSend(i, a, { [field]: v }); throttled("s" + sendKey(i, a) + field, () => send({ type: "set_send", input: i, aux: a, field, value: v })); };
+      const setSendOn = (i, a, on) => { if (!live()) return; keepSend(i, a, { on }); send({ type: "set_send_on", input: i, aux: a, on }); };
+      const setAuxFader = (a, v) => { if (!live()) return; keepAux(a, { fader: v }); throttled("af" + a, () => send({ type: "set_aux_fader", aux: a, value: v })); };
+      const setAuxMute = (a, mute) => { if (!live()) return; keepAux(a, { mute }); send({ type: "set_aux_mute", aux: a, mute }); };
 
       // ── Rendering ──────────────────────────────────────────
       function inputsForView() {
@@ -327,13 +386,35 @@
         $("lbl-sock").textContent = S.connected ? "online" : "offline";
         $("dot-con").className = "dot " + (S.consoleConnected ? "ok" : "bad");
         $("who").textContent = S.name ? "· " + S.name : "";
+        renderLock();
+      }
+      function renderLock() {
+        const locked = !live();
+        // A disabled slider may never report the release.
+        if (locked) for (const id of [...S.heldPans.keys()]) releasePan(id);
+        $("grid").classList.toggle("locked", locked);
+        for (const c of document.querySelectorAll("#grid input, #grid button")) c.disabled = locked;
+        const notice = $("notice");
+        notice.style.display = locked && S.welcomed ? "block" : "none";
+        notice.textContent = S.connected
+          ? "The desk can't be reached right now. Controls are locked until it's back."
+          : "Lost contact with the daemon. Controls are locked until it's back.";
+      }
+      const inputLabel = (i) => S.inputNames.get(i) || ("In " + i);
+      const auxLabel = (a) => S.auxNames.get(a) || ("Aux " + a);
+      const masterLabel = (a) => auxLabel(a) + " ▸ MIX";
+      // In place: rebuilding the strips would cut off a drag.
+      function renderNames() {
+        S.permittedAuxes.forEach((a, n) => { const b = $("tabs").children[n]; if (b) b.textContent = auxLabel(a); });
+        for (const input of inputsForView()) S.faders.get(sendKey(input, S.activeAux))?.setLabel(inputLabel(input));
+        S.faders.get("master")?.setLabel(masterLabel(S.activeAux));
       }
       function renderTabs() {
         const t = $("tabs"); t.innerHTML = "";
         for (const a of S.permittedAuxes) {
           const b = document.createElement("button");
           b.className = "tab" + (a === S.activeAux ? " active" : "");
-          b.textContent = S.auxNames.get(a) || ("Aux " + a);
+          b.textContent = auxLabel(a);
           b.onclick = () => { S.activeAux = a; renderAll(); };
           t.appendChild(b);
         }
@@ -347,13 +428,13 @@
         const aux = S.activeAux;
         for (const input of inputsForView()) g.appendChild(buildStrip(input, aux));
         g.appendChild(buildMaster(aux));
+        renderLock();
       }
       function buildStrip(input, aux) {
         const k = sendKey(input, aux);
         const st = S.sends.get(k) || { level: OFF_DB, pan: 0, on: false };
         const el = document.createElement("div"); el.className = "strip"; el.dataset.k = k;
-        const name = S.inputNames.get(input) || ("In " + input);
-        const fader = makeFader(name, st.level, false, (v) => setSend(input, aux, "level", v));
+        const fader = makeFader(inputLabel(input), st.level, false, (v) => setSend(input, aux, "level", v));
         S.faders.set(k, fader);
         const panRow = document.createElement("div"); panRow.className = "pan-row";
         const panLbl = document.createElement("div"); panLbl.className = "pan-label"; panLbl.textContent = "PAN";
@@ -362,6 +443,7 @@
         paintPan(pan, st.pan);
         pan.oninput = () => { const v = parseFloat(pan.value); paintPan(pan, v); setSend(input, aux, "pan", v); };
         pan.ondblclick = () => { paintPan(pan, 0); setSend(input, aux, "pan", 0); };
+        pan.onpointerdown = (e) => S.heldPans.set(e.pointerId, [input, aux]);
         panRow.append(panLbl, pan);
         const on = document.createElement("button"); on.className = "on" + (st.on ? " active" : ""); on.textContent = "ON";
         on.onclick = () => { const nv = !on.classList.contains("active"); on.classList.toggle("active", nv); setSendOn(input, aux, nv); };
@@ -371,21 +453,27 @@
       function buildMaster(aux) {
         const a = S.aux.get(aux) || { fader: OFF_DB, mute: false };
         const el = document.createElement("div"); el.className = "strip master"; el.id = "master";
-        const label = (S.auxNames.get(aux) || ("Aux " + aux)) + " ▸ MIX";
-        const fader = makeFader(label, a.fader, true, (v) => setAuxFader(aux, v));
+        const fader = makeFader(masterLabel(aux), a.fader, true, (v) => setAuxFader(aux, v));
         S.faders.set("master", fader);
         const mute = document.createElement("button"); mute.className = "mute" + (a.mute ? " active" : ""); mute.textContent = "MUTE";
         mute.onclick = () => { const nv = !mute.classList.contains("active"); mute.classList.toggle("active", nv); setAuxMute(aux, nv); };
         el.append(fader.el, mute);
         return el;
       }
+      // A pan under a finger keeps its own value, and catches up on release.
+      const panHeld = (input, aux) => [...S.heldPans.values()].some((p) => p[0] === input && p[1] === aux);
+      function releasePan(id) {
+        const held = S.heldPans.get(id);
+        if (held) { S.heldPans.delete(id); updateStrip(...held); }
+      }
+      for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, (e) => releasePan(e.pointerId));
       function updateStrip(input, aux) {
         if (aux !== S.activeAux) return;
         const k = sendKey(input, aux), el = document.querySelector('.strip[data-k="' + CSS.escape(k) + '"]');
         if (!el) return;
         const st = S.sends.get(k) || { level: OFF_DB, pan: 0, on: false };
         const f = S.faders.get(k); if (f) f.set(st.level);
-        const pan = el.querySelector("input.pan"); if (pan && document.activeElement !== pan) paintPan(pan, st.pan);
+        const pan = el.querySelector("input.pan"); if (pan && !panHeld(input, aux)) paintPan(pan, st.pan);
         el.querySelector("button.on").classList.toggle("active", st.on);
       }
       function renderMaster() {

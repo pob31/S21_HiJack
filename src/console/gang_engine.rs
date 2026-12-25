@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,6 +7,7 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::console::console_tx::ConsoleTx;
+use crate::console::mirror_sync::Held;
 use crate::model::parameter::{
     FADER_GANG_FLOOR_DB, FADER_INF_DB, ParameterAddress, ParameterPath, ParameterSection,
     ParameterValue,
@@ -103,12 +104,17 @@ impl GangEngine {
     /// Main entry point: process a parameter change for gang propagation.
     ///
     /// Called from process_message_inner() after the state update.
-    pub async fn process_gang_update(
+    ///
+    /// `old_value` is `None` when it isn't known for sure. A Relative gang
+    /// then has no distance to apply, and it leaves out any sibling whose own
+    /// level `held.sync` doesn't vouch for.
+    pub async fn process_gang_update_with(
         &mut self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
         old_value: Option<&ParameterValue>,
         manager: &GangManager,
+        held: Held<'_>,
     ) {
         // 1. Check if this is an echo-back from our own send
         if self.is_suppressed(addr, new_value) {
@@ -121,7 +127,7 @@ impl GangEngine {
         // separately and return so it never double-propagates through the
         // section loop below (Pan's section() is still FaderMutePan).
         if addr.parameter == ParameterPath::Pan {
-            self.process_pan_gang_update(addr, new_value, old_value, manager)
+            self.process_pan_gang_update(addr, new_value, old_value, manager, held)
                 .await;
             return;
         }
@@ -179,6 +185,14 @@ impl GangEngine {
                 None
             };
 
+            // How far it moved is unknown (no previous value, or one of another
+            // type), so there is nothing to apply to the siblings. Copying the
+            // new value onto them would wipe out the offsets the gang keeps.
+            if is_continuous && gang.mode == GangMode::Relative && delta.is_none() {
+                debug!(%addr, gang = %gang.name, "Gang: no baseline for a relative move — holding siblings");
+                continue;
+            }
+
             for target_channel in gang.other_members(&addr.channel) {
                 // Routing section guard: only propagate between same channel type
                 if is_routing
@@ -194,6 +208,10 @@ impl GangEngine {
 
                 // Compute target value
                 let target_value = if let Some(d) = delta {
+                    if !held.sync.is_trusted(&target_addr) {
+                        debug!(%target_addr, "Gang: level not known for sure — holding");
+                        continue;
+                    }
                     // Relative mode: accumulate the delta on the sibling's
                     // unclamped virtual position so the offset survives a round
                     // trip to a bound (fader −inf, pan-family ±1); only the sent
@@ -205,29 +223,58 @@ impl GangEngine {
                             ParameterValue::Float(self.next_gang_value(&target_addr, mirror, d))
                         }
                         // Non-float continuous (e.g. Int): raw delta, no bound.
-                        Some(ref cv) => apply_delta(cv, d).unwrap_or_else(|| new_value.clone()),
-                        None => new_value.clone(), // no current value, use absolute
+                        Some(ref cv) => match apply_delta(cv, d) {
+                            Some(value) => value,
+                            None => continue,
+                        },
+                        // Where the sibling is isn't known: leave it there.
+                        None => continue,
                     }
                 } else {
                     // Absolute mode or discrete: propagate exact value
                     new_value.clone()
                 };
 
-                self.dispatch_target(target_addr, target_value).await;
+                self.dispatch_target(target_addr, target_value, held).await;
             }
         }
     }
 
-    /// Propagate the main channel pan across gang members, governed by each
-    /// gang's [`GangPanMode`] rather than the Fader/Mute/Pan section.
-    async fn process_pan_gang_update(
+    #[cfg(test)]
+    async fn process_gang_update(
         &mut self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
         old_value: Option<&ParameterValue>,
         manager: &GangManager,
     ) {
-        for gang in manager.find_gangs_for_channel_pan(&addr.channel) {
+        let sync = crate::console::mirror_sync::MirrorSync::default();
+        let held = Held {
+            sync: &sync,
+            automation: None,
+            changed: None,
+        };
+        self.process_gang_update_with(addr, new_value, old_value, manager, held)
+            .await;
+    }
+
+    /// Propagate the main channel pan across gang members, governed by each
+    /// gang's [`GangPanMode`] rather than the Fader/Mute/Pan section.
+    ///
+    /// A channel that shares several pan-linked gangs with the moved one is set
+    /// once, by the first gang by name: twice would move it twice as far.
+    async fn process_pan_gang_update(
+        &mut self,
+        addr: &ParameterAddress,
+        new_value: &ParameterValue,
+        old_value: Option<&ParameterValue>,
+        manager: &GangManager,
+        held: Held<'_>,
+    ) {
+        let mut gangs = manager.find_gangs_for_channel_pan(&addr.channel);
+        gangs.sort_by_cached_key(|g| (g.name.to_lowercase(), g.id));
+        let mut set = HashSet::new();
+        for gang in gangs {
             if gang.paused {
                 debug!(gang = %gang.name, "Gang pan: skipped (paused)");
                 continue;
@@ -243,12 +290,23 @@ impl GangEngine {
                     } else {
                         None
                     };
+                    if gang.mode == GangMode::Relative && delta.is_none() {
+                        debug!(gang = %gang.name, "Gang pan: no baseline for a relative move — holding siblings");
+                        continue;
+                    }
                     for target_channel in gang.other_members(&addr.channel) {
+                        if set.contains(target_channel) {
+                            continue;
+                        }
                         let target_addr = ParameterAddress {
                             channel: target_channel.clone(),
                             parameter: ParameterPath::Pan,
                         };
                         let target_value = if let Some(d) = delta {
+                            if !held.sync.is_trusted(&target_addr) {
+                                debug!(%target_addr, "Gang: level not known for sure — holding");
+                                continue;
+                            }
                             let current = self.state.read().await.get(&target_addr).cloned();
                             match current {
                                 // Virtual position so a pan offset survives a
@@ -256,15 +314,17 @@ impl GangEngine {
                                 Some(ParameterValue::Float(mirror)) => ParameterValue::Float(
                                     self.next_gang_value(&target_addr, mirror, d),
                                 ),
-                                Some(ref cv) => {
-                                    apply_delta(cv, d).unwrap_or_else(|| new_value.clone())
-                                }
-                                None => new_value.clone(),
+                                Some(ref cv) => match apply_delta(cv, d) {
+                                    Some(value) => value,
+                                    None => continue,
+                                },
+                                None => continue,
                             }
                         } else {
                             new_value.clone()
                         };
-                        self.dispatch_target(target_addr, target_value).await;
+                        set.insert(target_channel);
+                        self.dispatch_target(target_addr, target_value, held).await;
                     }
                 }
                 GangPanMode::Reversed => {
@@ -285,11 +345,16 @@ impl GangEngine {
                         other => other.clone(),
                     };
                     for target_channel in gang.other_members(&addr.channel) {
+                        if set.contains(target_channel) {
+                            continue;
+                        }
                         let target_addr = ParameterAddress {
                             channel: target_channel.clone(),
                             parameter: ParameterPath::Pan,
                         };
-                        self.dispatch_target(target_addr, mirrored.clone()).await;
+                        set.insert(target_channel);
+                        self.dispatch_target(target_addr, mirrored.clone(), held)
+                            .await;
                     }
                 }
             }
@@ -333,12 +398,23 @@ impl GangEngine {
         clamp_gang_send(&target.parameter, vnew)
     }
 
-    async fn dispatch_target(&mut self, target_addr: ParameterAddress, value: ParameterValue) {
+    async fn dispatch_target(
+        &mut self,
+        target_addr: ParameterAddress,
+        value: ParameterValue,
+        held: Held<'_>,
+    ) {
+        held.release(&target_addr);
         let target_value = target_addr.parameter.clamp_value(value);
         if self.send_to_console(&target_addr, &target_value).await {
             self.suppression_set
                 .insert(target_addr.clone(), (target_value.clone(), Instant::now()));
-            self.state.write().await.update(target_addr, target_value);
+            let old = self
+                .state
+                .write()
+                .await
+                .update(target_addr.clone(), target_value.clone());
+            held.note_set(&target_addr, old.as_ref(), &target_value);
         }
     }
 
@@ -435,7 +511,6 @@ fn values_match(a: &ParameterValue, b: &ParameterValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::net::SocketAddr;
 
     use crate::model::channel::ChannelId;
@@ -857,6 +932,47 @@ mod tests {
         );
     }
 
+    /// Two gangs that both link pan move a common sibling once, not twice.
+    #[tokio::test]
+    async fn pan_moves_a_sibling_in_two_gangs_once() {
+        let mut engine = make_engine();
+        let mut manager = GangManager::new();
+        for (name, section) in [
+            ("Vox", ParameterSection::FaderMutePan),
+            ("Vox EQ", ParameterSection::Eq),
+        ] {
+            let mut group = GangGroup::new(
+                name.into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([section]),
+            );
+            group.pan_mode = Some(GangPanMode::On);
+            manager.add_group(group);
+        }
+        let pan = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Pan,
+        };
+        engine
+            .state
+            .write()
+            .await
+            .update(pan(2), ParameterValue::Float(0.0));
+
+        engine
+            .process_gang_update(
+                &pan(1),
+                &ParameterValue::Float(0.25),
+                Some(&ParameterValue::Float(0.0)),
+                &manager,
+            )
+            .await;
+        assert_eq!(
+            engine.state.read().await.get(&pan(2)),
+            Some(&ParameterValue::Float(0.25))
+        );
+    }
+
     #[tokio::test]
     async fn relative_pan_delta_is_clamped_to_one() {
         // Relative-mode gang shares FaderMutePan. Sibling B sits at
@@ -908,6 +1024,41 @@ mod tests {
         );
     }
 
+    /// Relative gangs keep offsets. With no way to tell how far a member
+    /// moved, or where its sibling is, copying its level would lose them.
+    #[tokio::test]
+    async fn a_relative_gang_holds_without_both_baselines() {
+        for parameter in [ParameterPath::Fader, ParameterPath::Pan] {
+            let addr = |n| ParameterAddress {
+                channel: ChannelId::Input(n),
+                parameter: parameter.clone(),
+            };
+            let float = ParameterValue::Float;
+            let mut engine = make_engine();
+            let mut manager = GangManager::new();
+            manager.add_group(GangGroup::new(
+                "Vox".into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([ParameterSection::FaderMutePan]),
+            ));
+
+            // The sibling's position is unknown.
+            engine
+                .process_gang_update(&addr(1), &float(0.5), Some(&float(0.0)), &manager)
+                .await;
+            assert_eq!(engine.state.read().await.get(&addr(2)), None);
+
+            // How far the member moved is unknown.
+            engine.state.write().await.update(addr(2), float(-0.25));
+            for old in [None, Some(&ParameterValue::Int(0))] {
+                engine
+                    .process_gang_update(&addr(1), &float(0.5), old, &manager)
+                    .await;
+                assert_eq!(engine.state.read().await.get(&addr(2)), Some(&float(-0.25)));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn absolute_pan_propagation_is_also_clamped() {
         // Defensive: if the source channel somehow already holds an
@@ -917,12 +1068,13 @@ mod tests {
         // explicitly out-of-range new_value through Absolute mode.
         let mut engine = make_engine();
         let mut manager = GangManager::new();
-        let group = GangGroup::new(
+        let mut group = GangGroup::new(
             "Vox".into(),
             vec![ChannelId::Input(1), ChannelId::Input(2)],
             HashSet::from([ParameterSection::FaderMutePan]),
         );
-        manager.add_group(group); // default mode is Absolute
+        group.mode = GangMode::Absolute;
+        manager.add_group(group);
 
         let addr = ParameterAddress {
             channel: ChannelId::Input(1),

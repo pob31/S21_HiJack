@@ -1,7 +1,7 @@
 use rosc::{OscMessage, OscPacket, OscType};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -51,26 +51,9 @@ impl OscClient {
                 format!("OSC encode error: {e}"),
             )
         })?;
-        // Bounded send. A non-blocking UDP `send_to` PENDS indefinitely when the
-        // OS send buffer is full (tokio parks the future). If that happens while
-        // a caller holds a lock — e.g. `process_message` holds `gang_engine.write()`
-        // across a gang send — the whole serial inbound loop wedges and outbound
-        // never recovers. Cap the wait and DROP on timeout: UDP is already lossy
-        // and the desk re-syncs on the next recall/echo, so no single send can
-        // permanently stall the app.
-        const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-        match tokio::time::timeout(SEND_TIMEOUT, self.socket.send_to(&buf, self.console_addr)).await
-        {
-            Ok(Ok(_)) => {
-                debug!(path, "Sent OSC message");
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                warn!(path, "OSC send timed out (send buffer full?) — dropped");
-                Ok(())
-            }
-        }
+        bounded_send(self.socket.send_to(&buf, self.console_addr)).await?;
+        debug!(path, "Sent OSC message");
+        Ok(())
     }
 
     /// Split this client into a sender handle and a receive loop (no logging, no cancellation).
@@ -88,11 +71,12 @@ impl OscClient {
         let socket = std::sync::Arc::new(self.socket);
 
         let sender = OscSender {
-            socket: socket.clone(),
+            socket: SendSocket::Connection(Arc::downgrade(&socket)),
             console_addr: self.console_addr,
             log: log.clone(),
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: cancel.clone(),
         };
 
         // Spawn the receive loop with cancellation support
@@ -142,10 +126,60 @@ impl GpBusLayout {
     }
 }
 
+/// The socket a sender writes to.
+#[derive(Clone)]
+pub(crate) enum SendSocket {
+    Owned(Arc<UdpSocket>),
+    /// Owned by the connection's receive loop. Engines, macros and fades keep
+    /// their senders for a while after Disconnect, and must not hold the port:
+    /// the next Connect needs it.
+    Connection(Weak<UdpSocket>),
+}
+
+impl SendSocket {
+    pub(crate) fn get(&self) -> std::io::Result<Arc<UdpSocket>> {
+        match self {
+            Self::Owned(socket) => Some(socket.clone()),
+            Self::Connection(socket) => socket.upgrade(),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the connection has been closed",
+            )
+        })
+    }
+}
+
+/// Await a UDP `send_to`, but not for long.
+///
+/// It PENDS indefinitely while the OS send buffer is full (tokio parks the
+/// future). If that happens while a caller holds a lock — e.g.
+/// `process_message` holds `gang_engine.write()` across a gang send — the whole
+/// serial inbound loop wedges and outbound never recovers. So the datagram is
+/// dropped after a short wait, and the caller told that it wasn't sent.
+pub(crate) async fn bounded_send(
+    send: impl Future<Output = std::io::Result<usize>>,
+) -> std::io::Result<()> {
+    const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+    let Ok(sent) = tokio::time::timeout(SEND_TIMEOUT, send).await else {
+        static STALLED: crate::logging::LogThrottle =
+            crate::logging::LogThrottle::new(std::time::Duration::from_secs(10));
+        if let Some(held_back) = STALLED.allow() {
+            warn!(held_back, "OSC send timed out (send buffer full?), dropped");
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the network took no data for 100 ms",
+        ));
+    };
+    sent.map(drop)
+}
+
 /// Handle for sending OSC messages (can be cloned and shared).
 #[derive(Clone)]
 pub struct OscSender {
-    socket: std::sync::Arc<UdpSocket>,
+    socket: SendSocket,
     console_addr: SocketAddr,
     log: Option<OscLog>,
     /// When set and `true`, all sends become no-ops (offline mode).
@@ -154,17 +188,26 @@ pub struct OscSender {
     offline_mode: Option<Arc<AtomicBool>>,
     /// The bus split outbound parameter writes are numbered with.
     bus_layout: GpBusLayout,
+    /// Cancelled by Disconnect: whatever still holds a clone then sends
+    /// nothing more.
+    connection: CancellationToken,
+}
+
+/// The error a send gives once its connection has been closed.
+pub(crate) fn disconnected_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "disconnected")
 }
 
 impl OscSender {
     /// Create a sender from an existing socket and target address.
     pub fn new(socket: std::sync::Arc<UdpSocket>, console_addr: SocketAddr) -> Self {
         Self {
-            socket,
+            socket: SendSocket::Owned(socket),
             console_addr,
             log: None,
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: CancellationToken::new(),
         }
     }
 
@@ -175,11 +218,12 @@ impl OscSender {
         log: OscLog,
     ) -> Self {
         Self {
-            socket,
+            socket: SendSocket::Owned(socket),
             console_addr,
             log: Some(log),
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: CancellationToken::new(),
         }
     }
 
@@ -189,6 +233,13 @@ impl OscSender {
         self.offline_mode = Some(flag);
     }
 
+    /// Whether offline mode is on, so sends go nowhere.
+    pub fn is_offline(&self) -> bool {
+        self.offline_mode
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// The bus layout shared by this sender and all its clones.
     pub fn bus_layout(&self) -> &GpBusLayout {
         &self.bus_layout
@@ -196,13 +247,15 @@ impl OscSender {
 
     /// Send an OSC message to the console.
     pub async fn send(&self, path: &str, args: Vec<OscType>) -> std::io::Result<()> {
-        // Offline gate: drop without touching the socket or the OSC log.
-        if let Some(ref flag) = self.offline_mode {
-            if flag.load(Ordering::Relaxed) {
-                trace!(path, "OSC send dropped (offline mode)");
-                return Ok(());
-            }
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
         }
+        // Offline gate: drop without touching the socket or the OSC log.
+        if self.is_offline() {
+            trace!(path, "OSC send dropped (offline mode)");
+            return Ok(());
+        }
+        let socket = self.socket.get()?;
 
         // Log outgoing message
         if let Some(ref log) = self.log {
@@ -220,26 +273,9 @@ impl OscSender {
                 format!("OSC encode error: {e}"),
             )
         })?;
-        // Bounded send. A non-blocking UDP `send_to` PENDS indefinitely when the
-        // OS send buffer is full (tokio parks the future). If that happens while
-        // a caller holds a lock — e.g. `process_message` holds `gang_engine.write()`
-        // across a gang send — the whole serial inbound loop wedges and outbound
-        // never recovers. Cap the wait and DROP on timeout: UDP is already lossy
-        // and the desk re-syncs on the next recall/echo, so no single send can
-        // permanently stall the app.
-        const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-        match tokio::time::timeout(SEND_TIMEOUT, self.socket.send_to(&buf, self.console_addr)).await
-        {
-            Ok(Ok(_)) => {
-                debug!(path, "Sent OSC message");
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                warn!(path, "OSC send timed out (send buffer full?) — dropped");
-                Ok(())
-            }
-        }
+        bounded_send(socket.send_to(&buf, self.console_addr)).await?;
+        debug!(path, "Sent OSC message");
+        Ok(())
     }
 }
 
@@ -393,6 +429,18 @@ async fn process_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit console-link-10: a full send buffer holds nobody up, and what
+    /// was dropped doesn't count as sent.
+    #[tokio::test]
+    async fn a_send_that_never_ends_is_given_up() {
+        let stuck = bounded_send(std::future::pending());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), stuck)
+            .await
+            .expect("the send should have been given up");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(bounded_send(std::future::ready(Ok(4))).await.is_ok());
+    }
 
     /// Audit M9: the GP link takes packets only from the console. Another
     /// host on the LAN could otherwise inject values, snapshot fires included.

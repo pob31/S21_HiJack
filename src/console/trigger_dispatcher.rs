@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rosc::{OscMessage, OscPacket};
 use tokio::net::UdpSocket;
@@ -44,6 +45,40 @@ pub struct TriggerDispatcher {
     /// when Go.dot is the show's cueing system, `None` otherwise (a Go.dot
     /// trigger then sends nothing and the log says why).
     godot_target: std::sync::RwLock<Option<(String, u16)>>,
+    /// Offline mode, where a cue fires no triggers. Unset headless, which has
+    /// no Offline mode.
+    offline: std::sync::OnceLock<OfflineGate>,
+}
+
+/// The Offline mode flag, and how to tell the operator what it held back.
+struct OfflineGate {
+    flag: Arc<AtomicBool>,
+    held_back: Box<dyn Fn(String) + Send + Sync>,
+}
+
+/// Where a trigger goes. Triggers for one destination stay in order; those
+/// for different ones don't wait for each other.
+#[derive(Debug, PartialEq, Eq)]
+enum Destination {
+    Udp(String, u16),
+    Midi,
+    /// Sends nothing, only an error to log.
+    Nowhere,
+}
+
+impl Destination {
+    fn udp(host: &str, port: u16) -> Self {
+        let host = host.trim().to_ascii_lowercase();
+        // Ways to say this machine, so Go.dot's own triggers and OSC ones
+        // aimed at it stay in order.
+        Self::Udp(
+            match host.as_str() {
+                "" | "localhost" => "127.0.0.1".into(),
+                _ => host,
+            },
+            port,
+        )
+    }
 }
 
 impl TriggerDispatcher {
@@ -57,7 +92,22 @@ impl TriggerDispatcher {
             cue_manager,
             osc_log,
             godot_target: std::sync::RwLock::new(None),
+            offline: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Fire no cue triggers while `flag` is on, and hand `held_back` a
+    /// sentence about each cue whose triggers were not sent. The Test button
+    /// still sends. Set once.
+    pub fn set_offline_gate(
+        &self,
+        flag: Arc<AtomicBool>,
+        held_back: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        let _ = self.offline.set(OfflineGate {
+            flag,
+            held_back: Box::new(held_back),
+        });
     }
 
     /// Point Go.dot triggers at `target` (host, port), or nowhere.
@@ -82,20 +132,64 @@ impl TriggerDispatcher {
     /// Fire all enabled triggers. `snapshot_cue_id` is the Go.dot cue
     /// identifier kept on the snapshot the cue recalls, if it has one: what
     /// "this snapshot's cue" means to a Go.dot trigger. Never returns an
-    /// error — failures are logged.
+    /// error — failures are logged. In Offline mode nothing is sent.
+    ///
+    /// Triggers for one destination go in the cue's order. Destinations don't
+    /// wait for each other, so a host name that doesn't resolve holds up only
+    /// its own.
     pub async fn fire_for(&self, triggers: &[CueTrigger], snapshot_cue_id: Option<&str>) {
-        if triggers.is_empty() {
+        let enabled = triggers.iter().filter(|t| t.enabled).count();
+        if enabled == 0 {
+            return;
+        }
+        if let Some(gate) = self.offline.get()
+            && gate.flag.load(Ordering::Relaxed)
+        {
+            info!(enabled, "Offline mode: cue triggers not fired");
+            (gate.held_back)(match enabled {
+                1 => "1 cue trigger not fired".into(),
+                n => format!("{n} cue triggers not fired"),
+            });
             return;
         }
         // Snapshot the OSC targets once so we don't hold the cue lock across
         // the (awaiting) sends, and don't re-lock per trigger.
         let targets = self.cue_manager.read().await.osc_targets.clone();
 
+        let mut lanes: Vec<(Destination, Vec<&CueTrigger>)> = Vec::new();
         for trig in triggers.iter().filter(|t| t.enabled) {
-            match self.send_one(trig, &targets, snapshot_cue_id).await {
-                Ok(sent) => debug!(label = %trig.label, "Fired trigger: {sent}"),
-                Err(why) => warn!(label = %trig.label, "External trigger not sent: {why}"),
+            let dest = self.destination(trig, &targets);
+            match lanes.iter_mut().find(|(d, _)| *d == dest) {
+                Some((_, lane)) => lane.push(trig),
+                None => lanes.push((dest, vec![trig])),
             }
+        }
+        let targets = &targets;
+        futures_util::future::join_all(lanes.into_iter().map(|(_, lane)| async move {
+            for trig in lane {
+                match self.send_one(trig, targets, snapshot_cue_id).await {
+                    Ok(sent) => debug!(label = %trig.label, "Fired trigger: {sent}"),
+                    Err(why) => warn!(label = %trig.label, "External trigger not sent: {why}"),
+                }
+            }
+        }))
+        .await;
+    }
+
+    fn destination(&self, trig: &CueTrigger, targets: &HashMap<Uuid, OscTarget>) -> Destination {
+        let udp = match &trig.action {
+            TriggerAction::Osc {
+                target_id,
+                host,
+                port,
+                ..
+            } => osc_target(targets, target_id, host, port),
+            TriggerAction::Midi { .. } => return Destination::Midi,
+            TriggerAction::GoDot { .. } => self.godot_target(),
+        };
+        match udp {
+            Some((host, port)) => Destination::udp(&host, port),
+            None => Destination::Nowhere,
         }
     }
 
@@ -129,15 +223,7 @@ impl TriggerDispatcher {
                 path,
                 args,
             } => {
-                // Resolve destination: named target wins, else inline.
-                let dest = match target_id {
-                    Some(id) => targets.get(id).map(|t| (t.host.clone(), t.port)),
-                    None => match (host, port) {
-                        (Some(h), Some(p)) => Some((h.clone(), *p)),
-                        _ => None,
-                    },
-                };
-                let Some((host, port)) = dest else {
+                let Some((host, port)) = osc_target(targets, target_id, host, port) else {
                     return Err(match target_id {
                         Some(_) => "its OSC target no longer exists".into(),
                         None => "no host and port".into(),
@@ -195,6 +281,19 @@ impl TriggerDispatcher {
                 Ok(format!("Go.dot {} to {host}:{port}", verb.describe()))
             }
         }
+    }
+}
+
+/// An OSC trigger's host and port: its named target wins, else its own.
+fn osc_target(
+    targets: &HashMap<Uuid, OscTarget>,
+    target_id: &Option<Uuid>,
+    host: &Option<String>,
+    port: &Option<u16>,
+) -> Option<(String, u16)> {
+    match target_id {
+        Some(id) => targets.get(id).map(|t| (t.host.clone(), t.port)),
+        None => Some((host.clone()?, (*port)?)),
     }
 }
 
@@ -356,6 +455,66 @@ mod tests {
         let mut buf = [0u8; 1024];
         let got = tokio::time::timeout(Duration::from_millis(500), recv.recv_from(&mut buf)).await;
         assert!(got.is_ok(), "the resolvable trigger should still fire");
+    }
+
+    fn osc(host: &str, port: u16, path: &str) -> CueTrigger {
+        CueTrigger::new(TriggerAction::Osc {
+            target_id: None,
+            host: Some(host.into()),
+            port: Some(port),
+            path: path.into(),
+            args: vec![],
+        })
+    }
+
+    /// A host name that can't be looked up holds up only its own triggers,
+    /// and those for one destination keep the cue's order.
+    #[tokio::test]
+    async fn an_unresolvable_host_delays_no_other_trigger() {
+        let recv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let cue_mgr = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let disp = dispatcher_with(cue_mgr, None);
+        let triggers = [
+            osc(crate::osc::NO_ANSWER_HOST, 53000, "/lost"),
+            osc("127.0.0.1", port, "/a"),
+            osc(crate::osc::NO_ANSWER_HOST, 53000, "/lost"),
+            osc("localhost", port, "/b"),
+            osc(" 127.0.0.1", port, "/c"),
+        ];
+        let firing = tokio::spawn(async move { disp.fire(&triggers).await });
+        // Well under the second the lookup gets.
+        let got = received(&recv, Duration::from_millis(300)).await;
+        assert!(!firing.is_finished(), "the lookup is still waiting");
+        assert_eq!(got, vec![vec!["/a"], vec!["/b"], vec!["/c"]]);
+        firing.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_mode_holds_cue_triggers_back_but_not_test() {
+        let recv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let cue_mgr = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let disp = dispatcher_with(cue_mgr, None);
+        let offline = Arc::new(AtomicBool::new(true));
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told_to = told.clone();
+        disp.set_offline_gate(offline.clone(), move |s| told_to.lock().unwrap().push(s));
+
+        let mut off = osc("127.0.0.1", port, "/off");
+        off.enabled = false;
+        let cue = [osc("127.0.0.1", port, "/go"), off.clone()];
+        disp.fire(&cue).await;
+        disp.fire(&[off]).await;
+        assert!(received(&recv, Duration::from_millis(150)).await.is_empty());
+        assert_eq!(*told.lock().unwrap(), ["1 cue trigger not fired"]);
+
+        disp.test(&cue[0], None).await.unwrap();
+        offline.store(false, Ordering::Relaxed);
+        disp.fire(&cue).await;
+        let got = received(&recv, Duration::from_millis(300)).await;
+        assert_eq!(got.len(), 2, "Test offline, and the cue once online");
+        assert_eq!(told.lock().unwrap().len(), 1);
     }
 
     /// What a stand-in Go.dot receives within `wait`: each datagram's

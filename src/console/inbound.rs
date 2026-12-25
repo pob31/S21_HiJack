@@ -15,8 +15,20 @@
 
 use tracing::debug;
 
+use crate::console::automation_registry::Override;
 use crate::console::connection::DaemonState;
+use crate::console::mirror_sync::{Arrival, Held};
 use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
+
+/// What the desk said last, for the tabs that follow it.
+#[derive(Debug, Default)]
+pub struct LastReceived {
+    /// The last parameter received, whoever changed it.
+    pub address: Option<ParameterAddress>,
+    /// The last one the operator moved, and how many moves there have been.
+    pub moved: Option<ParameterAddress>,
+    pub moves: u64,
+}
 
 /// Which link produced an inbound parameter. Mostly informational (log
 /// wording); only the console-load gate tells them apart, see
@@ -90,8 +102,14 @@ pub(crate) fn is_meaningful_change(
 /// 6. Gang propagation, then pan-link propagation (gangs first so a
 ///    gang-driven pan change also pushes to linked aux sends). Both are
 ///    skipped during a console-load window (re-propagating the desk's own
-///    coherent snapshot flood fights the desk and can stall outbound OSC).
+///    coherent snapshot flood fights the desk and can stall outbound OSC),
+///    and for a value that didn't change. A relative gang also needs to know
+///    where the member and its sibling were (see `GangEngine`).
 /// 7. Macro learn-mode capture.
+///
+/// A value the app asked the desk for (see
+/// [`MirrorSync`](crate::console::mirror_sync::MirrorSync)) only reaches the
+/// mirror: it says where the control is, not that the operator moved it.
 ///
 /// Echo handling: the iPad/Pad link echoes our own engine writes back at us
 /// (GP OSC does not). Steps 5 and 6 are skipped when the value matches the
@@ -107,7 +125,7 @@ pub async fn apply_inbound_parameter(
     // Echo of our own engine write? (iPad/Pad link only — GP doesn't echo.)
     // Such a value is the desk confirming OUR send, not an operator move, so
     // it must not cancel automation or propagate through gangs / pan link.
-    let is_own_echo = daemon.sent_log.is_echo(addr, value);
+    let is_own_echo = source == InboundSource::Pad && daemon.sent_log.is_echo(addr, value);
     apply_parameter_change(daemon, addr, value, source, is_own_echo).await;
 }
 
@@ -169,6 +187,13 @@ async fn apply_parameter_change(
         return;
     }
     debug!(%addr, %value, ?source, "Parameter update");
+    // An answer to the app's own request says where the control is. A sidecar
+    // move is always the operator, whatever the desk is being asked for.
+    let arrival = match source {
+        InboundSource::Sidecar => Arrival::Move,
+        _ => daemon.mirror_sync().arrived(addr),
+    };
+    let is_baseline = arrival == Arrival::Answer;
     let old_value = daemon
         .state
         .write()
@@ -177,7 +202,7 @@ async fn apply_parameter_change(
 
     // Mirror the most recent parameter address for the Macros
     // tab's "track latest OSC" affordance.
-    *daemon.last_received.write().await = Some(addr.clone());
+    daemon.last_received.write().await.address = Some(addr.clone());
 
     // While a console snapshot is loading, treat the desk's echo flood
     // as the desk applying a coherent snapshot — not operator input.
@@ -187,6 +212,50 @@ async fn apply_parameter_change(
     // seconds of a recall didn't cancel the fade, reach gangs or get learned.
     let in_console_load = source != InboundSource::Sidecar
         && crate::console::snapshot_engine::console_load_active(&daemon.console_load_suppression);
+
+    // Only a move stops a fade, gangs or pan-links: not an answer, and not the
+    // same value reported again (Mode 2 hears each move on both links). A
+    // sidecar sends only when a hand moves it.
+    let moved =
+        !is_baseline && (source == InboundSource::Sidecar || old_value.as_ref() != Some(value));
+
+    // Operator live-override: if this inbound change is the operator
+    // (hands on the desk) grabbing a parameter that a timed recall is
+    // currently pre-waiting or fading, the registry drops that one so the
+    // running fade/pre-wait stops sending it and the hands-on value wins.
+    // Gated on `!in_console_load`: the desk's own snapshot-load flood
+    // overlaps the first seconds of a memory-backed recall and would
+    // otherwise look like a storm of operator moves, spuriously
+    // cancelling the very recall it belongs to. Gated on `!is_own_echo`:
+    // the desk echoing our own automation write back (iPad link) is not
+    // the operator grabbing the fader.
+    //
+    // The registry also knows a fade's last steps, whose echo may lag behind
+    // the newest one, so its verdict counts for everything below as well.
+    let mut is_own_echo = is_own_echo;
+    if !in_console_load
+        && !is_own_echo
+        && moved
+        && let Some(reg) = &daemon.automation_override
+    {
+        if source == InboundSource::Sidecar {
+            // Typed or moved on our own hardware: never an echo.
+            reg.release(addr);
+        }
+        match reg.maybe_override(addr, value) {
+            Override::Operator => {
+                debug!(%addr, "Operator override — automation cancelled for this parameter");
+            }
+            Override::Echo => is_own_echo = true,
+            Override::NotUnderAutomation => {}
+        }
+    }
+
+    if moved && !in_console_load && !is_own_echo {
+        let mut last = daemon.last_received.write().await;
+        last.moved = Some(addr.clone());
+        last.moves += 1;
+    }
 
     // Mark this cell dirty IF the value actually changed. The dirty
     // tracker is suppression-aware, so echoes from snapshot recall
@@ -200,31 +269,12 @@ async fn apply_parameter_change(
     // lands in the dirty set and the palette absorb loop folds it
     // into whichever palette is live (the "palette bleed").
     if !in_console_load
+        && !is_baseline
+        && !is_own_echo
         && let Some(prev) = &old_value
         && is_meaningful_change(&addr.parameter, prev, value)
     {
         daemon.dirty_tracker.write().await.mark(addr);
-    }
-
-    // Operator live-override: if this inbound change is the operator
-    // (hands on the desk) grabbing a parameter that a timed recall is
-    // currently pre-waiting or fading, the registry drops that one so the
-    // running fade/pre-wait stops sending it and the hands-on value wins.
-    // Gated on `!in_console_load`: the desk's own snapshot-load flood
-    // overlaps the first seconds of a memory-backed recall and would
-    // otherwise look like a storm of operator moves, spuriously
-    // cancelling the very recall it belongs to. Gated on `!is_own_echo`:
-    // the desk echoing our own automation write back (iPad link) is not
-    // the operator grabbing the fader.
-    if !in_console_load
-        && !is_own_echo
-        && let Some(reg) = &daemon.automation_override
-        && matches!(
-            reg.maybe_override(addr, value),
-            crate::console::automation_registry::Override::Operator
-        )
-    {
-        debug!(%addr, "Operator override — automation cancelled for this parameter");
     }
 
     // Gang propagation — before macro recording so the engineer's
@@ -232,34 +282,53 @@ async fn apply_parameter_change(
     // copy of the relevant gangs, with the manager's lock already released:
     // holding it across the propagation's state locks and sends deadlocked
     // against autosave plus a queued gang edit (audit H4).
-    if !in_console_load && !is_own_echo {
+    let changed = std::sync::Mutex::new(Vec::new());
+    let held = Held {
+        changed: Some(&changed),
+        sync: daemon.mirror_sync(),
+        automation: daemon.automation_override.as_deref(),
+    };
+    if moved && !in_console_load && !is_own_echo {
         let gangs = daemon
             .gang_manager
             .read()
             .await
             .snapshot_for_channel(&addr.channel);
         if !gangs.groups.is_empty() {
+            let from = old_value.as_ref().filter(|_| arrival == Arrival::Move);
             daemon
                 .gang_engine
                 .write()
                 .await
-                .process_gang_update(addr, value, old_value.as_ref(), &gangs)
+                .process_gang_update_with(addr, value, from, &gangs, held)
                 .await;
         }
     }
 
     // Pan link propagation — runs after gangs so a gang-driven
     // pan change on an input also pushes to its linked aux sends.
-    if !in_console_load && !is_own_echo {
+    if moved && !in_console_load && !is_own_echo {
         let engine = daemon.pan_link_engine.read().await;
-        engine.process_pan_update(addr, value).await;
+        engine.process_pan_update(addr, value, held).await;
+    }
+
+    let changed = std::mem::take(&mut *changed.lock().unwrap());
+    if !changed.is_empty() {
+        let mut dirty = daemon.dirty_tracker.write().await;
+        for followed in &changed {
+            dirty.mark(followed);
+        }
     }
 
     // Feed into macro learn mode if recording. Checked under a read lock so
     // the common case doesn't queue a write on every inbound message. Not the
     // desk echoing our own writes, nor its snapshot-load flood: neither is
     // the operator, and both used to be recorded (audit M18).
-    if !in_console_load && !is_own_echo && daemon.macro_manager.read().await.is_recording() {
+    if !in_console_load
+        && !is_own_echo
+        && !is_baseline
+        && daemon.macro_manager.read().await.is_recording()
+    {
         let mut mgr = daemon.macro_manager.write().await;
         if mgr.is_recording() {
             mgr.record_change(addr.clone(), value.clone());
@@ -479,7 +548,7 @@ mod tests {
             dirty_tracker,
             offline_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,
@@ -583,6 +652,86 @@ mod tests {
         // …is copied to member 2 (dispatch updates the mirror on success).
         let state = daemon.state.read().await;
         assert_eq!(state.get(&mute(2)), Some(&ParameterValue::Bool(true)));
+    }
+
+    /// The same value reported again is no move, nor is an answer.
+    #[tokio::test]
+    async fn an_answer_or_a_repeated_value_does_not_gang_propagate() {
+        let (daemon, _sent_log) = gang_test_daemon().await;
+        daemon.mirror_sync().await_values([mute(1)]);
+        for _ in 0..2 {
+            apply_inbound_parameter(
+                &daemon,
+                &mute(1),
+                &ParameterValue::Bool(true),
+                InboundSource::GpOsc,
+            )
+            .await;
+        }
+        assert_eq!(daemon.state.read().await.get(&mute(2)), None);
+    }
+
+    /// A relative move can't be applied to a sibling whose level is not known
+    /// for sure. A switch can: it is copied.
+    #[tokio::test]
+    async fn a_relative_gang_waits_for_a_sibling_the_desk_is_being_asked_for() {
+        let fader = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Fader,
+        };
+        let (daemon, _sent_log) = gang_test_daemon().await;
+        for n in [1, 2] {
+            daemon.state.write().await.update(fader(n), f(-20.0));
+        }
+        daemon.mirror_sync().await_values([fader(2), mute(2)]);
+        let level = async |n| daemon.state.read().await.get(&fader(n)).cloned();
+
+        apply_inbound_parameter(&daemon, &fader(1), &f(-15.0), InboundSource::Pad).await;
+        assert_eq!(level(2).await, Some(f(-20.0)), "held");
+        apply_operator_change(&daemon, &fader(1), &f(-14.0)).await;
+        assert_eq!(level(2).await, Some(f(-20.0)), "held for a sidecar too");
+        let on = ParameterValue::Bool(true);
+        apply_inbound_parameter(&daemon, &mute(1), &on, InboundSource::Pad).await;
+        assert_eq!(daemon.state.read().await.get(&mute(2)), Some(&on));
+
+        apply_inbound_parameter(&daemon, &fader(2), &f(-3.0), InboundSource::Pad).await;
+        assert_eq!(level(1).await, Some(f(-14.0)), "the answer is no move");
+        assert!(
+            !daemon
+                .dirty_tracker
+                .read()
+                .await
+                .is_dirty(&ChannelId::Input(2), &ParameterPath::Fader)
+        );
+
+        apply_inbound_parameter(&daemon, &fader(1), &f(-13.0), InboundSource::Pad).await;
+        assert_eq!(level(2).await, Some(f(-2.0)), "from its real level");
+    }
+
+    /// A move of a control whose old value was in doubt is still the
+    /// operator's: recorded and marked, only not added to the siblings.
+    #[tokio::test]
+    async fn a_move_from_a_doubtful_value_is_still_a_move() {
+        let fader = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Fader,
+        };
+        let (daemon, _sent_log) = gang_test_daemon().await;
+        daemon.macro_manager.write().await.start_recording();
+        for n in [1, 2] {
+            daemon.state.write().await.update(fader(n), f(-20.0));
+        }
+        daemon.mirror_sync().doubt([fader(1)]);
+        apply_inbound_parameter(&daemon, &fader(1), &f(0.5), InboundSource::Pad).await;
+        assert_eq!(daemon.state.read().await.get(&fader(2)), Some(&f(-20.0)));
+        assert_eq!(daemon.macro_manager.read().await.recording_step_count(), 1);
+        assert!(
+            daemon
+                .dirty_tracker
+                .read()
+                .await
+                .is_dirty(&ChannelId::Input(1), &ParameterPath::Fader)
+        );
     }
 
     #[tokio::test]

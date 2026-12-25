@@ -20,6 +20,7 @@ use crate::model::parameter::{
     ParameterAddress, ParameterPath, ParameterSection, ParameterValue, parse_finite_f32,
 };
 use crate::model::state::ConsoleState;
+use crate::model::value_text::ValueKind;
 use crate::persistence::show_file::CueingSystem;
 
 /// State for the Macros tab.
@@ -54,6 +55,15 @@ pub struct MacrosTabState {
     /// Last address synced from `last_received` so we don't re-overwrite
     /// the form on every frame.
     pub last_synced: Option<ParameterAddress>,
+    /// The value last taken over from it.
+    pub last_synced_value: Option<ParameterValue>,
+    /// The text it was turned into. The form is followed only while it still
+    /// says that.
+    last_synced_text: String,
+    /// What the step value being typed reads as so far.
+    pending_step: Option<(Uuid, usize, MacroStepMode)>,
+    /// Whether the desk is an S-series one, whose documented ranges apply.
+    s_series: bool,
     /// Target IDs / channel for app-action step kinds.
     pub add_step_target_macro: Option<Uuid>,
     pub add_step_target_snapshot: Option<Uuid>,
@@ -155,6 +165,47 @@ pub struct CachedSteps {
     pub mark_dirty: bool,
 }
 
+impl MacrosTabState {
+    /// Store the step value being typed, if it can be read. Leaving its box
+    /// does that too, but a click may act on something else before the box is
+    /// drawn again, and closing the window never leaves it.
+    pub fn flush_step_edit(
+        &mut self,
+        macro_manager: &Arc<RwLock<MacroManager>>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let Some((macro_id, i, mode)) = self.pending_step.take() else {
+            return;
+        };
+        let set = move |mgr: &mut MacroManager| set_step_mode(mgr, &macro_id, i, mode);
+        if let Ok(mut mgr) = macro_manager.try_write() {
+            set(&mut mgr);
+        } else {
+            let mgr = macro_manager.clone();
+            runtime.spawn(async move { set(&mut *mgr.write().await) });
+        }
+    }
+
+    /// Forget the picked steps.
+    fn clear_step_selection(&mut self) {
+        self.step_selection.clear();
+        self.step_selection_anchor = None;
+    }
+
+    /// Another show has been opened or created. The boxes would go on showing
+    /// the old one's steps, and write them into a macro of the same id.
+    pub fn forget_show(&mut self) {
+        self.selected_macro_id = None;
+        self.pending_step = None;
+        self.cached_steps = None;
+        self.step_mode_edits.clear();
+        self.step_value_edits.clear();
+        self.step_delay_edits.clear();
+        self.edit_macro_name_synced = None;
+        self.clear_step_selection();
+    }
+}
+
 impl Default for MacrosTabState {
     fn default() -> Self {
         Self {
@@ -171,6 +222,10 @@ impl Default for MacrosTabState {
             add_step_delay: "0".into(),
             track_latest_osc: true,
             last_synced: None,
+            last_synced_value: None,
+            last_synced_text: String::new(),
+            pending_step: None,
+            s_series: true,
             add_step_target_macro: None,
             add_step_target_snapshot: None,
             add_step_target_palette: None,
@@ -379,13 +434,18 @@ pub fn draw_macros_tab(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     streamdeck_engine: &Arc<crate::console::streamdeck_engine::StreamDeckEngine>,
     streamdeck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
     let is_connected = connected.load(Ordering::Relaxed);
+
+    // Before the click is acted on: Run must send the value just typed.
+    if ui.input(|i| i.pointer.any_pressed()) {
+        macros_state.flush_step_edit(macro_manager, runtime);
+    }
 
     // Two-column layout
     let available = ui.available_size();
@@ -834,6 +894,7 @@ fn draw_macro_list(
                     macros_state.step_mode_edits.clear();
                     macros_state.step_value_edits.clear();
                     macros_state.step_delay_edits.clear();
+                    macros_state.clear_step_selection();
                 }
                 ui.add_space(2.0);
             }
@@ -901,11 +962,15 @@ fn draw_step_editor(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     streamdeck_engine: &Arc<crate::console::streamdeck_engine::StreamDeckEngine>,
     streamdeck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     runtime: &tokio::runtime::Handle,
 ) {
+    if let Ok(console) = state.try_read() {
+        macros_state.s_series =
+            console.config.family == crate::model::family::ConsoleFamily::SSeries;
+    }
     let Some(selected_id) = macros_state.selected_macro_id else {
         theme::section_heading(ui, "Step Editor");
         ui.label(
@@ -978,7 +1043,7 @@ fn draw_step_editor(
         macros_state.step_value_edits = steps
             .iter()
             .map(|(kind, _)| match kind {
-                MacroStepKind::Parameter { mode, .. } => mode_value_string(mode),
+                MacroStepKind::Parameter { mode, address } => mode_value_string(address, mode),
                 _ => String::new(),
             })
             .collect();
@@ -1410,8 +1475,55 @@ fn draw_step_editor(
                                                         .on_hover_text(help(
                                                             HelpKey::MacroStepValue,
                                                         ));
-                                                    if resp.changed() || resp.lost_focus() {
-                                                        action = Some(StepAction::UpdateMode(i));
+                                                    // Taken over when the typing is done:
+                                                    // half a number is a number too.
+                                                    if resp.changed()
+                                                        && let MacroStepKind::Parameter {
+                                                            address,
+                                                            ..
+                                                        } = kind
+                                                    {
+                                                        macros_state.pending_step = typed_mode(
+                                                            &address.parameter,
+                                                            macros_state.step_mode_edits[i],
+                                                            &macros_state.step_value_edits[i],
+                                                            macros_state.s_series,
+                                                        )
+                                                        .map(|mode| (selected_id, i, mode));
+                                                    }
+                                                    if resp.lost_focus()
+                                                        && let MacroStepKind::Parameter {
+                                                            address,
+                                                            mode,
+                                                        } = kind
+                                                    {
+                                                        let stored = mode_value_string(address, mode);
+                                                        let text = &mut macros_state.step_value_edits[i];
+                                                        if *text != stored {
+                                                            let typed = typed_mode(
+                                                                &address.parameter,
+                                                                macros_state.step_mode_edits[i],
+                                                                text,
+                                                                macros_state.s_series,
+                                                            );
+                                                            if typed.is_none() {
+                                                                macros_state.status_message = Some(
+                                                                    format!(
+                                                                        "\"{text}\" is not a value for \
+                                                                         {}: the step is unchanged",
+                                                                        address.parameter.label()
+                                                                    )
+                                                                    .into(),
+                                                                );
+                                                            }
+                                                            // As it is stored, so a value
+                                                            // held to its range shows.
+                                                            *text = mode_value_string(
+                                                                address,
+                                                                typed.as_ref().unwrap_or(mode),
+                                                            );
+                                                            action = typed.map(|m| StepAction::SetMode(i, m));
+                                                        }
                                                     }
                                                 }
                                                 // Mode ComboBox — wrap in a
@@ -1448,11 +1560,32 @@ fn draw_step_editor(
                                                                             )
                                                                             .changed()
                                                                         {
-                                                                            action = Some(
-                                                                                StepAction::UpdateMode(
-                                                                                    i,
-                                                                                ),
-                                                                            );
+                                                                        if let MacroStepKind::Parameter {
+                                                                            address,
+                                                                            ..
+                                                                        } = kind
+                                                                        {
+                                                                            let mode = typed_mode(
+                                                                                &address.parameter,
+                                                                                choice,
+                                                                                &macros_state.step_value_edits[i],
+                                                                                macros_state.s_series,
+                                                                            )
+                                                                            .unwrap_or_else(|| {
+                                                                                let live = state.try_read().ok();
+                                                                                seeded_mode(
+                                                                                    &address.parameter,
+                                                                                    choice,
+                                                                                    live.as_ref()
+                                                                                        .and_then(|s| s.get(address)),
+                                                                                )
+                                                                            });
+                                                                            if mode != MacroStepMode::Toggle {
+                                                                                macros_state.step_value_edits[i] =
+                                                                                    mode_value_string(address, &mode);
+                                                                            }
+                                                                            action = Some(StepAction::SetMode(i, mode));
+                                                                        }
                                                                         }
                                                                     }
                                                                 });
@@ -1638,7 +1771,7 @@ fn draw_add_step(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     runtime: &tokio::runtime::Handle,
 ) {
     // ── Row 1: title + Kind + Track-latest-OSC + Add Step button ──
@@ -1809,7 +1942,7 @@ fn draw_add_step(
 
         let Some(kind) = build_step_kind(macros_state, macro_id) else {
             macros_state.status_message = Some(StatusMessage::with_help(
-                "Add Step: required field missing for this kind",
+                "Add Step: a required field is missing, or its value can't be read",
                 HelpKey::MacroWarnAddStepMissing,
             ));
             return;
@@ -1839,30 +1972,42 @@ fn draw_parameter_wizard(
     ui: &mut egui::Ui,
     macros_state: &mut MacrosTabState,
     state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
 ) {
     // Live-OSC sync — runs before rendering so the dropdowns reflect
     // the latest address in this same frame. Only resyncs when the
     // address changes.
     if macros_state.track_latest_osc {
         if let Ok(latest) = last_received.try_read() {
-            if let Some(addr) = latest.as_ref() {
-                let differs = macros_state
-                    .last_synced
-                    .as_ref()
-                    .map(|prev| prev != addr)
-                    .unwrap_or(true);
-                if differs {
+            if let Some(addr) = latest.address.as_ref()
+                && let Ok(console) = state.try_read()
+            {
+                let new_address = macros_state.last_synced.as_ref() != Some(addr);
+                if new_address {
                     apply_address_to_form(macros_state, addr);
-                    // Pull the current value from console state so
-                    // the operator can hit Add Step without retyping.
-                    if let Ok(s) = state.try_read() {
-                        if let Some(value) = s.get(addr) {
-                            macros_state.add_step_mode = StepModeChoice::Fixed;
-                            macros_state.add_step_value = format!("{value}");
-                        }
-                    }
                     macros_state.last_synced = Some(addr.clone());
+                }
+                // The control may still be moving: follow its value, so that
+                // Add Step takes where it stopped. But only while the form is
+                // as it was left here, or the operator's own choices in it
+                // would be written over.
+                let untouched = || {
+                    let number = macros_state.add_step_channel_number.parse().unwrap_or(0);
+                    macros_state.add_step_mode == StepModeChoice::Fixed
+                        && macros_state.add_step_value == macros_state.last_synced_text
+                        && macros_state.add_step_parameter_path.as_ref() == Some(&addr.parameter)
+                        && macros_state.add_step_channel_type.to_channel_id(number) == addr.channel
+                };
+                let value = console.get(addr);
+                if let Some(value) = value
+                    && (new_address
+                        || macros_state.last_synced_value.as_ref() != Some(value) && untouched())
+                {
+                    let text = crate::model::value_text::edit_text(&addr.parameter, value);
+                    macros_state.add_step_mode = StepModeChoice::Fixed;
+                    macros_state.add_step_value = text.clone();
+                    macros_state.last_synced_text = text;
+                    macros_state.last_synced_value = Some(value.clone());
                 }
             }
         }
@@ -2223,15 +2368,12 @@ fn build_step_kind(
                 .max(1);
             let channel = macros_state.add_step_channel_type.to_channel_id(ch_num);
             let parameter = macros_state.add_step_parameter_path.clone()?;
-            let mode = match macros_state.add_step_mode {
-                StepModeChoice::Toggle => MacroStepMode::Toggle,
-                StepModeChoice::Fixed => {
-                    MacroStepMode::Fixed(parse_parameter_value(&macros_state.add_step_value))
-                }
-                StepModeChoice::Relative => MacroStepMode::Relative(
-                    parse_finite_f32(&macros_state.add_step_value).unwrap_or(0.0),
-                ),
-            };
+            let mode = typed_mode(
+                &parameter,
+                macros_state.add_step_mode,
+                &macros_state.add_step_value,
+                macros_state.s_series,
+            )?;
             Some(MacroStepKind::Parameter {
                 address: ParameterAddress { channel, parameter },
                 mode,
@@ -2285,7 +2427,7 @@ enum StepAction {
         to: usize,
     },
     Delete(usize),
-    UpdateMode(usize),
+    SetMode(usize, MacroStepMode),
     UpdateDelay(usize),
     /// Keep only the step at this index; remove every other step targeting
     /// the same `(channel, parameter)` address.
@@ -2294,7 +2436,7 @@ enum StepAction {
     BatchResetDelays(Vec<usize>),
     /// Multi-select batch: delete every listed index.
     BatchDelete(Vec<usize>),
-    /// Multi-select batch: run KeepOnly on each listed index.
+    /// Multi-select batch: KeepOnly for all the listed steps at once.
     BatchKeepOnly(Vec<usize>),
 }
 
@@ -2305,6 +2447,14 @@ fn apply_step_action(
     macro_manager: &Arc<RwLock<MacroManager>>,
     runtime: &tokio::runtime::Handle,
 ) {
+    // The selection is by position: once steps move, a batch action would hit
+    // others than the ones picked.
+    if !matches!(
+        action,
+        StepAction::SetMode(..) | StepAction::UpdateDelay(_) | StepAction::BatchResetDelays(_)
+    ) {
+        macros_state.clear_step_selection();
+    }
     match action {
         StepAction::MoveUp(i) => {
             let mgr_clone = macro_manager.clone();
@@ -2384,34 +2534,12 @@ fn apply_step_action(
             macros_state.step_value_edits.clear();
             macros_state.step_delay_edits.clear();
         }
-        StepAction::UpdateMode(i) => {
-            let new_mode_choice = macros_state.step_mode_edits[i];
-            let value_str = macros_state.step_value_edits[i].clone();
+        StepAction::SetMode(i, new_mode) => {
+            macros_state.pending_step = None;
             let mgr_clone = macro_manager.clone();
             runtime.spawn(async move {
                 let mut mgr = mgr_clone.write().await;
-                if let Some(m) = mgr.get_macro_mut(&macro_id) {
-                    if let Some(step) = m.steps.get_mut(i) {
-                        // Mode/value edits only apply to Parameter
-                        // steps. App-action kinds (GoNextCue etc.)
-                        // ignore the edit silently — the UI shouldn't
-                        // expose mode/value fields for them anyway.
-                        if let MacroStepKind::Parameter { mode, .. } = &mut step.kind {
-                            *mode = match new_mode_choice {
-                                StepModeChoice::Toggle => MacroStepMode::Toggle,
-                                StepModeChoice::Fixed => {
-                                    let value = parse_parameter_value(&value_str);
-                                    MacroStepMode::Fixed(value)
-                                }
-                                StepModeChoice::Relative => {
-                                    let offset = parse_finite_f32(&value_str).unwrap_or(0.0);
-                                    MacroStepMode::Relative(offset)
-                                }
-                            };
-                            m.touch();
-                        }
-                    }
-                }
+                set_step_mode(&mut mgr, &macro_id, i, new_mode);
             });
         }
         StepAction::UpdateDelay(i) => {
@@ -2490,22 +2618,12 @@ fn apply_step_action(
             macros_state.step_delay_edits.clear();
             macros_state.step_selection.clear();
         }
-        StepAction::BatchKeepOnly(mut indices) => {
-            // Each KeepOnly may shift earlier indices, so process the
-            // selected steps in descending order — removals always
-            // happen at indices > the next one we touch.
-            indices.sort_unstable_by(|a, b| b.cmp(a));
-            indices.dedup();
+        StepAction::BatchKeepOnly(indices) => {
             let mgr_clone = macro_manager.clone();
             runtime.spawn(async move {
                 let mut mgr = mgr_clone.write().await;
                 if let Some(m) = mgr.get_macro_mut(&macro_id) {
-                    let mut total_removed = 0usize;
-                    for i in indices {
-                        if let Some((_new_idx, removed)) = m.keep_only_step(i) {
-                            total_removed += removed;
-                        }
-                    }
+                    let total_removed = m.keep_only_steps(&indices);
                     if total_removed > 0 {
                         info!(
                             macro_id = %macro_id,
@@ -2606,11 +2724,17 @@ fn describe_step_kind(kind: &MacroStepKind, system: CueingSystem) -> String {
 }
 
 /// Extract the value string from a MacroStepMode.
-fn mode_value_string(mode: &MacroStepMode) -> String {
+fn mode_value_string(address: &ParameterAddress, mode: &MacroStepMode) -> String {
+    use crate::model::value_text::{coerce_kind, edit_text};
+    let path = &address.parameter;
     match mode {
         MacroStepMode::Toggle => String::new(),
-        MacroStepMode::Fixed(v) => format!("{v}"),
-        MacroStepMode::Relative(offset) => format!("{offset}"),
+        MacroStepMode::Fixed(v) => edit_text(path, &coerce_kind(path, v).unwrap_or(v.clone())),
+        // With its unit, but a distance has no "-inf" or "C".
+        MacroStepMode::Relative(offset) => match path.entry_hint(ValueKind::Float) {
+            hint if hint.starts_with("ms") => edit_text(path, &ParameterValue::Float(*offset)),
+            _ => format!("{offset}"),
+        },
     }
 }
 
@@ -3369,12 +3493,7 @@ fn draw_streamdeck_step_list(
             eng,
             button_idx,
             move |b| {
-                if idx < b.steps.len() {
-                    b.steps.remove(idx);
-                    if b.current_step as usize >= b.steps.len() {
-                        b.current_step = 0;
-                    }
-                }
+                b.remove_step(idx);
             },
         ));
     }
@@ -3389,10 +3508,7 @@ fn draw_streamdeck_step_list(
             eng,
             button_idx,
             move |b| {
-                if from < b.steps.len() && to < b.steps.len() {
-                    let item = b.steps.remove(from);
-                    b.steps.insert(to, item);
-                }
+                b.move_step(from, to);
             },
         ));
     }
@@ -3897,25 +4013,73 @@ pub fn color_swatch_picker(
     changed
 }
 
-/// Parse a string as a ParameterValue, trying bool, int, then float.
-fn parse_parameter_value(s: &str) -> ParameterValue {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("true") {
-        return ParameterValue::Bool(true);
+/// Read what was typed for a step on `path`, in the kind of value that
+/// parameter holds. `None` if it can't be read. The kind used to be guessed
+/// from the text, so "-10" on a fader became a whole number.
+///
+/// `s_series`: the desk's documented ranges apply, as in the scope editor.
+fn typed_value(path: &ParameterPath, text: &str, s_series: bool) -> Option<ParameterValue> {
+    use crate::model::value_text::{coerce_kind, parse_value_text};
+    let range = if s_series {
+        path.value_range()
+    } else {
+        path.universal_range()
+    };
+    parse_value_text(path, text, path.value_kind(), range)
+        .ok()
+        // "0.0" for a switch.
+        .or_else(|| match path.value_kind() {
+            ValueKind::Float => None,
+            _ => coerce_kind(path, &ParameterValue::Float(parse_finite_f32(text)?)),
+        })
+}
+
+/// The mode for `choice` with the text typed for it, if that can be read.
+fn typed_mode(
+    path: &ParameterPath,
+    choice: StepModeChoice,
+    text: &str,
+    s_series: bool,
+) -> Option<MacroStepMode> {
+    use crate::model::value_text::parse_value_text;
+    Some(match choice {
+        StepModeChoice::Toggle => MacroStepMode::Toggle,
+        StepModeChoice::Fixed => MacroStepMode::Fixed(typed_value(path, text, s_series)?),
+        // A distance, in the parameter's unit: its range is no limit to it.
+        StepModeChoice::Relative => match parse_value_text(path, text, ValueKind::Float, None) {
+            Ok(ParameterValue::Float(offset)) => MacroStepMode::Relative(offset),
+            _ => return None,
+        },
+    })
+}
+
+fn set_step_mode(mgr: &mut MacroManager, macro_id: &Uuid, i: usize, new_mode: MacroStepMode) {
+    if let Some(m) = mgr.get_macro_mut(macro_id)
+        && let Some(step) = m.steps.get_mut(i)
+        // App-action kinds (GoNextCue etc.) have no mode.
+        && let MacroStepKind::Parameter { mode, .. } = &mut step.kind
+    {
+        *mode = new_mode;
+        m.touch();
     }
-    if s.eq_ignore_ascii_case("false") {
-        return ParameterValue::Bool(false);
+}
+
+/// What a step gets when its mode is switched to `choice` and the text in its
+/// box can't be read for it: where the control is now, or a distance of 0.
+fn seeded_mode(
+    path: &ParameterPath,
+    choice: StepModeChoice,
+    live: Option<&ParameterValue>,
+) -> MacroStepMode {
+    match choice {
+        StepModeChoice::Toggle => MacroStepMode::Toggle,
+        StepModeChoice::Relative => MacroStepMode::Relative(0.0),
+        StepModeChoice::Fixed => MacroStepMode::Fixed(
+            live.cloned()
+                .or_else(|| typed_value(path, "0", true))
+                .unwrap_or(ParameterValue::Float(0.0)),
+        ),
     }
-    if let Ok(i) = s.parse::<i32>() {
-        // If it looks like a pure integer (no decimal point), use Int
-        if !s.contains('.') {
-            return ParameterValue::Int(i);
-        }
-    }
-    if let Some(f) = parse_finite_f32(s) {
-        return ParameterValue::Float(f);
-    }
-    ParameterValue::String(s.to_string())
 }
 
 #[cfg(test)]
@@ -3960,5 +4124,281 @@ mod tests {
             AddStepKindChoice::Parameter.label_for(CueingSystem::GoDot),
             "Parameter"
         );
+    }
+
+    /// Centre of the first text drawn that reads exactly `want`.
+    fn text_pos(shapes: &[egui::epaint::ClippedShape], want: &str) -> Option<egui::Pos2> {
+        fn find(s: &egui::Shape, want: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, want)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| find(&c.shape, want))
+    }
+
+    /// A macro of Fixed steps on Input 1, in a manager.
+    fn fixed_macro(
+        steps: Vec<(ParameterPath, ParameterValue)>,
+    ) -> (Uuid, Arc<RwLock<MacroManager>>) {
+        use crate::model::macro_def::{MacroDef, MacroStep};
+        let def = MacroDef::new(
+            "M".into(),
+            steps
+                .into_iter()
+                .map(|(parameter, v)| {
+                    MacroStep::parameter(
+                        ParameterAddress {
+                            channel: ChannelId::Input(1),
+                            parameter,
+                        },
+                        MacroStepMode::Fixed(v),
+                        0,
+                    )
+                })
+                .collect(),
+        );
+        let id = def.id;
+        let mut mgr = MacroManager::new();
+        mgr.add_macro(def);
+        (id, Arc::new(RwLock::new(mgr)))
+    }
+
+    /// Audit ui-editors-1: clicking into a learned step's Value box and away
+    /// again leaves the step's value as it was.
+    #[test]
+    fn leaving_a_value_box_does_not_change_the_step() {
+        let original = [
+            ParameterValue::Float(-10.5), // control: has a decimal point
+            ParameterValue::Float(-10.0),
+            ParameterValue::String("Kick".into()),
+        ];
+        let (id, mgr) = fixed_macro(vec![
+            (ParameterPath::Trim, original[0].clone()),
+            (ParameterPath::Fader, original[1].clone()),
+            (ParameterPath::Name, original[2].clone()),
+        ]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let deck = crate::console::streamdeck_engine::StreamDeckEngine::new(ui_tx.clone());
+        let deck_cfg = Arc::new(RwLock::new(Default::default()));
+        let console = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
+        let cues = Arc::new(RwLock::new(CueManager::new(Default::default())));
+        let palettes = Arc::new(RwLock::new(PaletteManager::new()));
+        let last = Arc::new(RwLock::new(crate::console::inbound::LastReceived::default()));
+        let mut st = MacrosTabState::default();
+        st.selected_macro_id = Some(id);
+        let ctx = egui::Context::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1800.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_macros_tab(
+                        ui,
+                        &mut st,
+                        &mgr,
+                        &None,
+                        &Arc::new(AtomicBool::new(false)),
+                        &console,
+                        &cues,
+                        &palettes,
+                        &last,
+                        &deck,
+                        &deck_cfg,
+                        rt.handle(),
+                        &ui_tx,
+                    );
+                });
+            })
+            .shapes
+        };
+        for _ in 0..4 {
+            frame(vec![]);
+        }
+        let shapes = frame(vec![]);
+        let paths = [
+            ParameterPath::Trim,
+            ParameterPath::Fader,
+            ParameterPath::Name,
+        ];
+        let boxes: Vec<_> = original
+            .iter()
+            .zip(&paths)
+            .map(|(v, path)| {
+                text_pos(&shapes, &crate::model::value_text::edit_text(path, v))
+                    .expect("the value box")
+            })
+            .collect();
+        // Into each box, then into empty space; nothing is typed.
+        for pos in boxes {
+            for p in [pos, egui::pos2(1790.0, 990.0)] {
+                frame(vec![egui::Event::PointerMoved(p)]);
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                frame(vec![]);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mgr = mgr.blocking_read();
+        let after: Vec<_> = mgr
+            .get_macro(&id)
+            .unwrap()
+            .steps
+            .iter()
+            .map(|s| match &s.kind {
+                MacroStepKind::Parameter {
+                    mode: MacroStepMode::Fixed(v),
+                    ..
+                } => v.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(after[0], original[0], "control");
+        assert_eq!(
+            after, original,
+            "values after focus and blur, nothing typed"
+        );
+    }
+
+    /// Audit ganging-macros-13: after a macro sets a fader from typed text,
+    /// the next desk move still moves a Relative gang sibling by the delta.
+    #[tokio::test]
+    async fn a_typed_whole_number_keeps_the_gang_offset() {
+        use crate::console::inbound::{InboundSource, apply_inbound_parameter};
+        use crate::model::gang::{GangGroup, GangMode};
+        let fader = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Fader,
+        };
+        let mut results = Vec::new();
+        for typed in ["0.0", "0"] {
+            // Type the value into the step, the way the step editor does.
+            let (id, mgr) = fixed_macro(vec![(ParameterPath::Fader, ParameterValue::Float(-10.5))]);
+            let mut st = MacrosTabState::default();
+            let mode = typed_mode(&ParameterPath::Fader, StepModeChoice::Fixed, typed, true);
+            let before = mgr.read().await.get_macro(&id).unwrap().steps[0].clone();
+            apply_step_action(
+                StepAction::SetMode(0, mode.expect("readable")),
+                id,
+                &mut st,
+                &mgr,
+                &tokio::runtime::Handle::current(),
+            );
+            for _ in 0..200 {
+                if mgr.read().await.get_macro(&id).unwrap().steps[0].kind != before.kind {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let def = mgr.read().await.get_macro(&id).unwrap().clone();
+            assert_ne!(def.steps[0].kind, before.kind, "the edit was applied");
+
+            // A console with In1 at -10 and In2 15 dB below unity, ganged.
+            let desk = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (sender, _rx) = crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+            .into_parts();
+            let console = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
+            console
+                .write()
+                .await
+                .update(fader(1), ParameterValue::Float(-10.0));
+            console
+                .write()
+                .await
+                .update(fader(2), ParameterValue::Float(-15.0));
+            let daemon =
+                crate::console::connection::test_support::daemon_with_state(console.clone()).await;
+            let mut gang = GangGroup::new(
+                "1+2".into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                std::collections::HashSet::from([ParameterSection::FaderMutePan]),
+            );
+            gang.mode = GangMode::Relative;
+            daemon.gang_manager.write().await.add_group(gang);
+
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let engine = MacroEngine::new(
+                console.clone(),
+                sender,
+                mgr.clone(),
+                ui_tx,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            );
+            assert_eq!(engine.execute(&def).await.steps_executed, 1);
+            let mut buf = [0u8; 256];
+            let (n, _) = desk.recv_from(&mut buf).await.unwrap();
+            let (_, wire) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+            let mirror = console.read().await.get(&fader(1)).cloned();
+
+            // The operator nudges In1 down 0.3 dB on the desk.
+            apply_inbound_parameter(
+                &daemon,
+                &fader(1),
+                &ParameterValue::Float(-0.3),
+                InboundSource::GpOsc,
+            )
+            .await;
+            let sibling = match console.read().await.get(&fader(2)) {
+                Some(ParameterValue::Float(v)) => *v,
+                other => panic!("{other:?}"),
+            };
+            results.push((typed, sibling, format!("{wire:?}, mirror {mirror:?}")));
+        }
+        assert!((results[0].1 - -15.3).abs() < 0.01, "control: {results:#?}");
+        assert!(
+            (results[1].1 - -15.3).abs() < 0.01,
+            "In2 should go -15.0 -> -15.3; (typed, In2, sent): {results:#?}"
+        );
+    }
+
+    #[test]
+    fn typed_steps_keep_their_unit_and_sign() {
+        use ParameterPath as P;
+        let relative = |path: &P, text| typed_mode(path, StepModeChoice::Relative, text, true);
+        let offset = |v| Some(MacroStepMode::Relative(v));
+        assert_eq!(relative(&P::HighpassFrequency, "-100 Hz"), offset(-100.0));
+        assert_eq!(relative(&P::Dyn1Threshold(1), "+3 dB"), offset(3.0));
+        assert_eq!(relative(&P::DelayTime, "5"), offset(0.005));
+        assert_eq!(relative(&P::Fader, "x"), None);
+
+        // Ranges are the S-series', and only there.
+        let fixed = |text, s| typed_value(&P::DelayTime, text, s);
+        assert_eq!(fixed("900 ms", true), Some(ParameterValue::Float(0.682)));
+        assert_eq!(fixed("900 ms", false), Some(ParameterValue::Float(0.9)));
+        assert_eq!(fixed("900", true), None, "refused, not held to 682");
+        assert_eq!(
+            typed_value(&P::Mute, "0.0", true),
+            Some(ParameterValue::Bool(false))
+        );
+
+        // Seconds saved as a whole number read as seconds.
+        let release = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: P::Dyn2Release,
+        };
+        let shown = mode_value_string(&release, &MacroStepMode::Fixed(ParameterValue::Int(2)));
+        assert_eq!(shown, "2 s");
     }
 }

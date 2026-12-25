@@ -101,6 +101,8 @@ fn palette_matches_filter(
 /// State for the Palettes UI section within the Snapshots tab.
 pub struct PalettesUiState {
     pub selected_palette_id: Option<Uuid>,
+    /// The selected palette as last read, for frames when its lock is busy.
+    last_info: Option<(Uuid, PaletteInfo)>,
     pub new_palette_name: String,
     pub capture_channel_type: ChannelTypeChoice,
     pub capture_channel_number: String,
@@ -128,6 +130,7 @@ impl Default for PalettesUiState {
     fn default() -> Self {
         Self {
             selected_palette_id: None,
+            last_info: None,
             new_palette_name: String::new(),
             capture_channel_type: ChannelTypeChoice::Input,
             // Empty, not "1": the number also filters the palette list, and a
@@ -280,13 +283,8 @@ pub fn draw_palettes_section(
     ui.add_space(6.0);
 
     // Resolve the selected palette once (owned — no manager lock held across
-    // the render closures). Clear a stale selection if it vanished.
-    let selected = state
-        .selected_palette_id
-        .and_then(|pid| read_palette_info(palette_manager, pid).map(|info| (pid, info)));
-    if state.selected_palette_id.is_some() && selected.is_none() {
-        state.selected_palette_id = None;
-    }
+    // the render closures).
+    let selected = resolve_selected(state, palette_manager);
 
     // Action row for the selected palette (rename / Re-capture / Delete),
     // dimmed when nothing is selected — kept on top.
@@ -643,12 +641,14 @@ fn draw_palette_actions(
                 palette_info.has_working,
                 help(HelpKey::PaletteStoreChanges),
             ) {
-                // Same effect as Re-capture: read the channel's current console
-                // state into the palette (and clear the overlay). Reading the
-                // live mirror — rather than draining the ~150 ms-lagging overlay
-                // — guarantees Store captures exactly what's on the desk now, so
-                // the stored state can't lag behind the operator's last tweak.
-                recapture_palette(pid, console_state, palette_manager, runtime, ui_tx);
+                // The palette's own tweaks, not what its channel holds now:
+                // a cue without this palette may have been recalled since.
+                let pmgr = palette_manager.clone();
+                runtime.spawn(async move {
+                    if let Some(palette) = pmgr.write().await.get_palette_mut(&pid) {
+                        palette.store_changes();
+                    }
+                });
                 state.status_message =
                     Some(format!("Stored changes to '{}'", palette_info.name).into());
             }
@@ -926,6 +926,7 @@ fn draw_assign_overlay(
 
 // ─── Render-time data snapshots ────────────────────────────────
 
+#[derive(Clone)]
 struct PaletteInfo {
     name: String,
     channel: ChannelId,
@@ -936,11 +937,23 @@ struct PaletteInfo {
     working_count: usize,
 }
 
-fn read_palette_info(
+/// The selected palette's info. A selection whose palette is gone is cleared;
+/// while the lock is busy it stays, with the info last read.
+fn resolve_selected(
+    state: &mut PalettesUiState,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    pid: Uuid,
-) -> Option<PaletteInfo> {
-    let mgr = palette_manager.try_read().ok()?;
+) -> Option<(Uuid, PaletteInfo)> {
+    let pid = state.selected_palette_id?;
+    if let Ok(mgr) = palette_manager.try_read() {
+        state.last_info = read_palette_info(&mgr, pid).map(|info| (pid, info));
+        if state.last_info.is_none() {
+            state.selected_palette_id = None;
+        }
+    }
+    state.last_info.clone().filter(|(id, _)| *id == pid)
+}
+
+fn read_palette_info(mgr: &PaletteManager, pid: Uuid) -> Option<PaletteInfo> {
     let palette = mgr.get_palette(&pid)?;
     Some(PaletteInfo {
         name: palette.name.clone(),
@@ -1211,8 +1224,12 @@ fn link_palette(
                 let key = (channel.clone(), kind);
                 if let Some(old_pid) = snapshot.palette_refs.insert(key, palette_id) {
                     if old_pid != palette_id {
+                        // It may still be linked here for another kind.
+                        let still_linked = snapshot.palette_refs.values().any(|p| *p == old_pid);
                         let mut p = pmgr.write().await;
-                        p.unlink_from_snapshot(old_pid, snapshot_id);
+                        if !still_linked {
+                            p.unlink_from_snapshot(old_pid, snapshot_id);
+                        }
                         p.link_to_snapshot(palette_id, snapshot_id);
                     }
                 } else {
@@ -1357,4 +1374,208 @@ fn bulk_assign(
             });
         }
     });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::palette_tracker::run_absorb_loop;
+    use crate::model::config::ConsoleConfig;
+    use crate::model::dirty_tracker::DirtyTracker;
+    use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
+    use crate::model::snapshot::{CueList, ScopeTemplate, Snapshot, SnapshotData, SnapshotKind};
+
+    /// Centre of the first text drawn that reads exactly `want`.
+    fn text_pos(shapes: &[egui::epaint::ClippedShape], want: &str) -> Option<egui::Pos2> {
+        fn find(s: &egui::Shape, want: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, want)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| find(&c.shape, want))
+    }
+
+    /// Audit ui-editors-15.
+    #[test]
+    fn a_busy_palette_lock_keeps_the_selection() {
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            ChannelId::Input(3),
+            &[PaletteKind::Eq],
+            HashMap::new(),
+        );
+        let pid = palette.id;
+        let mut mgr = PaletteManager::new();
+        mgr.add_palette(palette);
+        let mgr = Arc::new(RwLock::new(mgr));
+        let mut ui_state = PalettesUiState {
+            selected_palette_id: Some(pid),
+            ..Default::default()
+        };
+        assert!(resolve_selected(&mut ui_state, &mgr).is_some());
+
+        let mut busy = mgr.blocking_write();
+        let (id, info) = resolve_selected(&mut ui_state, &mgr).expect("the info last read");
+        assert_eq!((id, info.name.as_str()), (pid, "Vox EQ"));
+
+        busy.remove_palette(pid);
+        drop(busy);
+        assert!(resolve_selected(&mut ui_state, &mgr).is_none());
+        assert_eq!(ui_state.selected_palette_id, None, "deleted: deselected");
+    }
+
+    /// Audit ui-editors-2: "Store changes" stores the palette's own tweaks,
+    /// whether or not another cue has been recalled since.
+    #[test]
+    fn store_changes_stores_the_tweaks() {
+        // The gain stored by a click on "Store changes" after a tweak to
+        // +6 dB, with cue 6 (EQ at -9 dB, no link) recalled in between or not.
+        let store = |recall_other: bool| -> Option<ParameterValue> {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let channel = ChannelId::Input(1);
+            let gain = ParameterPath::EqBandGain(1);
+            let addr = ParameterAddress {
+                channel: channel.clone(),
+                parameter: gain.clone(),
+            };
+            let palette = ChannelPalette::new(
+                "Vox EQ".into(),
+                channel.clone(),
+                &[PaletteKind::Eq],
+                HashMap::from([(gain.clone(), ParameterValue::Float(3.0))]),
+            );
+            let pid = palette.id;
+            let snap = |name: &str| {
+                Snapshot::new(
+                    name.into(),
+                    ScopeTemplate::new("s".into(), vec![]),
+                    SnapshotData::new(),
+                    SnapshotKind::ApplyOnRecall,
+                )
+            };
+            let mut five = snap("Five");
+            five.palette_refs.insert((channel, PaletteKind::Eq), pid);
+            let six = snap("Six");
+            let (five_id, six_id) = (five.id, six.id);
+            let mut cues = CueManager::new(CueList::default());
+            cues.add_snapshot(five);
+            cues.add_snapshot(six);
+            cues.set_last_recalled(five_id);
+            let mut palettes = PaletteManager::new();
+            palettes.palettes.insert(pid, palette);
+
+            let console = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+            let cues = Arc::new(RwLock::new(cues));
+            let palettes = Arc::new(RwLock::new(palettes));
+            let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            rt.spawn(run_absorb_loop(
+                console.clone(),
+                cues.clone(),
+                palettes.clone(),
+                dirty.clone(),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                cancel.clone(),
+            ));
+
+            // The tweak on the desk, absorbed by the real loop.
+            console
+                .blocking_write()
+                .update(addr.clone(), ParameterValue::Float(6.0));
+            dirty.blocking_write().mark(&addr);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !palettes.blocking_read().palettes[&pid].has_working_changes() {
+                assert!(std::time::Instant::now() < until, "tweak not absorbed");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            if recall_other {
+                // What a completed recall of cue 6 leaves behind.
+                console
+                    .blocking_write()
+                    .update(addr.clone(), ParameterValue::Float(-9.0));
+                dirty.blocking_write().clear();
+                cues.blocking_write().set_last_recalled(six_id);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            assert_eq!(
+                palettes.blocking_read().palettes[&pid].effective_value(&gain),
+                Some(&ParameterValue::Float(6.0)),
+                "the tweak is still pending on the palette"
+            );
+
+            // Draw the palette's real action row and click the button.
+            let ctx = egui::Context::default();
+            let mut ui_state = PalettesUiState {
+                selected_palette_id: Some(pid),
+                ..Default::default()
+            };
+            let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+            let mut frame = |events: Vec<egui::Event>| {
+                let selected = (
+                    pid,
+                    read_palette_info(&palettes.blocking_read(), pid).expect("palette info"),
+                );
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_palette_actions(
+                            ui,
+                            &mut ui_state,
+                            Some(&selected),
+                            &console,
+                            &cues,
+                            &palettes,
+                            true,
+                            rt.handle(),
+                            &ui_tx,
+                        );
+                    });
+                })
+                .shapes
+            };
+            frame(vec![]);
+            let pos = text_pos(&frame(vec![]), "Store changes").expect("the button");
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            // The store is spawned; it may or may not send an event.
+            let _ = ui_rx.recv_timeout(std::time::Duration::from_millis(500));
+            assert_eq!(
+                ui_state.status_message.as_ref().map(|m| m.text.as_str()),
+                Some("Stored changes to 'Vox EQ'"),
+                "the button was clicked"
+            );
+            cancel.cancel();
+            let mgr = palettes.blocking_read();
+            assert!(!mgr.palettes[&pid].has_working_changes());
+            mgr.palettes[&pid].values.get(&gain).cloned()
+        };
+        assert_eq!(
+            store(false),
+            Some(ParameterValue::Float(6.0)),
+            "control: palette still live on the desk"
+        );
+        assert_eq!(
+            store(true),
+            Some(ParameterValue::Float(6.0)),
+            "stored gain after another cue (EQ at -9 dB) was recalled"
+        );
+    }
 }

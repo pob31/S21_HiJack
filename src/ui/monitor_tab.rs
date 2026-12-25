@@ -32,9 +32,8 @@ pub struct MonitorTabState {
     /// Profile whose web-login QR is currently displayed (`None` = none). Only
     /// one QR shows at a time, by design — avoids a wall of codes.
     pub qr_for: Option<Uuid>,
-    /// Cached QR texture for `qr_for`; regenerated when the shown profile
-    /// changes or a profile is edited (the picker-save handler clears it).
-    pub qr_tex: Option<(Uuid, egui::TextureHandle)>,
+    /// Cached QR texture for `qr_for`, with the URL it encodes.
+    pub qr_tex: Option<(String, egui::TextureHandle)>,
     /// Last-good console health, shown on a frame where the heavily-written
     /// `state` lock is momentarily busy — so the Monitor tab's per-frame read
     /// never blocks the UI thread (which would freeze during a recall flood).
@@ -64,6 +63,7 @@ pub fn draw_monitor_tab(
     if let Ok(mgr) = monitor_manager.try_read() {
         tab.clients_cache = mgr.sorted_clients().into_iter().cloned().collect();
         tab.connected_cache = mgr.connected_count();
+        sync_picker(tab);
     }
 
     egui::ScrollArea::vertical()
@@ -695,7 +695,6 @@ pub fn draw_monitor_tab(
                     }
                     .into(),
                 );
-                tab.qr_tex = None; // a name/PIN edit changes the QR
                 tab.picker = None;
             }
             PickerOutcome::Cancel => {
@@ -732,19 +731,9 @@ pub fn draw_monitor_tab(
                             return;
                         };
                         let url = profile_url(iface.ip, web_port, &name, &pin);
-                        let stale = tab.qr_tex.as_ref().map(|(cid, _)| *cid) != Some(id);
-                        if stale && let Some(img) = build_qr_image(&url) {
-                            let tex = ui.ctx().load_texture(
-                                format!("qr-{id}"),
-                                img,
-                                egui::TextureOptions::NEAREST,
-                            );
-                            tab.qr_tex = Some((id, tex));
-                        }
+                        refresh_qr(ui.ctx(), &mut tab.qr_tex, &url);
                         ui.vertical_centered(|ui| {
-                            if let Some((cid, tex)) = &tab.qr_tex
-                                && *cid == id
-                            {
+                            if let Some((_, tex)) = &tab.qr_tex {
                                 ui.image(egui::load::SizedTexture::new(
                                     tex.id(),
                                     egui::vec2(240.0, 240.0),
@@ -779,6 +768,39 @@ pub fn draw_monitor_tab(
             // Profile was deleted while its QR was open — close the popup.
             None => tab.qr_for = None,
         }
+    }
+}
+
+/// Brings the open picker up to date with the profiles just read: the names
+/// taken, and whether the profile being edited still exists. If not (deleted,
+/// or another show was opened), the edit is kept as a new profile, as saving
+/// it would change nothing.
+fn sync_picker(tab: &mut MonitorTabState) {
+    let Some(picker) = tab.picker.as_mut() else {
+        return;
+    };
+    if let Some(id) = picker.editing
+        && !tab.clients_cache.iter().any(|c| c.id == id)
+    {
+        picker.editing = None;
+        tab.status_message =
+            Some("The profile being edited no longer exists; Save adds it as a new one".into());
+    }
+    picker.other_names = tab
+        .clients_cache
+        .iter()
+        .filter(|c| Some(c.id) != picker.editing)
+        .map(|c| c.name.clone())
+        .collect();
+}
+
+/// Makes `cached` the QR code of `url`, redrawing it only if the URL changed.
+fn refresh_qr(ctx: &egui::Context, cached: &mut Option<(String, egui::TextureHandle)>, url: &str) {
+    if cached.as_ref().is_none_or(|(shown, _)| shown != url) {
+        *cached = build_qr_image(url).map(|img| {
+            let tex = ctx.load_texture("monitor-qr", img, egui::TextureOptions::NEAREST);
+            (url.to_string(), tex)
+        });
     }
 }
 
@@ -875,22 +897,22 @@ fn draw_reorderable_badges(
 }
 
 /// Move the item at `src` to position `dst`, returning the new order.
-/// "Drop on dst" means the dragged item lands at the dst's current visual
-/// position — items between src and dst shift to make room.
+/// "Drop on dst" means the dragged item takes the dst's place in the row —
+/// items between src and dst shift to make room.
 fn reorder_vec(items: &[u16], src: usize, dst: usize) -> Vec<u16> {
     let mut out: Vec<u16> = items.to_vec();
     if src >= out.len() || dst >= out.len() || src == dst {
         return out;
     }
     let item = out.remove(src);
-    let insert_at = if dst > src { dst - 1 } else { dst };
-    out.insert(insert_at, item);
+    out.insert(dst, item);
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_qr_image, profile_url, reorder_vec};
+    use super::*;
+    use crate::model::config::ConsoleConfig;
 
     #[test]
     fn profile_url_encodes_name_and_optional_pin() {
@@ -918,12 +940,57 @@ mod tests {
         assert_eq!(img.size[0], img.size[1]);
     }
 
+    /// The image follows the URL: a new address, name or PIN used to leave the
+    /// old code up.
+    #[test]
+    fn the_qr_code_is_redrawn_when_its_url_changes() {
+        let ctx = egui::Context::default();
+        let mut cached = None;
+        refresh_qr(&ctx, &mut cached, "http://192.168.1.50:8080/#name=Drums");
+        let first = cached.as_ref().unwrap().1.id();
+        refresh_qr(&ctx, &mut cached, "http://192.168.1.50:8080/#name=Drums");
+        assert_eq!(cached.as_ref().unwrap().1.id(), first);
+        refresh_qr(&ctx, &mut cached, "http://10.0.0.5:8080/#name=Drums");
+        let (url, tex) = cached.as_ref().unwrap();
+        assert_eq!(url, "http://10.0.0.5:8080/#name=Drums");
+        assert_ne!(tex.id(), first);
+    }
+
+    /// An edit whose profile is gone becomes a new profile, where Save used to
+    /// report success and store nothing.
+    #[test]
+    fn an_edit_of_a_deleted_profile_becomes_a_new_one() {
+        let state = ConsoleState::new(ConsoleConfig::default());
+        let keys = MonitorClient::new("Keys".into(), vec![1], vec![]);
+        let drums = MonitorClient::new("Drums".into(), vec![2], vec![]);
+        let mut tab = MonitorTabState {
+            picker: Some(ChannelPickerState::for_edit(&keys, &state)),
+            clients_cache: vec![drums.clone(), keys.clone()],
+            ..Default::default()
+        };
+        sync_picker(&mut tab);
+        let picker = tab.picker.as_ref().unwrap();
+        assert_eq!(picker.editing, Some(keys.id));
+        assert_eq!(picker.other_names, ["Drums"], "its own name isn't taken");
+        assert!(tab.status_message.is_none());
+
+        tab.clients_cache = vec![drums];
+        sync_picker(&mut tab);
+        let picker = tab.picker.as_ref().unwrap();
+        assert_eq!(picker.editing, None);
+        assert_eq!(picker.name, "Keys", "the edit is kept");
+        assert!(tab.status_message.is_some());
+    }
+
     #[test]
     fn reorder_drag_forward() {
         // Drag A (idx 0) onto D (idx 3) → A lands at D's old position,
-        // intermediate items shift left to make room. Final: [B, C, A, D, E].
+        // the items between shift left to make room. Final: [B, C, D, A, E].
         let result = reorder_vec(&[1, 2, 3, 4, 5], 0, 3);
-        assert_eq!(result, vec![2, 3, 1, 4, 5]);
+        assert_eq!(result, vec![2, 3, 4, 1, 5]);
+        // Onto the next badge, and into last place.
+        assert_eq!(reorder_vec(&[1, 2, 3], 0, 1), vec![2, 1, 3]);
+        assert_eq!(reorder_vec(&[1, 2, 3], 0, 2), vec![2, 3, 1]);
     }
 
     #[test]

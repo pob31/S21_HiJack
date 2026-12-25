@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use super::UiEvent;
+use super::file_dialog;
 use super::help::{HelpHover, HelpKey, help};
 use super::net_interfaces;
 use super::status::StatusMessage;
@@ -16,7 +17,7 @@ use crate::console::connection::ConnectionManager;
 use crate::console::cue_manager::CueManager;
 use crate::console::gang_engine::GangEngine;
 use crate::console::gang_manager::GangManager;
-use crate::console::ipad_connection;
+use crate::console::ipad_connection::{self, IpadLinkState};
 use crate::console::macro_engine::MacroEngine;
 use crate::console::macro_manager::MacroManager;
 use crate::console::monitor_engine::MonitorEngine;
@@ -70,6 +71,10 @@ pub struct SetupTabState {
     /// iPad-side: port the iPad listens on for daemon responses (Mode 3 only)
     pub ipad_reply_port: String,
     pub ipad_connected: bool,
+    /// Mode 2: the console's iPad port doesn't answer, or has stopped to.
+    pub ipad_silent: bool,
+    /// The connection settings the last Connect used.
+    pub live_connection: Option<ConnectionSettings>,
     pub monitor_port: String,
     /// QLab destination IP — defaults to localhost. Can point to a remote Mac
     /// running QLab when the daemon runs on a separate box (e.g. a Linux host).
@@ -132,7 +137,8 @@ pub struct SetupTabState {
     pub new_osc_target_port: String,
     /// Source-IP CIDR allowlist for the monitor server (audit C2). Round-trips
     /// through the show file. UI editor is a follow-up; for now operators
-    /// edit the JSON directly or use the `--monitor-allow-cidr` CLI flag.
+    /// edit the JSON directly or use the `--monitor-allow-cidr` CLI flag
+    /// (`cli_allowlists`, which wins over this).
     pub monitor_allow_cidrs: Vec<String>,
     /// Source-IP CIDR allowlist for the trigger listener (audit H5). Same
     /// semantics as `monitor_allow_cidrs`.
@@ -161,9 +167,10 @@ pub struct SetupTabState {
     /// Snapshots tab list order. Persisted in app prefs; synced from the
     /// Snapshots tab's copy by the app, like `select_recalled_snapshot`.
     pub snapshot_sort: crate::persistence::preferences::SnapshotSort,
-    /// Which console family this machine talks to. Seeded from preferences,
-    /// overwritten by a loaded show's `console_config.family`, and pushed into
-    /// `ConsoleState.config` so family-dependent gating reacts immediately.
+    /// Which console family this machine talks to. Seeded from preferences.
+    /// Opening a show doesn't change it: a show saved for another family puts
+    /// that one in `ConsoleState.config` until the next Connect, which writes
+    /// this one there.
     pub console_family: crate::model::family::ConsoleFamily,
     /// First-run popup is shown when the app starts with no
     /// `AppPreferences.ui_mode` on disk. Asks the operator to pick a
@@ -187,6 +194,11 @@ pub struct SetupTabState {
     /// Setup tab draws — `draw_setup_tab` calls `load_show_file` once
     /// and clears the slot. Runtime-only.
     pub pending_initial_load: Option<std::path::PathBuf>,
+    /// The connection flags given with the show file on the command line, and
+    /// that file: they win over what it holds, for that one load.
+    pub cli_overrides: Option<(String, CliOverrides)>,
+    /// The allowlists given on the command line.
+    pub cli_allowlists: CliAllowlists,
     /// Latest result of the GitHub release check, shown in the Setup-tab
     /// version footer. Updated by `UiEvent::UpdateCheckResult`. Runtime-only;
     /// starts `Unknown`, flips to `Checking` while a lookup is in flight.
@@ -199,11 +211,119 @@ pub struct SetupTabState {
     pub save_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// The connection flags given explicitly on the command line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliOverrides {
+    pub console_ip: Option<String>,
+    pub console_port: Option<u16>,
+    pub local_port: Option<u16>,
+    pub trigger_port: Option<u16>,
+    pub operating_mode: Option<OperatingMode>,
+    pub ipad_ip: Option<String>,
+    pub ipad_send_port: Option<u16>,
+    pub ipad_receive_port: Option<u16>,
+    pub monitor_port: Option<u16>,
+    pub web_port: Option<u16>,
+    pub godot_ip: Option<String>,
+    pub godot_port: Option<u16>,
+}
+
+/// The source allowlists given on the command line; empty = not given. Unlike
+/// [`CliOverrides`] they hold for every show opened in this run, so that
+/// opening one without an allowlist doesn't let everyone in, and they aren't
+/// saved in the show, which may next be used on another network.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliAllowlists {
+    pub monitor: Vec<String>,
+    pub trigger: Vec<String>,
+    pub web: Vec<String>,
+}
+
+impl CliAllowlists {
+    /// Put them over the lists in `conn`. Returns their names, for the status
+    /// line.
+    pub(crate) fn apply(&self, conn: &mut ConnectionSettings) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for (given, field, name) in [
+            (
+                &self.monitor,
+                &mut conn.monitor_allow_cidrs,
+                "monitor allowlist",
+            ),
+            (
+                &self.trigger,
+                &mut conn.trigger_allow_cidrs,
+                "trigger allowlist",
+            ),
+            (&self.web, &mut conn.web_allow_cidrs, "web allowlist"),
+        ] {
+            if !given.is_empty() {
+                field.clone_from(given);
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+impl CliOverrides {
+    /// Put them over the settings of the show just opened. Returns their
+    /// names, for the status line.
+    pub(crate) fn apply(self, conn: &mut ConnectionSettings) -> Vec<&'static str> {
+        fn set<T>(
+            given: Option<T>,
+            field: &mut T,
+            name: &'static str,
+            names: &mut Vec<&'static str>,
+        ) {
+            if let Some(value) = given {
+                *field = value;
+                names.push(name);
+            }
+        }
+        let mut names = Vec::new();
+        let n = &mut names;
+        set(self.console_ip, &mut conn.console_ip, "console IP", n);
+        set(
+            self.console_port,
+            &mut conn.console_gp_port,
+            "console port",
+            n,
+        );
+        set(self.local_port, &mut conn.local_gp_port, "local port", n);
+        set(self.trigger_port, &mut conn.trigger_port, "trigger port", n);
+        set(self.operating_mode, &mut conn.operating_mode, "mode", n);
+        set(self.ipad_ip, &mut conn.ipad_ip, "iPad IP", n);
+        set(
+            self.ipad_send_port,
+            &mut conn.ipad_send_port,
+            "iPad send port",
+            n,
+        );
+        set(
+            self.ipad_receive_port,
+            &mut conn.ipad_receive_port,
+            "iPad receive port",
+            n,
+        );
+        set(self.monitor_port, &mut conn.monitor_port, "monitor port", n);
+        set(self.web_port, &mut conn.web_port, "web port", n);
+        set(self.godot_ip, &mut conn.godot_ip, "Go.dot IP", n);
+        set(self.godot_port, &mut conn.godot_port, "Go.dot port", n);
+        names
+    }
+}
+
 /// A show-level action that would replace the current show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShowAction {
     /// Load this file.
     Open(std::path::PathBuf),
+    /// Load a backup of a damaged show; saves then go to `save_path`.
+    Recover {
+        path: std::path::PathBuf,
+        save_path: String,
+    },
     /// Start an empty show.
     New,
 }
@@ -246,6 +366,8 @@ impl SetupTabState {
             ipad_listen_port: "9022".to_string(),
             ipad_reply_port: "9021".to_string(),
             ipad_connected: false,
+            ipad_silent: false,
+            live_connection: None,
             monitor_port: if monitor_port > 0 {
                 monitor_port.to_string()
             } else {
@@ -289,6 +411,8 @@ impl SetupTabState {
             show_advanced_panel: false,
             console_ip_warning_dismissed: false,
             pending_initial_load: None,
+            cli_overrides: None,
+            cli_allowlists: Default::default(),
             update_status: crate::version::UpdateStatus::Unknown,
             pending_show_action: None,
             save_tasks: Vec::new(),
@@ -417,9 +541,9 @@ pub fn truncate_show_path(path: &str) -> String {
 /// in which case rfd falls back to its own default. Callers that already pin a
 /// directory (Save As… seeding from the current show path) should not call this.
 pub(crate) fn seed_last_open_dir(
-    mut dlg: rfd::FileDialog,
+    mut dlg: rfd::AsyncFileDialog,
     setup: &SetupTabState,
-) -> rfd::FileDialog {
+) -> rfd::AsyncFileDialog {
     if let Some(dir) = setup.last_open_dir.as_ref()
         && dir.is_dir()
     {
@@ -428,35 +552,88 @@ pub(crate) fn seed_last_open_dir(
     dlg
 }
 
-/// Setup → Session report…: pick a console session file and where to write
-/// its HTML report, then build it off the UI thread and open it in the
-/// browser. The outcome comes back as `UiEvent::SessionReportDone`.
+/// Open a file dialog, or say that another one is open.
+fn open_file_dialog(
+    setup: &mut SetupTabState,
+    dialog: rfd::AsyncFileDialog,
+    kind: file_dialog::Kind,
+    purpose: file_dialog::Purpose,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+) {
+    if !file_dialog::open(dialog, kind, purpose, runtime, ui_tx) {
+        setup.status_message = Some(file_dialog::ALREADY_OPEN.into());
+    }
+}
+
+/// The dialog that names a show never saved before.
+pub(crate) fn first_save_dialog(setup: &SetupTabState) -> rfd::AsyncFileDialog {
+    seed_last_open_dir(
+        rfd::AsyncFileDialog::new()
+            .add_filter("Show files", &["s21show", "json"])
+            .set_file_name("show.s21show"),
+        setup,
+    )
+}
+
+/// Setup → Session report…: pick a console session file, then where to write
+/// its HTML report ([`pick_report_output`]).
 fn start_session_report(
     setup: &mut SetupTabState,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
-    ctx: &egui::Context,
 ) {
     let picker = seed_last_open_dir(
-        rfd::FileDialog::new()
+        rfd::AsyncFileDialog::new()
             .add_filter("Console sessions", &["session", "ses"])
             .add_filter("All files", &["*"]),
         setup,
     );
-    let Some(session) = picker.pick_file() else {
-        return;
-    };
+    open_file_dialog(
+        setup,
+        picker,
+        file_dialog::Kind::Pick,
+        file_dialog::Purpose::ReportSession,
+        runtime,
+        ui_tx,
+    );
+}
+
+/// The session is picked: ask where to write its report.
+pub(crate) fn pick_report_output(
+    setup: &mut SetupTabState,
+    session: std::path::PathBuf,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+) {
     let suggested = crate::session::default_report_path(&session);
-    let mut saver = rfd::FileDialog::new().add_filter("HTML", &["html"]);
+    let mut saver = rfd::AsyncFileDialog::new().add_filter("HTML", &["html"]);
     if let Some(name) = suggested.file_name() {
         saver = saver.set_file_name(name.to_string_lossy());
     }
     if let Some(dir) = suggested.parent() {
         saver = saver.set_directory(dir);
     }
-    let Some(out) = saver.save_file() else {
-        return;
-    };
+    open_file_dialog(
+        setup,
+        saver,
+        file_dialog::Kind::Save,
+        file_dialog::Purpose::ReportOutput { session },
+        runtime,
+        ui_tx,
+    );
+}
+
+/// Build the report off the UI thread and open it in the browser. The outcome
+/// comes back as `UiEvent::SessionReportDone`.
+pub(crate) fn write_session_report(
+    setup: &mut SetupTabState,
+    session: std::path::PathBuf,
+    out: std::path::PathBuf,
+    runtime: &tokio::runtime::Handle,
+    ui_tx: &std::sync::mpsc::Sender<UiEvent>,
+    ctx: &egui::Context,
+) {
     setup.status_message = Some("Writing session report…".into());
     let tx = ui_tx.clone();
     let ctx = ctx.clone();
@@ -811,7 +988,7 @@ pub fn draw_setup_tab(
     console_recall: &ConsoleRecallConfig,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     midi_engine: &Arc<crate::console::midi_engine::MidiEngine>,
@@ -843,6 +1020,7 @@ pub fn draw_setup_tab(
             pan_link_bindings,
             stream_deck_config,
             sidecar_config,
+            parameter_safe,
             connected,
             path,
             save_path,
@@ -1163,6 +1341,10 @@ pub fn draw_setup_tab(
                         let (color, text) = if uses_ipad && !is_proxy {
                             if setup.ipad_connected {
                                 (theme::COLOR_CONNECTED, "iPad protocol connected")
+                            } else if is_connected && setup.ipad_silent {
+                                (theme::TEXT_WARNING, "iPad port not answering")
+                            } else if is_connected {
+                                (theme::TEXT_WARNING, "iPad protocol connecting…")
                             } else {
                                 (theme::COLOR_DISCONNECTED, "iPad protocol disconnected")
                             }
@@ -1590,17 +1772,15 @@ pub fn draw_setup_tab(
                     });
                     if open_show_dialog {
                         let dlg = seed_last_open_dir(
-                            rfd::FileDialog::new()
+                            rfd::AsyncFileDialog::new()
                                 .add_filter("Show files", &["s21show", "json"])
                                 .add_filter("All files", &["*"]),
                             setup,
                         );
-                        if let Some(path) = dlg.pick_file() {
-                            remember_last_open_dir(setup, &path);
-                            // Carried out by the app once it has checked for
-                            // unsaved changes (audit H8).
-                            setup.pending_show_action = Some(ShowAction::Open(path));
-                        }
+                        open_file_dialog(
+                            setup, dlg, file_dialog::Kind::Pick,
+                            file_dialog::Purpose::OpenShow, runtime, ui_tx,
+                        );
                     }
                     ui.add_space(4.0);
                     // 3 buttons (Save / Save As… / New) reusing the
@@ -1626,18 +1806,15 @@ pub fn draw_setup_tab(
                         ) {
                             let mut target = setup.show_file_path.clone();
                             if target.is_empty() {
-                                let dlg = seed_last_open_dir(
-                                    rfd::FileDialog::new()
-                                        .add_filter("Show files", &["s21show", "json"])
-                                        .set_file_name("show.s21show"),
-                                    setup,
+                                let dlg = first_save_dialog(setup);
+                                open_file_dialog(
+                                    setup, dlg, file_dialog::Kind::Save,
+                                    file_dialog::Purpose::SaveShow {
+                                        show: super::show_switch::current_show(),
+                                    },
+                                    runtime, ui_tx,
                                 );
-                                if let Some(path) = dlg.save_file() {
-                                    remember_last_open_dir(setup, &path);
-                                    target = path.display().to_string();
-                                }
-                            }
-                            if !target.is_empty() {
+                            } else {
                                 ensure_show_file_extension(&mut target);
                                 save_show_file(
                                     setup, target, state, cue_manager, macro_manager, monitor_manager,
@@ -1666,8 +1843,7 @@ pub fn draw_setup_tab(
                             // directory + filename when available; otherwise
                             // fall back to the last-used folder (if any) and
                             // the default `show.s21show` name.
-                            let mut dlg = rfd::FileDialog::new()
-                                .add_filter("Show files", &["s21show", "json"]);
+                            let mut dlg = first_save_dialog(setup);
                             if !setup.show_file_path.is_empty() {
                                 let p = std::path::Path::new(&setup.show_file_path);
                                 if let Some(dir) = p.parent() {
@@ -1676,25 +1852,14 @@ pub fn draw_setup_tab(
                                 if let Some(name) = p.file_name() {
                                     dlg = dlg.set_file_name(name.to_string_lossy());
                                 }
-                            } else {
-                                dlg = seed_last_open_dir(dlg, setup)
-                                    .set_file_name("show.s21show");
                             }
-                            if let Some(path) = dlg.save_file() {
-                                remember_last_open_dir(setup, &path);
-                                let mut target = path.display().to_string();
-                                ensure_show_file_extension(&mut target);
-                                save_show_file(
-                                    setup, target, state, cue_manager, macro_manager, monitor_manager,
-                                    palette_manager, gang_manager, pan_link_bindings,
-                                    stream_deck_config, sidecar_config,
-                                    auto_update_on_recall.load(Ordering::Relaxed),
-                                    sync_direction.get(),
-                                    console_recall.clone(),
-                                    (*parameter_safe.get()).clone(),
-                                    runtime, ui_tx,
-                                );
-                            }
+                            open_file_dialog(
+                                setup, dlg, file_dialog::Kind::Save,
+                                file_dialog::Purpose::SaveShow {
+                                    show: super::show_switch::current_show(),
+                                },
+                                runtime, ui_tx,
+                            );
                         }
 
                         let new_hover = format!(
@@ -1731,7 +1896,7 @@ pub fn draw_setup_tab(
                             .on_hover_text(help(HelpKey::SetupSessionReport))
                             .clicked()
                         {
-                            start_session_report(setup, runtime, ui_tx, ui.ctx());
+                            start_session_report(setup, runtime, ui_tx);
                         }
                     });
                 });
@@ -2239,6 +2404,16 @@ fn bind_ip_from(field: &str) -> Option<IpAddr> {
     }
 }
 
+/// The first two of these ports that are the same, 0 being none.
+fn same_port_twice<'a>(ports: &[(&'a str, u16)]) -> Option<(&'a str, &'a str, u16)> {
+    ports.iter().enumerate().find_map(|(i, &(a, port))| {
+        let (b, _) = ports[i + 1..]
+            .iter()
+            .find(|(_, p)| *p == port && port != 0)?;
+        Some((a, *b, port))
+    })
+}
+
 /// Disconnect from the console: cancel all tasks and reset state.
 pub(crate) fn do_disconnect(
     connected: &Arc<AtomicBool>,
@@ -2268,7 +2443,7 @@ pub(crate) fn start_connection(
     sync_direction: &SharedSyncDirection,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     connected: &Arc<AtomicBool>,
@@ -2283,6 +2458,8 @@ pub(crate) fn start_connection(
     // Go.dot triggers go to the show's Go.dot while it is the cueing system
     // (both connection paths fire cue triggers).
     trigger_dispatcher.set_godot_target(godot_trigger_target(setup));
+    setup.ipad_connected = false;
+    setup.ipad_silent = false;
 
     // Pad-only families (SD/Quantum) have no GP OSC dialect and no S-series
     // mode semantics, so they take their own connection path entirely. Branch
@@ -2440,6 +2617,22 @@ pub(crate) fn start_connection(
     let monitor_port: u16 = setup.monitor_port.parse().unwrap_or(0);
     let web_port: u16 = setup.web_port.parse().unwrap_or(0);
 
+    // The web server's port is TCP, so it can't clash with these.
+    let udp_ports = [
+        ("Local port", local_port),
+        ("Trigger port", trigger_port),
+        ("Monitor port", monitor_port),
+        ("Local iPad port", ipad_local_port),
+        ("iPad listen port", ipad_listen_port),
+    ];
+    if let Some((a, b, port)) = same_port_twice(&udp_ports) {
+        setup.status_message = Some(StatusMessage::with_help(
+            format!("{a} and {b} are both {port}: each needs its own"),
+            HelpKey::SetupWarnDuplicatePort,
+        ));
+        return;
+    }
+
     // Go.dot, when it is the show's cueing system: the app declares itself
     // there once its trigger listener and web server are up.
     let godot_link = match godot_link_from_setup(setup, trigger_port, web_port) {
@@ -2461,7 +2654,10 @@ pub(crate) fn start_connection(
         }
     };
     let local_addr = SocketAddr::new(bind_ip, local_port);
-    let trigger_addr = SocketAddr::new(bind_ip, trigger_port);
+    // On every interface, whichever one is picked for the desk: QLab or Go.dot
+    // on this computer sends to 127.0.0.1, and their answers come here too
+    // (audit 2026-12-25, osc-integration-1). The allowlist limits the sources.
+    let trigger_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), trigger_port);
 
     setup.status_message = Some("Connecting...".into());
 
@@ -2498,15 +2694,28 @@ pub(crate) fn start_connection(
     let ctx = egui_ctx.clone();
     let send_pace_us = send_pace_us.clone();
     let progress = progress.clone();
-    let monitor_allow_cidrs = setup.monitor_allow_cidrs.clone();
-    let trigger_allow_cidrs = setup.trigger_allow_cidrs.clone();
-    let web_allow_cidrs = setup.web_allow_cidrs.clone();
+    let live = connection_in_effect(setup);
+    let monitor_allow_cidrs = live.monitor_allow_cidrs.clone();
+    let trigger_allow_cidrs = live.trigger_allow_cidrs.clone();
+    let web_allow_cidrs = live.web_allow_cidrs.clone();
     let log = osc_log.clone();
     // Separate clone for the iPad connection (the GP OSC `log` above is moved
     // into `into_parts_with_log`). Lets iPad traffic appear in the OSC Log.
     let ipad_log = osc_log.clone();
     let pending = pending_engines.clone();
     let trigger_dispatcher = trigger_dispatcher.clone();
+    let console_family = setup.console_family;
+    setup.live_connection = Some(live);
+    // For what a cancelled connection must not report any more.
+    let report = {
+        let (tx, token) = (tx.clone(), token.clone());
+        move |event| {
+            let _ = tx.send(UiEvent::OfConnection {
+                token: token.clone(),
+                event: Box::new(event),
+            });
+        }
+    };
     runtime.spawn(async move {
         // Create OscClient manually so we can build GangEngine with the sender
         let client = match OscClient::new(local_addr, console_addr, iface_name.as_deref()).await {
@@ -2566,6 +2775,9 @@ pub(crate) fn start_connection(
         // screens the iPad link's echoes of those writes from gang/pan
         // propagation (GP OSC doesn't echo, so it's inert in Mode 1).
         let sent_log = crate::console::console_tx::SentLog::new();
+        // A show saved for another family has put that one in the config, and
+        // the profile would then keep the engines off GP OSC.
+        st.write().await.config.family = console_family;
         // Console profile: the Pad wire quirks every engine encodes with,
         // derived from the config the show (or the default) supplied.
         let profile = Arc::new(st.read().await.config.profile());
@@ -2652,6 +2864,8 @@ pub(crate) fn start_connection(
         // Share the live-override registry so an operator move on the desk
         // cancels the matching parameter's pre-wait/fade.
         snapshot_engine.set_automation_override(automation_override.clone());
+        // Disconnect ends a running fade.
+        snapshot_engine.set_connection_token(token.clone());
         snapshot_engine.set_sent_log(sent_log.clone());
         snapshot_engine.set_profile(profile.clone());
         // Look-ahead recall cache (created above, next to the absorb loop).
@@ -2674,6 +2888,19 @@ pub(crate) fn start_connection(
 
             match operating_mode {
                 OperatingMode::Mode2 => {
+                    let (report_link, report_ctx) = (report.clone(), ctx.clone());
+                    let link_report = move |link| {
+                        report_link(match link {
+                            IpadLinkState::Answering => UiEvent::IpadConnected,
+                            IpadLinkState::NoReply => UiEvent::IpadSilent { lost: false },
+                            IpadLinkState::Lost => UiEvent::IpadSilent { lost: true },
+                        });
+                        if let Some(ctx) = report_ctx.get() {
+                            ctx.request_repaint();
+                        }
+                    };
+                    // The handshake goes on in the background: waiting for it
+                    // here left GO and the trigger port dead for ten seconds.
                     match ipad_connection::connect_mode2(
                         console_ipad_addr,
                         local_ipad_addr,
@@ -2681,16 +2908,11 @@ pub(crate) fn start_connection(
                         token.clone(),
                         iface_name.as_deref(),
                         Some(ipad_log.clone()),
+                        Box::new(link_report),
                     )
                     .await
                     {
-                        Ok((ipad_sender, result)) => {
-                            info!(
-                                name = %result.config.console_name,
-                                "UI Mode 2: iPad protocol connected"
-                            );
-                            let mut ipad_sender = ipad_sender;
-                            ipad_sender.set_offline_flag(offline.clone());
+                        Ok(ipad_sender) => {
                             snapshot_engine.set_ipad_sender(Some(ipad_sender.clone()));
                             gang_engine
                                 .write()
@@ -2701,11 +2923,10 @@ pub(crate) fn start_connection(
                                 .await
                                 .set_ipad_sender(Some(ipad_sender.clone()));
                             app_ipad_sender = Some(ipad_sender);
-                            let _ = tx.send(UiEvent::IpadConnected);
                         }
                         Err(e) => {
                             error!("UI Mode 2: iPad connection failed: {e}");
-                            let _ = tx.send(UiEvent::IpadConnectionFailed(e.to_string()));
+                            report(UiEvent::IpadConnectionFailed(e.to_string()));
                         }
                     }
                 }
@@ -2743,11 +2964,11 @@ pub(crate) fn start_connection(
                                 .await
                                 .set_ipad_sender(Some(ipad_sender.clone()));
                             app_ipad_sender = Some(ipad_sender);
-                            let _ = tx.send(UiEvent::IpadConnected);
+                            report(UiEvent::IpadConnected);
                         }
                         Err(e) => {
                             error!("UI Mode 3: iPad proxy setup failed: {e}");
-                            let _ = tx.send(UiEvent::IpadConnectionFailed(e.to_string()));
+                            report(UiEvent::IpadConnectionFailed(e.to_string()));
                         }
                     }
                 }
@@ -2779,6 +3000,9 @@ pub(crate) fn start_connection(
         // engines below.
         macro_eng.set_ipad_sender(app_ipad_sender.clone());
         macro_eng.set_sent_log(sent_log.clone());
+        macro_eng.set_automation_override(automation_override.clone());
+        macro_eng.set_slots_taken(engine.slots_taken());
+        macro_eng.set_connection_token(token.clone());
         macro_eng.set_profile(profile.clone());
         let macro_eng = Arc::new(macro_eng);
 
@@ -2796,8 +3020,8 @@ pub(crate) fn start_connection(
         // use them. This is the missing wire-up: the App fields used to be
         // initialised to `None` and never populated, so Run / Recall buttons
         // looked enabled but silently no-oped at runtime.
-        // Not if Disconnect has cancelled this connection meanwhile, e.g.
-        // during the iPad handshake (audit M2). Checked under the slot's lock
+        // Not if Disconnect has cancelled this connection meanwhile
+        // (audit M2). Checked under the slot's lock
         // so a cancelled connection can't overwrite a newer one's engines.
         if let Ok(mut slot) = pending.lock()
             && !token.is_cancelled()
@@ -2811,6 +3035,12 @@ pub(crate) fn start_connection(
                 daemon: daemon.clone(),
                 token: token.clone(),
             });
+        }
+
+        // Its listeners would only be in the way of the next connection's ports.
+        if token.is_cancelled() {
+            info!("Connection cancelled while it was coming up");
+            return;
         }
 
         // Spawn the follow-mode dispatcher: when the iPad inbound dispatch
@@ -2884,8 +3114,9 @@ pub(crate) fn start_connection(
                     // row-only cue with no overlay — so the top-bar label and the
                     // cue-list highlight track the desk. (Read guard above is
                     // already dropped, so this write can't deadlock.)
+                    let mut mgr = follow_cue_mgr.write().await;
                     if let Some(id) = hit.matched_cue_id {
-                        follow_cue_mgr.write().await.set_current_cue_id(id);
+                        mgr.set_current_cue_id(id);
                     }
 
                     let Some(mut cue) = hit.cue else {
@@ -2896,6 +3127,10 @@ pub(crate) fn start_connection(
                     // the row. The cue's external triggers DO fire — a GO on
                     // the desk is a GO, and QLab / MIDI gear must follow it.
                     cue.console_snapshot = None;
+                    // Take the cue's place in the order of GOs with the pointer.
+                    let claim = follow_engine.claim_followed_cue();
+                    drop(mgr);
+                    let engine = follow_engine.clone();
                     let Some(snapshot) = hit.snapshot else {
                         // Row-only cue: nothing to recall, the pointer moved
                         // above; its triggers still go out.
@@ -2910,8 +3145,12 @@ pub(crate) fn start_connection(
                                 triggers = cue.triggers.len(),
                                 "Follow: row-only cue, firing its external triggers"
                             );
-                            follow_dispatcher.fire_for(&cue.triggers, None).await;
                         }
+                        let dispatcher = follow_dispatcher.clone();
+                        tokio::spawn(async move {
+                            engine.desk_took_over(claim).await;
+                            dispatcher.fire_for(&cue.triggers, None).await;
+                        });
                         continue;
                     };
                     info!(row, name = %snapshot.name, "Follow: recalling app snapshot");
@@ -2919,18 +3158,30 @@ pub(crate) fn start_connection(
                     // await (avoids the palette<->state ABBA deadlock; see
                     // palette_tracker.rs).
                     let palettes = follow_palette_mgr.read().await.palettes.clone();
+                    // On a task of its own: a timed cue ends with its last
+                    // fade, and until then the next GO on the desk would go
+                    // unnoticed (audit 2026-12-25, recall-1).
+                    //
                     // Recall through the CUE path so per-category pre-wait /
                     // fade timing (and the cue's scope override) apply — the
                     // plain `recall` is instant, so a desk GO used to jump
                     // every timed fader. It fires the cue's triggers as well.
-                    let result = follow_engine
-                        .recall_cue(&cue, Some(&snapshot), &palettes, false)
-                        .await;
-                    info!(
-                        sent = result.parameters_sent,
-                        skipped = result.parameters_skipped,
-                        "Follow recall complete"
-                    );
+                    tokio::spawn(async move {
+                        let result = engine
+                            .recall_cue_claimed(
+                                Some(claim),
+                                &cue,
+                                Some(&snapshot),
+                                &palettes,
+                                false,
+                            )
+                            .await;
+                        info!(
+                            sent = result.parameters_sent,
+                            skipped = result.parameters_skipped,
+                            "Follow recall complete"
+                        );
+                    });
                 }
             });
         }
@@ -2944,7 +3195,7 @@ pub(crate) fn start_connection(
             TriggerListener::start_with_cancel(
                 trigger_addr,
                 token.clone(),
-                iface_name.as_deref(),
+                None,
                 trigger_allowlist?,
             )
             .await
@@ -2959,6 +3210,8 @@ pub(crate) fn start_connection(
                 let trigger_engine = engine.clone();
                 let trigger_macro_eng = macro_eng.clone();
                 let trigger_token = token.clone();
+                let trigger_offline = offline.clone();
+                let trigger_tx = tx.clone();
 
                 // Spawn trigger processing
                 tokio::spawn(async move {
@@ -2970,6 +3223,15 @@ pub(crate) fn start_connection(
                                 break;
                             }
                             Some(event) = trigger_rx.recv() => {
+                                if trigger_offline.load(Ordering::Relaxed) {
+                                    if let Some(what) = trigger_dispatch::describe(&event) {
+                                        info!("Offline mode: incoming {what} ignored");
+                                        let _ = trigger_tx.send(UiEvent::OfflineHeldBack(
+                                            format!("incoming {what} ignored"),
+                                        ));
+                                    }
+                                    continue;
+                                }
                                 trigger_dispatch::handle_trigger_event(
                                     event,
                                     &trigger_cue_mgr,
@@ -2977,7 +3239,6 @@ pub(crate) fn start_connection(
                                     &trigger_macro_mgr,
                                     &trigger_macro_eng,
                                     &trigger_engine,
-                                    None, // UI path doesn't bind a reply socket
                                 )
                                 .await;
                             }
@@ -2988,7 +3249,7 @@ pub(crate) fn start_connection(
             }
             Err(e) => {
                 error!("Failed to start trigger listener: {e}");
-                let _ = tx.send(UiEvent::TriggerListenerFailed(e.to_string()));
+                report(UiEvent::TriggerListenerFailed(e.to_string()));
             }
         }
 
@@ -3000,7 +3261,7 @@ pub(crate) fn start_connection(
             tokio::sync::mpsc::channel::<crate::osc::monitor_server::MonitorCommand>(256);
         let (events_tx, _) = tokio::sync::broadcast::channel::<
             crate::console::monitor_event::MonitorStateEvent,
-        >(1024);
+        >(crate::console::monitor_event::EVENT_QUEUE);
 
         // Native UDP monitor server (if enabled) — unchanged OSC path + fan-out.
         if monitor_port > 0 {
@@ -3023,7 +3284,7 @@ pub(crate) fn start_connection(
             {
                 Ok(monitor_sender) => {
                     info!(port = monitor_port, "Monitor server started via UI");
-                    let _ = tx.send(UiEvent::MonitorServerStarted);
+                    report(UiEvent::MonitorServerStarted);
                     tokio::spawn(crate::console::monitor_event::run_udp_fanout(
                         events_tx.subscribe(),
                         monitor_sender,
@@ -3032,7 +3293,7 @@ pub(crate) fn start_connection(
                 }
                 Err(e) => {
                     error!("Failed to start monitor server: {e}");
-                    let _ = tx.send(UiEvent::MonitorServerFailed(e.to_string()));
+                    report(UiEvent::MonitorServerFailed(e.to_string()));
                 }
             }
         }
@@ -3063,11 +3324,11 @@ pub(crate) fn start_connection(
                 Ok(()) => {
                     info!(port = web_port, "Web server started via UI");
                     web_ok = true;
-                    let _ = tx.send(UiEvent::WebServerStarted);
+                    report(UiEvent::WebServerStarted);
                 }
                 Err(e) => {
                     error!("Failed to start web server: {e}");
-                    let _ = tx.send(UiEvent::WebServerFailed(e.to_string()));
+                    report(UiEvent::WebServerFailed(e.to_string()));
                 }
             }
         }
@@ -3081,7 +3342,7 @@ pub(crate) fn start_connection(
                 link.query_port = 0;
             }
             if listener_ok {
-                let notify_tx = tx.clone();
+                let notify = report.clone();
                 let notify_ctx = ctx.clone();
                 tokio::spawn(crate::console::godot_link::run_declare_loop(
                     link,
@@ -3089,14 +3350,14 @@ pub(crate) fn start_connection(
                     macro_mgr.clone(),
                     token.clone(),
                     move |notice| {
-                        let _ = notify_tx.send(UiEvent::GoDotNotice(notice));
+                        notify(UiEvent::GoDotNotice(notice));
                         if let Some(ctx) = notify_ctx.get() {
                             ctx.request_repaint();
                         }
                     },
                 ));
             } else {
-                let _ = tx.send(UiEvent::GoDotNotice(
+                report(UiEvent::GoDotNotice(
                     crate::console::godot_link::GoDotNotice::Failed(
                         "the trigger listener did not start, and Go.dot answers on it".into(),
                     ),
@@ -3185,7 +3446,7 @@ pub(crate) fn start_pad_connection(
     sync_direction: &SharedSyncDirection,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     connected: &Arc<AtomicBool>,
@@ -3268,6 +3529,11 @@ pub(crate) fn start_pad_connection(
     // Read the operator's family choice here: the selector pushes it into the
     // live config through a spawned write that may not have landed yet.
     let console_family = setup.console_family;
+    setup.live_connection = Some(connection_settings_from_setup(
+        setup,
+        false,
+        Default::default(),
+    ));
 
     let st = state.clone();
     let cue_mgr = cue_manager.clone();
@@ -3430,6 +3696,8 @@ pub(crate) fn start_pad_connection(
         snapshot_engine.set_parameter_safe(safe_handle.clone());
         snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
         snapshot_engine.set_automation_override(automation_override.clone());
+        // Disconnect ends a running fade.
+        snapshot_engine.set_connection_token(token.clone());
         // Cue triggers (QLab / LiveProfessor / MIDI) are dialect-independent.
         snapshot_engine.set_trigger_dispatcher(trigger_dispatcher.clone());
         let engine = Arc::new(snapshot_engine);
@@ -3443,6 +3711,9 @@ pub(crate) fn start_pad_connection(
         );
         macro_eng.set_dirty_tracker(dirty.clone());
         macro_eng.set_recall_progress(progress.outbound.clone());
+        macro_eng.set_automation_override(automation_override.clone());
+        macro_eng.set_slots_taken(engine.slots_taken());
+        macro_eng.set_connection_token(token.clone());
         let macro_eng = Arc::new(macro_eng);
 
         // Checked again under the slot's lock: see start_connection (audit M2).
@@ -3543,6 +3814,127 @@ pub(crate) fn connection_settings_from_setup(
     }
 }
 
+/// What a Connect would use now: the Setup fields, with the allowlists given
+/// on the command line.
+fn connection_in_effect(setup: &SetupTabState) -> ConnectionSettings {
+    let mut conn = connection_settings_from_setup(setup, false, Default::default());
+    setup.cli_allowlists.apply(&mut conn);
+    conn
+}
+
+/// Put the command line's flags in the Setup fields, for a start without a
+/// show or one whose show fails to load.
+pub(crate) fn apply_cli_overrides(setup: &mut SetupTabState, flags: CliOverrides) {
+    let mut conn = connection_settings_from_setup(setup, false, Default::default());
+    flags.apply(&mut conn);
+    apply_connection_settings(setup, &conn);
+}
+
+/// Put a loaded show's network settings in the Setup fields.
+///
+/// Blank and 0 mean something in most of them: the monitor port off, QLab or
+/// Go.dot on this computer, every interface, no iPad. They used to be skipped,
+/// so the previous show's values stayed and the next Save wrote them into this
+/// one. Only the fields that can't be blank (the console's address, the ports
+/// a connection needs) keep what they had.
+pub(crate) fn apply_connection_settings(setup: &mut SetupTabState, conn: &ConnectionSettings) {
+    if setup.local_ip != conn.local_ip {
+        setup.local_ip = conn.local_ip.clone();
+        // It belongs to the old address; Connect looks the new one up.
+        setup.interface_name = None;
+        setup.console_ip_warning_dismissed = false;
+    }
+    if !conn.console_ip.is_empty() {
+        setup.console_ip = conn.console_ip.clone();
+    }
+    setup.operating_mode = conn.operating_mode;
+    for (port, field) in [
+        (conn.console_gp_port, &mut setup.console_port),
+        (conn.local_gp_port, &mut setup.local_port),
+        (conn.trigger_port, &mut setup.trigger_port),
+        (conn.ipad_send_port, &mut setup.ipad_console_port),
+        (conn.ipad_receive_port, &mut setup.ipad_local_port),
+        (conn.ipad_listen_port, &mut setup.ipad_listen_port),
+        (conn.ipad_reply_port, &mut setup.ipad_reply_port),
+        (conn.qlab_port, &mut setup.qlab_port),
+        (conn.godot_port, &mut setup.godot_port),
+    ] {
+        if port > 0 {
+            *field = port.to_string();
+        }
+    }
+    let or_blank = |port: u16| {
+        if port > 0 {
+            port.to_string()
+        } else {
+            String::new()
+        }
+    };
+    setup.monitor_port = or_blank(conn.monitor_port);
+    setup.web_port = or_blank(conn.web_port);
+    setup.ipad_ip = conn.ipad_ip.clone();
+    setup.qlab_ip = conn.qlab_ip.clone();
+    if conn.qlab_patch_app > 0 {
+        setup.qlab_patch_app = conn.qlab_patch_app.to_string();
+    }
+    if conn.qlab_patch_console > 0 {
+        setup.qlab_patch_console = conn.qlab_patch_console.to_string();
+    }
+    // A show from before the toggle is a QLab show, whatever the last one was.
+    setup.cueing_system = conn.cueing_system;
+    setup.godot_ip = conn.godot_ip.clone();
+    setup.monitor_allow_cidrs = conn.monitor_allow_cidrs.clone();
+    setup.trigger_allow_cidrs = conn.trigger_allow_cidrs.clone();
+    setup.web_allow_cidrs = conn.web_allow_cidrs.clone();
+}
+
+/// Whether the Setup fields ask for another connection than the live one:
+/// opening a show changes the fields, not the connection. Settings that act
+/// without a reconnect (QLab's address, the pacing) don't count.
+pub(crate) fn needs_reconnect(setup: &SetupTabState) -> bool {
+    let Some(live) = &setup.live_connection else {
+        return false;
+    };
+    let now = connection_in_effect(setup);
+    let uses_gp =
+        crate::model::family::ConnectionScheme::resolve(setup.console_family, setup.operating_mode)
+            .uses_gp();
+    // Each setting counts only where something uses it.
+    let key = |c: &ConnectionSettings| {
+        let gp = uses_gp.then(|| {
+            (
+                c.operating_mode,
+                (c.trigger_port, c.trigger_allow_cidrs.clone()),
+                c.monitor_port,
+                (c.monitor_port > 0).then(|| c.monitor_allow_cidrs.clone()),
+                c.web_port,
+                (c.web_port > 0).then(|| c.web_allow_cidrs.clone()),
+                c.operating_mode
+                    .uses_ipad_protocol()
+                    .then_some((c.ipad_send_port, c.ipad_receive_port)),
+                (c.operating_mode == OperatingMode::Mode3).then(|| {
+                    (
+                        c.ipad_ip.trim().to_string(),
+                        c.ipad_listen_port,
+                        c.ipad_reply_port,
+                    )
+                }),
+                // The Go.dot the app has declared itself in.
+                (c.cueing_system == CueingSystem::GoDot)
+                    .then(|| (c.godot_ip.trim().to_string(), c.godot_port)),
+            )
+        });
+        (
+            c.local_ip.trim().to_string(),
+            c.console_ip.trim().to_string(),
+            c.console_gp_port,
+            c.local_gp_port,
+            gp,
+        )
+    };
+    key(live) != key(&now)
+}
+
 /// Gather the full session state from the manager Arcs into a `ShowFile`.
 /// Shared by manual Save and autosave.
 ///
@@ -3638,6 +4030,7 @@ struct ShowTargets {
     pan_link_bindings: Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: SharedParameterSafe,
 }
 
 /// Replace every manager's content with `show`'s, so nothing of the previous
@@ -3658,6 +4051,9 @@ async fn apply_show(
     Option<WindowPlacement>,
 ) {
     let mut mgr = t.cue_manager.write().await;
+    // With the cues, not when the UI gets to it: a GO right after them would
+    // run the new show's snapshot under the old show's safe.
+    t.parameter_safe.set(show.parameter_safe.clone());
     mgr.replace_cue_list(show.cue_list);
     mgr.snapshots.clear();
     for snap in show.snapshots {
@@ -3766,6 +4162,8 @@ pub enum ShowFileToastKind {
     Busy,
     /// Done: fades after a few seconds.
     Done,
+    /// Something was not done, and trying again will do: fades too.
+    Notice,
     /// Failed: stays until dismissed.
     Failed,
 }
@@ -3783,6 +4181,9 @@ impl ShowFileToast {
     }
     pub fn done(text: String) -> Self {
         Self::new(text, ShowFileToastKind::Done)
+    }
+    pub fn notice(text: String) -> Self {
+        Self::new(text, ShowFileToastKind::Notice)
     }
     pub fn failed(text: String) -> Self {
         Self::new(text, ShowFileToastKind::Failed)
@@ -3805,6 +4206,7 @@ pub(crate) fn load_show_file(
     pan_link_bindings: &Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: &Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: &SharedParameterSafe,
     connected: &Arc<AtomicBool>,
     path: std::path::PathBuf,
     save_path: String,
@@ -3821,6 +4223,7 @@ pub(crate) fn load_show_file(
         pan_link_bindings: pan_link_bindings.clone(),
         stream_deck_config: stream_deck_config.clone(),
         sidecar_config: sidecar_config.clone(),
+        parameter_safe: parameter_safe.clone(),
     };
     let conn_flag = connected.clone();
     let tx = ui_tx.clone();
@@ -3828,12 +4231,29 @@ pub(crate) fn load_show_file(
     let switch = crate::ui::show_switch::begin();
 
     runtime.spawn(async move {
-        load_and_apply(&path, path_str, save_path, &targets, &conn_flag, &tx).await;
+        let on_disk = load_and_apply(
+            &path, path_str, save_path, &targets, &conn_flag, &tx, &switch,
+        )
+        .await;
         let _ = tx.send(UiEvent::ShowSwitchDone(switch));
+        // Backup-on-load: copy the exact on-disk bytes into the
+        // `.s21backups/` subfolder (keep the last few). Best-effort, and last:
+        // a slow disk must not hold up the show.
+        if let Some(bytes) = on_disk
+            && let Err(e) = crate::persistence::backup::write_and_rotate(
+                &path,
+                crate::persistence::backup::BackupKind::Backup,
+                &bytes,
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "Backup-on-load failed");
+        }
     });
 }
 
-/// The body of [`load_show_file`]'s task: load, apply, back up, report.
+/// The body of [`load_show_file`]'s task: load, apply, report. Returns the
+/// file's bytes to back up.
 async fn load_and_apply(
     path: &std::path::Path,
     path_str: String,
@@ -3841,44 +4261,38 @@ async fn load_and_apply(
     targets: &ShowTargets,
     conn_flag: &AtomicBool,
     tx: &std::sync::mpsc::Sender<UiEvent>,
-) {
+    switch: &crate::ui::show_switch::ShowSwitch,
+) -> Option<Vec<u8>> {
     match ShowFile::load(path).await {
         Ok(show) => {
+            // Read before the UI hears of the show: a Save may follow. Not for
+            // a recovery: the file is already a copy inside `.s21backups/`,
+            // and backing it up made `.s21backups/.s21backups/`.
+            let on_disk = if path_str == save_path {
+                tokio::fs::read(path)
+                    .await
+                    .inspect_err(|e| tracing::warn!(error = %e, "Backup-on-load: re-read failed"))
+                    .ok()
+            } else {
+                None
+            };
+            let family = show.console_config.family;
+            switch.replacing_show();
             let (conn, recall, parameter_safe, cue_list_window) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
 
             info!("Show file loaded: {path_str}");
-            // Backup-on-load: copy the exact on-disk bytes into the
-            // `.s21backups/` subfolder (keep the last few). Best-effort —
-            // a failure here must never block a successful load. Not for a
-            // recovery: the file is already a copy inside `.s21backups/`,
-            // and backing it up made `.s21backups/.s21backups/`.
-            let recovering = path_str != save_path;
-            if !recovering {
-                match tokio::fs::read(path).await {
-                    Ok(bytes) => {
-                        if let Err(e) = crate::persistence::backup::write_and_rotate(
-                            path,
-                            crate::persistence::backup::BackupKind::Backup,
-                            &bytes,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %e, "Backup-on-load failed");
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "Backup-on-load: re-read failed"),
-                }
-            }
 
             let _ = tx.send(UiEvent::ShowFileLoaded {
                 from: path_str,
                 save_path,
                 conn: Some(Box::new(conn)),
+                family,
                 recall,
                 parameter_safe,
                 cue_list_window,
             });
+            on_disk
         }
         Err(e) => {
             error!("Load failed for {path_str}: {e}");
@@ -3893,6 +4307,7 @@ async fn load_and_apply(
             } else {
                 let _ = tx.send(UiEvent::ShowFileError(format!("Load failed: {e}")));
             }
+            None
         }
     }
 }
@@ -3912,6 +4327,7 @@ pub(crate) fn new_show(
     pan_link_bindings: &Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: &Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: &SharedParameterSafe,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
@@ -3925,11 +4341,13 @@ pub(crate) fn new_show(
         pan_link_bindings: pan_link_bindings.clone(),
         stream_deck_config: stream_deck_config.clone(),
         sidecar_config: sidecar_config.clone(),
+        parameter_safe: parameter_safe.clone(),
     };
     let tx = ui_tx.clone();
     let switch = crate::ui::show_switch::begin();
     runtime.spawn(async move {
         let empty = ShowFile::new(crate::model::config::ConsoleConfig::default());
+        switch.replacing_show();
         apply_show(empty, &targets, false).await;
         let _ = tx.send(UiEvent::NewShowCreated);
         let _ = tx.send(UiEvent::ShowSwitchDone(switch));
@@ -3969,6 +4387,12 @@ pub(crate) fn save_show_file(
         return;
     }
 
+    // The show's content may be the new one's already, and the path not yet.
+    if super::show_switch::replacing() {
+        setup.status_message = Some("Not saved: another show is being opened. Try again".into());
+        return;
+    }
+
     let path = std::path::PathBuf::from(&target);
     let st = state.clone();
     let cue_mgr = cue_manager.clone();
@@ -3987,6 +4411,7 @@ pub(crate) fn save_show_file(
         connection_settings_from_setup(setup, auto_update_on_recall, sync_direction);
     let cue_list_window = setup.cue_list_window.placement();
     setup.show_file_toast = Some(ShowFileToast::busy(format!("Saving {path_str}…")));
+    let show_id = super::show_switch::current_show();
 
     let task = runtime.spawn(async move {
         let show = build_show_file(
@@ -4013,6 +4438,7 @@ pub(crate) fn save_show_file(
                 let _ = tx.send(UiEvent::ShowFileSaved {
                     path: path_str,
                     fingerprint,
+                    show: show_id,
                 });
             }
             Err(e) => {
@@ -4309,6 +4735,10 @@ mod tests {
         pan_link.write().await.active.insert((1, 2));
         stream_deck.write().await.enabled = true;
         sidecar.write().await.enabled = true;
+        let safe = SharedParameterSafe::new(ParameterSafe {
+            enabled: false,
+            ..Default::default()
+        });
 
         let mut setup = SetupTabState::new(
             "192.168.1.1",
@@ -4335,6 +4765,7 @@ mod tests {
             &pan_link,
             &stream_deck,
             &sidecar,
+            &safe,
             &tokio::runtime::Handle::current(),
             &tx,
         );
@@ -4360,6 +4791,61 @@ mod tests {
         assert_eq!(*pan_link.read().await, PanLinkBindings::default());
         assert!(!stream_deck.read().await.enabled);
         assert!(!sidecar.read().await.enabled);
+        assert_eq!(*safe.get(), ParameterSafe::default());
+    }
+
+    /// Audit model-persistence-3: an opened show's safe holds from the moment
+    /// its cues can be fired, and neither the UI nor the backup delays it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opened_shows_safe_comes_with_its_cues() {
+        let dir = std::env::temp_dir().join(format!("s21_safe_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.s21show");
+        let mut show = ShowFile::new(crate::model::config::ConsoleConfig::default());
+        show.parameter_safe.channel_paths.insert(
+            crate::model::channel::ChannelId::Input(1),
+            [crate::model::parameter::ParameterPath::Fader].into(),
+        );
+        let safe_of_show = show.parameter_safe.clone();
+        show.save(&path).await.unwrap();
+
+        let cues = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let safe = SharedParameterSafe::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        load_show_file(
+            &Arc::new(RwLock::new(ConsoleState::new(Default::default()))),
+            &cues,
+            &Arc::new(RwLock::new(MacroManager::new())),
+            &Arc::new(RwLock::new(MonitorManager::new())),
+            &Arc::new(RwLock::new(PaletteManager::new())),
+            &Arc::new(RwLock::new(GangManager::new())),
+            &Arc::new(RwLock::new(PanLinkBindings::default())),
+            &Default::default(),
+            &Default::default(),
+            &safe,
+            &Arc::new(AtomicBool::new(true)),
+            path.clone(),
+            path.display().to_string(),
+            &tokio::runtime::Handle::current(),
+            &tx,
+        );
+        let backups = dir.join(".s21backups");
+        tokio::task::spawn_blocking(move || {
+            let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(next(), UiEvent::ShowFileLoaded { .. }));
+            // No UI has handled that event here.
+            assert_eq!(*safe.get(), safe_of_show);
+            assert!(matches!(next(), UiEvent::ShowSwitchDone(_)));
+            // The backup still gets written.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::fs::read_dir(&backups).map_or(0, |d| d.count()) == 0 {
+                assert!(std::time::Instant::now() < deadline, "no backup");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Audit M3: the local IP field is trimmed and validated instead of
@@ -4589,5 +5075,694 @@ mod tests {
         let mut p = "/tmp/notes.txt".to_string();
         ensure_show_file_extension(&mut p);
         assert_eq!(p, "/tmp/notes.txt.s21show");
+    }
+
+    // ── Following the desk ──────────────────────────────────────────
+
+    use crate::model::channel::ChannelId;
+    use crate::model::palette::ChannelPalette;
+    use crate::model::parameter::{
+        PaletteKind, ParameterAddress, ParameterPath, ParameterSection, ParameterValue,
+        TimingCategory,
+    };
+    use crate::model::snapshot::{
+        CategoryTiming, ChannelScope, Cue, ScopeTemplate, Snapshot, SnapshotData, SnapshotKind,
+    };
+    use rosc::{OscMessage, OscPacket, OscType};
+    use std::time::{Duration, Instant};
+
+    /// A loopback stand-in for the desk, with the app connected to it through
+    /// the real `start_connection` in Console→App follow.
+    struct FakeDesk {
+        socket: Arc<tokio::net::UdpSocket>,
+        app: SocketAddr,
+        received: Arc<std::sync::Mutex<Vec<(Instant, String, Vec<OscType>)>>>,
+        palettes: Arc<RwLock<PaletteManager>>,
+        cues: Arc<RwLock<CueManager>>,
+        token: Option<CancellationToken>,
+        pending: Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
+    }
+
+    impl Drop for FakeDesk {
+        fn drop(&mut self) {
+            if let Some(t) = self.token.take() {
+                t.cancel();
+            }
+        }
+    }
+
+    impl FakeDesk {
+        async fn connect(cue_mgr: CueManager, palette_mgr: PaletteManager) -> Self {
+            let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let app = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            {
+                let (socket, received) = (socket.clone(), received.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 65536];
+                    while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                        if let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n])
+                        {
+                            received
+                                .lock()
+                                .unwrap()
+                                .push((Instant::now(), m.addr, m.args));
+                        }
+                    }
+                });
+            }
+            let mut setup = SetupTabState::new(
+                "127.0.0.1",
+                socket.local_addr().unwrap().port(),
+                app.port(),
+                0,
+                OperatingMode::Mode1,
+                None,
+                0,
+                0,
+                0,
+                &AppPreferences::default(),
+            );
+            setup.web_port = String::new();
+            let state = Arc::new(RwLock::new(ConsoleState::new(
+                crate::model::config::ConsoleConfig::default(),
+            )));
+            let cues = Arc::new(RwLock::new(cue_mgr));
+            let palettes = Arc::new(RwLock::new(palette_mgr));
+            let pending = Arc::new(std::sync::Mutex::new(None));
+            let dispatcher = crate::console::trigger_dispatcher::TriggerDispatcher::new(
+                crate::console::midi_engine::MidiEngine::new(),
+                cues.clone(),
+                None,
+            );
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut token = None;
+            start_connection(
+                &mut setup,
+                &state,
+                &cues,
+                &Arc::new(RwLock::new(MacroManager::new())),
+                &Arc::new(RwLock::new(MonitorManager::new())),
+                &palettes,
+                &Arc::new(RwLock::new(GangManager::new())),
+                &Arc::new(RwLock::new(PanLinkBindings::default())),
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                &SharedSyncDirection::new(SnapshotSyncDirection::ConsoleToApp),
+                &SharedParameterSafe::default(),
+                &Arc::new(RwLock::new(DirtyTracker::new())),
+                &Arc::default(),
+                &pending,
+                &dispatcher,
+                &Arc::new(AtomicBool::new(false)),
+                &mut token,
+                &OscLog::new(),
+                &Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                &ProgressBars::default(),
+                &tokio::runtime::Handle::current(),
+                &tx,
+                &Arc::new(std::sync::OnceLock::new()),
+            );
+            assert!(token.is_some(), "{:?}", setup.show_file_path);
+            let desk = Self {
+                socket,
+                app,
+                received,
+                palettes,
+                cues,
+                token,
+                pending,
+            };
+            desk.wait_for(Duration::from_secs(5), |p, _| {
+                p == "/console/channel/counts"
+            })
+            .await
+            .expect("the app connected");
+            let counts = [48, 16, 8, 10, 8, 1].map(OscType::Int).to_vec();
+            desk.send("/console/channel/counts", counts).await;
+            desk.wait_for(Duration::from_secs(5), |p, _| p == "/console/resend")
+                .await
+                .expect("the app asked for the dump");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            desk
+        }
+
+        async fn send(&self, path: &str, args: Vec<OscType>) {
+            let packet = OscPacket::Message(OscMessage {
+                addr: path.into(),
+                args,
+            });
+            self.socket
+                .send_to(&rosc::encoder::encode(&packet).unwrap(), self.app)
+                .await
+                .unwrap();
+        }
+
+        async fn send_param(&self, addr: &ParameterAddress, db: f32) {
+            let (path, args) =
+                crate::osc::encode::encode_parameter(addr, &ParameterValue::Float(db)).unwrap();
+            self.send(&path, args).await;
+        }
+
+        /// NEXT on the desk: it reports the memory it has loaded.
+        async fn go(&self, row: i32) -> Instant {
+            self.received.lock().unwrap().clear();
+            self.send("/digico/snapshots/fire", vec![OscType::Int(row)])
+                .await;
+            Instant::now()
+        }
+
+        async fn wait_for(
+            &self,
+            limit: Duration,
+            want: impl Fn(&str, &[OscType]) -> bool,
+        ) -> Option<Instant> {
+            let end = Instant::now() + limit;
+            loop {
+                let hit = self
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, p, a)| want(p, a))
+                    .map(|(t, _, _)| *t);
+                if hit.is_some() || Instant::now() > end {
+                    return hit;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// How long after `from` the desk got `addr` = `db`.
+        async fn landed(
+            &self,
+            from: Instant,
+            limit: Duration,
+            addr: &ParameterAddress,
+            db: f32,
+        ) -> Option<Duration> {
+            let (path, _) =
+                crate::osc::encode::encode_parameter(addr, &ParameterValue::Float(db)).unwrap();
+            self.wait_for(limit, |p, a| {
+                p == path && matches!(a, [OscType::Float(v)] if (v - db).abs() < 0.01)
+            })
+            .await
+            .map(|t| t.duration_since(from))
+        }
+    }
+
+    fn input(ch: u16, parameter: ParameterPath) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(ch),
+            parameter,
+        }
+    }
+
+    /// Snapshot setting one fader, faded over `fade` seconds if non-zero.
+    fn one_fader(name: &str, ch: u16, db: f32, fade: f32) -> Snapshot {
+        let mut scope = ChannelScope::from_sections(
+            ChannelId::Input(ch),
+            std::collections::HashSet::from([ParameterSection::FaderMutePan]),
+        );
+        if fade > 0.0 {
+            scope.category_timings.insert(
+                TimingCategory::Fader,
+                CategoryTiming {
+                    pre_wait_secs: 0.0,
+                    fade_time_secs: fade,
+                },
+            );
+        }
+        Snapshot::new(
+            name.into(),
+            ScopeTemplate::new(name.into(), vec![scope]),
+            SnapshotData {
+                values: std::collections::HashMap::from([(
+                    input(ch, ParameterPath::Fader),
+                    ParameterValue::Float(db),
+                )]),
+            },
+            SnapshotKind::ApplyOnSave,
+        )
+    }
+
+    /// Cue list where cue `n` sits on desk memory `n` and recalls snapshot `n`.
+    fn cues_on_rows(snaps: Vec<Snapshot>) -> CueManager {
+        let mut mgr = CueManager::new(CueList::default());
+        for (i, snap) in snaps.into_iter().enumerate() {
+            let mut cue = Cue::new(i as f32 + 1.0, snap.name.clone()).with_snapshot_id(snap.id);
+            cue.console_snapshot = Some(i as i32 + 1);
+            mgr.add_snapshot(snap);
+            mgr.add_cue(cue);
+        }
+        mgr
+    }
+
+    /// Desk NEXT for cue 1, NEXT again 700 ms later for cue 2. Returns how
+    /// long after the second press cue 2's fader and trigger went out, how many
+    /// cue 1 fade steps followed it, and the current cue 300 ms after it.
+    async fn follow_two_rows(fade: f32) -> (Duration, Duration, usize, Option<f32>) {
+        use crate::model::cue_trigger::{CueTrigger, TriggerAction};
+        let qlab = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut mgr = cues_on_rows(vec![
+            one_fader("One", 1, -30.0, fade),
+            one_fader("Two", 2, -7.0, 0.0),
+        ]);
+        mgr.cue_list.cues[1]
+            .triggers
+            .push(CueTrigger::new(TriggerAction::Osc {
+                target_id: None,
+                host: Some("127.0.0.1".into()),
+                port: Some(qlab.local_addr().unwrap().port()),
+                path: "/go".into(),
+                args: vec![],
+            }));
+        let desk = FakeDesk::connect(mgr, PaletteManager::new()).await;
+        for ch in [1, 2] {
+            desk.send_param(&input(ch, ParameterPath::Fader), 0.0).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        desk.go(1).await;
+        desk.wait_for(Duration::from_secs(1), |p, _| p == "/channel/1/fader")
+            .await
+            .expect("control: cue 1 is recalled");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let pressed = desk.go(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let current = desk.cues.read().await.current_cue().map(|c| c.cue_number);
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(10), qlab.recv(&mut buf))
+            .await
+            .expect("cue 2's trigger goes out")
+            .unwrap();
+        let trigger = pressed.elapsed();
+        let fader = desk
+            .landed(
+                pressed,
+                Duration::from_secs(10),
+                &input(2, ParameterPath::Fader),
+                -7.0,
+            )
+            .await
+            .expect("cue 2 is recalled in the end");
+        let stale = desk
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, p, _)| {
+                p == "/channel/1/fader" && t.duration_since(pressed) > Duration::from_millis(200)
+            })
+            .count();
+        (fader, trigger, stale, current)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn desk_go_during_a_fade_is_followed_at_once() {
+        let control = follow_two_rows(0.0).await;
+        println!("control, cue 1 instant: {control:?}");
+        assert!(
+            control.0 < Duration::from_millis(300),
+            "control {control:?}"
+        );
+        assert_eq!(control.3, Some(2.0));
+
+        let faded = follow_two_rows(4.0).await;
+        assert!(
+            faded.0 < Duration::from_secs(1) && faded.1 < Duration::from_secs(1),
+            "desk GO 0.7 s into a 4 s fade: (cue 2 fader delay, trigger delay, late cue 1 \
+             fade steps, current cue 0.3 s after GO) = {faded:?}; with an instant cue 1: {control:?}"
+        );
+    }
+
+    /// Follows desk memories 1 and 2, whose snapshots link one EQ palette, and
+    /// says how long after memory 2 the palette was sent again, if it was.
+    /// `forget` drops the engine's last-sent record in between.
+    async fn follow_shared_palette(forget: bool) -> Option<Duration> {
+        let eq = input(5, ParameterPath::EqBandGain(1));
+        let mut palette_mgr = PaletteManager::new();
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            ChannelId::Input(5),
+            &[PaletteKind::Eq],
+            std::collections::HashMap::from([(
+                ParameterPath::EqBandGain(1),
+                ParameterValue::Float(3.0),
+            )]),
+        );
+        let (pid, rev) = (palette.id, palette.content_rev());
+        palette_mgr.add_palette(palette);
+        let mut a = one_fader("A", 1, -5.0, 0.0);
+        let mut b = one_fader("B", 2, -7.0, 0.0);
+        for snap in [&mut a, &mut b] {
+            snap.palette_refs
+                .insert((ChannelId::Input(5), PaletteKind::Eq), pid);
+        }
+        let desk = FakeDesk::connect(cues_on_rows(vec![a, b]), palette_mgr).await;
+        let limit = Duration::from_secs(2);
+
+        // Memory 1 loads with an old EQ; following it sends A and the palette.
+        let t = desk.go(1).await;
+        desk.send_param(&eq, -9.0).await;
+        assert!(
+            desk.landed(t, limit, &eq, 3.0).await.is_some(),
+            "control: the first recall sends the palette"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if forget {
+            let slot = desk.pending.lock().unwrap();
+            slot.as_ref()
+                .unwrap()
+                .snapshot_engine
+                .clear_last_sent_palettes();
+        }
+
+        // Memory 2 loads, again with an old EQ of its own.
+        let t = desk.go(2).await;
+        desk.send_param(&eq, -6.0).await;
+        assert!(
+            desk.landed(t, limit, &input(2, ParameterPath::Fader), -7.0)
+                .await
+                .is_some(),
+            "control: B was recalled"
+        );
+        assert_eq!(
+            desk.palettes.read().await.palettes[&pid].content_rev(),
+            rev,
+            "control: the palette itself is unchanged"
+        );
+        desk.landed(t, limit, &eq, 3.0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_resends_a_palette_the_desk_overwrote() {
+        let control = follow_shared_palette(true).await;
+        assert!(
+            control.is_some(),
+            "control: sent once the last-sent record is cleared"
+        );
+        let real = follow_shared_palette(false).await;
+        assert!(
+            real.is_some(),
+            "memory 2 put EQ gain -6 on the desk and B links the +3 palette, but the app \
+             did not send it within 2 s ({real:?}); with the record cleared: {control:?}"
+        );
+    }
+
+    /// A UDP port nothing listens on.
+    async fn free_port() -> u16 {
+        let probe = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    /// Setup for a connection that needs no desk, in `mode`.
+    async fn deskless_setup(mode: OperatingMode) -> SetupTabState {
+        let mut setup = SetupTabState::new(
+            "127.0.0.1",
+            9,
+            0,
+            free_port().await,
+            mode,
+            None,
+            9,
+            free_port().await,
+            0,
+            &AppPreferences::default(),
+        );
+        setup.web_port.clear();
+        setup
+    }
+
+    /// Connect with the GUI's `start_connection`, send `/cue/go` from this
+    /// machine to `cue_dest` at the trigger port, and say whether it moved the
+    /// cue pointer. `nic`: what picking an entry in the interface list stores.
+    async fn go_reaches_the_app(
+        nic: Option<&net_interfaces::NetInterface>,
+        cue_dest: IpAddr,
+        offline: bool,
+    ) -> bool {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        if let Some(nic) = nic {
+            setup.local_ip = nic.ip.to_string();
+            setup.interface_name = Some(nic.name.clone());
+            setup.console_ip = nic.ip.to_string();
+        }
+        connect_and_go(setup, Default::default(), cue_dest, offline)
+            .await
+            .0
+    }
+
+    /// The same for any Setup, with the show's console `config`. Also returns
+    /// the engines the connection handed to the UI.
+    async fn connect_and_go(
+        mut setup: SetupTabState,
+        config: crate::model::config::ConsoleConfig,
+        cue_dest: IpAddr,
+        offline: bool,
+    ) -> (bool, Option<crate::ui::PendingEngines>) {
+        use crate::console::midi_engine::MidiEngine;
+        use crate::console::trigger_dispatcher::TriggerDispatcher;
+        use crate::model::snapshot::Cue;
+        use tokio::net::UdpSocket;
+
+        let cues = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        cues.write().await.add_cue(Cue::new(1.0, "one".into()));
+        let trigger_port: u16 = setup.trigger_port.parse().unwrap();
+        let pending = Arc::new(std::sync::Mutex::new(None));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cancel = None;
+        start_connection(
+            &mut setup,
+            &Arc::new(RwLock::new(ConsoleState::new(config))),
+            &cues,
+            &Arc::new(RwLock::new(MacroManager::new())),
+            &Arc::new(RwLock::new(MonitorManager::new())),
+            &Arc::new(RwLock::new(PaletteManager::new())),
+            &Arc::new(RwLock::new(GangManager::new())),
+            &Arc::new(RwLock::new(PanLinkBindings::default())),
+            &Arc::new(AtomicBool::new(offline)),
+            &Arc::new(AtomicBool::new(false)),
+            &Default::default(),
+            &Default::default(),
+            &Arc::new(RwLock::new(DirtyTracker::new())),
+            &Arc::default(),
+            &pending,
+            &TriggerDispatcher::new(MidiEngine::new(), cues.clone(), None),
+            &Arc::new(AtomicBool::new(false)),
+            &mut cancel,
+            &OscLog::new(),
+            &Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            &ProgressBars::new(),
+            &tokio::runtime::Handle::current(),
+            &tx,
+            &Arc::new(std::sync::OnceLock::new()),
+        );
+        // Up, and without an error about the listener.
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let event = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(UiEvent::OfConnection { event, .. }) => Ok(*event),
+                    event => event,
+                };
+                match event {
+                    Ok(UiEvent::ConnectionEstablished { .. }) => break,
+                    Ok(
+                        e @ (UiEvent::TriggerListenerFailed(_) | UiEvent::ConnectionFailed { .. }),
+                    ) => {
+                        panic!("setup: {e:?}")
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("setup: not connected: {e}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // As GoDotClient and QLab do: an unspecified-source socket.
+        let peer = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let go = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: "/cue/go".into(),
+            args: vec![],
+        }))
+        .unwrap();
+        peer.send_to(&go, (cue_dest, trigger_port)).await.unwrap();
+        let mut moved = false;
+        for _ in 0..40 {
+            moved = cues.read().await.current_cue_number() == Some(1.0);
+            if moved {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        cancel.unwrap().cancel();
+        let engines = pending.lock().unwrap().take();
+        (moved, engines)
+    }
+
+    /// Audit x-gaps-2: the GUI ignored the allowlist, web port and Go.dot
+    /// flags. An allowlist must restrict also once a show without one is open,
+    /// and isn't saved in that show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_flags_count_in_the_gui() {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        let flags = CliOverrides {
+            web_port: Some(0),
+            godot_ip: Some("10.0.0.9".into()),
+            godot_port: Some(9011),
+            ..Default::default()
+        };
+        setup.web_port = "8080".into();
+        apply_cli_overrides(&mut setup, flags);
+        assert_eq!(setup.web_port, "");
+        assert_eq!((&*setup.godot_ip, &*setup.godot_port), ("10.0.0.9", "9011"));
+
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (allowed, moves) in [("127.0.0.0/8", true), ("10.255.0.0/16", false)] {
+            let mut setup = deskless_setup(OperatingMode::Mode1).await;
+            setup.cli_allowlists = CliAllowlists {
+                trigger: vec![allowed.into()],
+                ..Default::default()
+            };
+            let mut show = connection_settings_from_setup(&setup, false, Default::default());
+            show.trigger_allow_cidrs = vec!["192.0.2.0/24".into()];
+            apply_connection_settings(&mut setup, &show);
+            let saved = connection_settings_from_setup(&setup, false, Default::default());
+            assert_eq!(saved.trigger_allow_cidrs, show.trigger_allow_cidrs);
+            show.trigger_allow_cidrs.clear();
+            apply_connection_settings(&mut setup, &show);
+            let (moved, _) = connect_and_go(setup, Default::default(), local, false).await;
+            assert_eq!(moved, moves, "{allowed}");
+        }
+    }
+
+    /// Audit console-link-5: in Mode 2, GO and the trigger port waited ten
+    /// seconds for the iPad handshake. `connect_and_go` allows five.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mode_2_takes_cues_before_the_ipad_handshake_is_over() {
+        let setup = deskless_setup(OperatingMode::Mode2).await;
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (moved, engines) = connect_and_go(setup, Default::default(), local, false).await;
+        assert!(moved);
+        assert!(engines.unwrap().ipad_sender.is_some());
+    }
+
+    /// Audit ui-main-3: a show saved for a Quantum kept every write off GP
+    /// OSC on an S21 connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_family_set_here_wins_over_the_shows() {
+        use crate::model::family::ConsoleFamily;
+        let setup = deskless_setup(OperatingMode::Mode1).await;
+        assert_eq!(setup.console_family, ConsoleFamily::SSeries);
+        let config = crate::model::config::ConsoleConfig {
+            family: ConsoleFamily::Quantum,
+            ..Default::default()
+        };
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (_, engines) = connect_and_go(setup, config, local, false).await;
+        let engines = engines.unwrap();
+        assert!(engines.console_tx.has_gp());
+        assert_eq!(
+            engines.daemon.state.read().await.config.family,
+            ConsoleFamily::SSeries
+        );
+    }
+
+    /// Audit console-link-7: two equal local ports used to share the packets.
+    #[test]
+    fn equal_local_ports_are_found() {
+        let ports = [("a", 8001), ("b", 0), ("c", 0), ("d", 8021)];
+        assert_eq!(same_port_twice(&ports), None);
+        let ports = [("a", 8001), ("b", 8021), ("c", 0), ("d", 8021)];
+        assert_eq!(same_port_twice(&ports), Some(("b", "d", 8021)));
+    }
+
+    /// Audit model-persistence-2 and ui-main-4: a show's blank and 0 fields
+    /// replace the previous show's, and the interface goes with its address.
+    #[tokio::test]
+    async fn a_shows_blank_connection_fields_are_taken() {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        setup.monitor_port = "8025".into();
+        setup.qlab_ip = "10.0.0.1".into();
+        setup.godot_ip = "10.0.0.2".into();
+        setup.ipad_ip = "10.0.0.3".into();
+        setup.local_ip = "10.0.0.4".into();
+        setup.interface_name = Some("eth9".into());
+        setup.console_ip = "10.0.0.5".into();
+        let mut conn =
+            connection_settings_from_setup(&setup, false, SnapshotSyncDirection::default());
+
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(setup.interface_name.as_deref(), Some("eth9"));
+
+        conn.monitor_port = 0;
+        for ip in [
+            &mut conn.qlab_ip,
+            &mut conn.godot_ip,
+            &mut conn.ipad_ip,
+            &mut conn.local_ip,
+            &mut conn.console_ip,
+        ] {
+            ip.clear();
+        }
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(setup.monitor_port, "");
+        assert_eq!(setup.qlab_ip, "");
+        assert_eq!(setup.godot_ip, "");
+        assert_eq!(setup.ipad_ip, "");
+        assert_eq!(setup.local_ip, "");
+        assert_eq!(setup.interface_name, None);
+        // There is no connecting without one.
+        assert_eq!(setup.console_ip, "10.0.0.5");
+        // And a Save writes them back as they were.
+        let saved = connection_settings_from_setup(&setup, false, SnapshotSyncDirection::default());
+        assert_eq!((saved.monitor_port, saved.qlab_ip.as_str()), (0, ""));
+
+        conn.local_ip = "10.0.1.4".into();
+        setup.interface_name = Some("eth9".into());
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(
+            (setup.local_ip.as_str(), setup.interface_name),
+            ("10.0.1.4", None)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_mode_ignores_an_incoming_go() {
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(go_reaches_the_app(None, local, false).await, "control");
+        assert!(!go_reaches_the_app(None, local, true).await);
+    }
+
+    /// Audit osc-integration-1: a cue from QLab or Go.dot on this computer
+    /// (the default address, 127.0.0.1) arrives whichever interface is picked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_cues_arrive_with_an_interface_picked() {
+        // Where the app talks to Go.dot by default.
+        let local = crate::osc::godot_client::godot_addr("", 8010).unwrap().ip();
+        assert_eq!(local, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let nics = net_interfaces::list_interfaces();
+        let Some(nic) = nics.first() else {
+            return; // no network on this machine
+        };
+
+        assert!(
+            go_reaches_the_app(None, local, false).await,
+            "control: All interfaces"
+        );
+        let own_ip = go_reaches_the_app(Some(nic), IpAddr::V4(nic.ip), false).await;
+        assert!(own_ip, "control: the picked address");
+        let on_loopback = go_reaches_the_app(Some(nic), local, false).await;
+        assert!(
+            on_loopback,
+            "/cue/go to {local} was lost with {} picked",
+            nic.label()
+        );
     }
 }

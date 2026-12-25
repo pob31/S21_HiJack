@@ -81,10 +81,32 @@ pub fn arm_console_load(handle: &AtomicU64) {
     handle.store(deadline, Ordering::Relaxed);
 }
 
+/// Longest a recall waits for the mirror to capture its undo.
+const UNDO_CAPTURE_MS: u64 = 100;
+
 /// Whether a console snapshot load is currently within its suppression window.
 pub fn console_load_active(handle: &AtomicU64) -> bool {
     let deadline = handle.load(Ordering::Relaxed);
     deadline != 0 && (CONSOLE_LOAD_BASE.elapsed().as_millis() as u64) < deadline
+}
+
+/// Record that values on the desk may have changed without the app sending
+/// them, without holding propagation back. The recall engine sees the handle
+/// differ and stops trusting its record of palettes already on the desk.
+pub fn note_desk_changed(handle: &AtomicU64) {
+    // A deadline at or before now is an inactive one. An active window only
+    // moves by the 1 ms that marks it.
+    let now = CONSOLE_LOAD_BASE.elapsed().as_millis() as u64;
+    let mut seen = handle.load(Ordering::Relaxed);
+    // Another task may be opening a window at this moment: never undo that.
+    while let Err(actual) = handle.compare_exchange_weak(
+        seen,
+        now.max(seen + 1),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        seen = actual;
+    }
 }
 
 /// Poll interval for [`cancellable_pre_wait`] — small enough (below the 50 ms
@@ -222,10 +244,56 @@ pub struct RecallResult {
 
 /// Pre-recall live values for one-level undo.
 pub struct UndoState {
+    /// The snapshot that was current before the recall.
+    previous_snapshot: Option<Uuid>,
     /// Live values of parameters that were changed, captured before sending.
     pub previous_values: HashMap<ParameterAddress, ParameterValue>,
     /// Human-readable label (e.g. "Undo: 'Snapshot Name'").
     pub label: String,
+}
+
+/// A recall's place in the order of GOs. Taking it cancels the recall before
+/// and queues for the gate at once, so recalls go through the gate in the
+/// order they were claimed, whichever task runs first.
+pub struct RecallClaim {
+    epoch: u64,
+    cancel: CancellationToken,
+    gate: GateTurn,
+    /// The desk has loaded a memory of its own for this cue: nothing owed from
+    /// before may go over it.
+    desk_loaded: bool,
+}
+
+/// A palette's place in the order of recalls (see
+/// [`SnapshotEngine::claim_palette`]).
+pub struct PaletteTurn(GateTurn);
+
+/// See [`SnapshotEngine::slots_taken`].
+pub type SlotsTaken = Arc<std::sync::Mutex<std::collections::HashSet<(ChannelId, PaletteKind)>>>;
+
+enum GateTurn {
+    Mine(tokio::sync::OwnedMutexGuard<()>),
+    Queued(
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>> + Send>,
+        >,
+    ),
+}
+
+impl GateTurn {
+    async fn wait(self) -> tokio::sync::OwnedMutexGuard<()> {
+        match self {
+            Self::Mine(guard) => guard,
+            Self::Queued(turn) => turn.await,
+        }
+    }
+}
+
+/// What a cue recall holds while it starts: the dirty-tracker suppression and
+/// the gate. Both end together, once everything is under way.
+struct RecallBracket {
+    guard: Option<crate::model::dirty_tracker::SuppressionGuard>,
+    gate: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// The snapshot recall engine — diffs snapshot data against live state and sends changes.
@@ -253,15 +321,10 @@ pub struct SnapshotEngine {
     /// finished cleanly — the desk may hold half-applied palette values, so
     /// `last_sent_palettes` must be forgotten (cleared) rather than trusted.
     recall_in_flight: AtomicU64,
-    /// Snap-through handoff: the most recent (possibly superseded) recall's
-    /// fully-resolved `(address, end-value)` plan, stamped with its epoch.
-    /// A superseding recall drains this under the gate, drops every address
-    /// it re-asserts itself (redundancy elision), and sends the remainder as
-    /// instant discrete snaps BEFORE its own values — so the desk ends up as
-    /// if the cues had played in order, just faster. Cleared by the recall
-    /// that owns it on clean completion. `std::sync::Mutex` — locked only
-    /// for a synchronous take/store, never across an `.await`.
-    superseded_plan: std::sync::Mutex<Option<(u64, Vec<(ParameterAddress, ParameterValue)>)>>,
+    /// When the console memory fired last will have settled.
+    memory_settled_at: std::sync::Mutex<Option<Instant>>,
+    /// The connection's token: Disconnect ends a running recall with it.
+    connection: CancellationToken,
     /// Phase C: optional dirty tracker. When present, recall() and
     /// recall_cue() hold a `SuppressionGuard` (`DirtyTracker::suppress`)
     /// across their writes so console echoes from the recall don't pollute
@@ -307,8 +370,10 @@ pub struct SnapshotEngine {
     console_load_suppression: Option<ConsoleLoadSuppression>,
     /// Shared live-override registry for timed recalls. Lets the operator take
     /// back any parameter mid pre-wait/fade. Shared with the connection loop via
-    /// `DaemonState.automation_override`.
-    automation_override: Option<AutomationOverride>,
+    /// `DaemonState.automation_override`. It also keeps the running recall's
+    /// plan: the end values still owed to the desk, which a superseding recall
+    /// sends before its own (snap-through), minus what it covers itself.
+    automation_override: AutomationOverride,
     /// Optional look-ahead recall cache. When attached, recall paths first
     /// try the pre-resolved `(snapshot, scope)` entry — skipping the double
     /// `resolve_recall_values` pass — and fall back to synchronous
@@ -331,6 +396,13 @@ pub struct SnapshotEngine {
     /// stale entry, so it's implicitly safe. `std::sync::Mutex` — only ever
     /// locked for a synchronous read/rebuild, never across an `.await`.
     last_sent_palettes: std::sync::Mutex<HashMap<(ChannelId, PaletteKind), (Uuid, u64)>>,
+    /// Slots a macro has written to since the current recall began, which no
+    /// longer hold the palette on record.
+    slots_taken: SlotsTaken,
+    /// `console_load_suppression` as it was when `last_sent_palettes` was last
+    /// checked. Any other value means the desk loaded a snapshot of its own or
+    /// the mirror was read again since, so the palettes may be gone.
+    desk_change_seen: AtomicU64,
     /// The app's own safe: parameters no recall may send, whatever the scope
     /// says. Read once at the start of each recall. `None` (tests, contexts
     /// with no show) means nothing is held back.
@@ -361,7 +433,8 @@ impl SnapshotEngine {
             recall_epoch: AtomicU64::new(0),
             recall_cancel: std::sync::Mutex::new(CancellationToken::new()),
             recall_in_flight: AtomicU64::new(0),
-            superseded_plan: std::sync::Mutex::new(None),
+            memory_settled_at: std::sync::Mutex::new(None),
+            connection: CancellationToken::new(),
             dirty_tracker: None,
             pace_us,
             undo: RwLock::new(None),
@@ -371,10 +444,12 @@ impl SnapshotEngine {
             recall_progress: None,
             sync_direction: None,
             console_load_suppression: None,
-            automation_override: None,
+            automation_override: AutomationOverride::default(),
             recall_cache: None,
             trigger_dispatcher: None,
             last_sent_palettes: std::sync::Mutex::new(HashMap::new()),
+            slots_taken: Default::default(),
+            desk_change_seen: AtomicU64::new(0),
             parameter_safe: None,
         }
     }
@@ -422,7 +497,35 @@ impl SnapshotEngine {
     /// Attach the shared live-override registry so the operator can take back
     /// any parameter during a timed recall's pre-wait or fade.
     pub fn set_automation_override(&mut self, handle: AutomationOverride) {
-        self.automation_override = Some(handle);
+        self.automation_override = handle;
+    }
+
+    /// Whether Offline mode is on.
+    pub fn is_offline(&self) -> bool {
+        self.tx.is_offline()
+    }
+
+    /// Whether the desk has gone silent and not been read since.
+    pub fn has_lost_desk(&self) -> bool {
+        self.tx
+            .mirror_sync()
+            .is_some_and(crate::console::mirror_sync::MirrorSync::is_out_of_touch)
+    }
+
+    /// Whether the desk's values are being read as a whole, after connecting
+    /// or a break. Not during a sweep that asks for them one at a time (SD and
+    /// Quantum): that takes minutes, too long to do without capturing.
+    pub fn is_reading_desk(&self) -> bool {
+        self.tx
+            .mirror_sync()
+            .is_some_and(crate::console::mirror_sync::MirrorSync::is_unsettled)
+    }
+
+    /// Tie recalls to the connection, so that Disconnect ends a running fade.
+    /// It used to go on to its end, and a new connection's engine knew nothing
+    /// of it (audit 2026-12-25, x-gaps-1).
+    pub fn set_connection_token(&mut self, token: CancellationToken) {
+        self.connection = token;
     }
 
     /// Attach the shared recall-progress handle so recalls drive the UI's
@@ -488,7 +591,7 @@ impl SnapshotEngine {
     /// there's a previous snapshot distinct from the new one. MUST be
     /// called BEFORE entering the dirty-suppression bracket — otherwise
     /// the dirty set will already have been cleared.
-    async fn auto_save_previous_snapshot(&self, new_snapshot_id: Uuid) -> usize {
+    async fn auto_save_previous_snapshot(&self, new_snapshot_id: Option<Uuid>) -> usize {
         let auto_on = self
             .auto_update_on_recall
             .as_ref()
@@ -504,14 +607,8 @@ impl SnapshotEngine {
             return 0;
         };
 
-        // Bail if a predecessor recall's suppression bracket is still open —
-        // i.e. its fades are still running (the timed path releases the gate
-        // but holds the bracket across the whole fade). Merging now would be
-        // the auto-save analogue of the palette bleed: (a) that predecessor
-        // already auto-saved this same dirty set at ITS GO, with the
-        // operator's real values, and (b) the live mirror we read below is
-        // currently full of mid-fade ramp samples and any console memory-load
-        // flood, not settled values. Skip — the tweaks are already saved.
+        // Bail while something else is writing, a palette step for instance:
+        // the values in the mirror are its own, not the operator's.
         if dirty_arc.read().await.is_suppressed() {
             return 0;
         }
@@ -524,7 +621,7 @@ impl SnapshotEngine {
         let Some(prev_id) = prev_id else {
             return 0;
         };
-        if prev_id == new_snapshot_id {
+        if Some(prev_id) == new_snapshot_id {
             return 0;
         }
 
@@ -550,13 +647,14 @@ impl SnapshotEngine {
         let Some(prev_snap) = mgr.snapshots.get_mut(&prev_id) else {
             return 0;
         };
+        let kept = dirty_arc.read().await.kept_values().clone();
         let mut count = 0usize;
         for (channel, parameter) in dirty_pairs {
             let addr = ParameterAddress { channel, parameter };
             if !prev_snap.scope.contains(&addr) {
                 continue;
             }
-            let Some(live) = state.get(&addr).cloned() else {
+            let Some(live) = kept.get(&addr).or_else(|| state.get(&addr)).cloned() else {
                 continue;
             };
             prev_snap.data.values.insert(addr, live);
@@ -593,11 +691,11 @@ impl SnapshotEngine {
     /// Waits for a settling period after firing so the console's echo flood
     /// lands before we start writing the parameter overlay. Records the fired
     /// row in the suppression set so Console→App follow ignores the echo.
-    async fn fire_console_memory_if_needed(&self, row: Option<i32>, cancel: &CancellationToken) {
+    /// Whether a cue's console row is to be fired at all.
+    fn pushes_console_row(&self, row: Option<i32>) -> bool {
         let Some(row) = row else {
-            return;
+            return false;
         };
-
         // Only push to the desk when the operator selected App→Console. With no
         // direction handle attached (tests / headless / trigger dispatch) default
         // to firing so a cue's console row still drives the desk.
@@ -611,8 +709,57 @@ impl SnapshotEngine {
                 row,
                 "Console fire skipped (sync direction is not App→Console)"
             );
+            return false;
+        }
+        // In Offline mode the desk loads nothing, so there is nothing to
+        // mirror, screen or wait for.
+        if self.tx.is_offline() {
+            debug!(row, "Console fire skipped (offline mode)");
+            return false;
+        }
+        // Firing a console memory is a GP OSC system command with no Pad-tree
+        // equivalent yet, so on a Pad-only desk (SD/Quantum) there is nothing
+        // to send. Say so plainly rather than silently doing nothing — the
+        // operator asked for a console recall and is not getting one.
+        if self.tx.gp_sender().is_none() {
+            warn!(
+                row,
+                "Console-memory recall needs the GP OSC dialect, which this console \
+                 family does not have — skipping the console row (the app's own \
+                 parameter overlay still recalls)"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Fire the console memory `row` if there is one to fire, after what an
+    /// unfinished predecessor still owes, and wait for the desk to settle. A
+    /// predecessor's own memory that never went out is fired in its place.
+    async fn fire_console_memory_if_needed(&self, row: Option<i32>, cancel: &CancellationToken) {
+        let own = row.filter(|_| self.pushes_console_row(row));
+        let generation = self.automation_override.begin_recall();
+        let planned = self.automation_override.plan_memory(generation, own);
+        let Some(((row, mut before), gp)) = planned.zip(self.tx.gp_sender()) else {
+            // The memory a superseded cue fired may still be loading.
+            self.wait_for_memory(cancel).await;
+            return;
+        };
+
+        // In playing order: the desk's memory goes over the end of the cue
+        // before, not the other way round.
+        drop_safed(self.active_safe().as_deref(), &mut before);
+        let (mut sent, mut skipped) = (0, 0);
+        self.send_leftovers(&before, generation, cancel, &mut sent, &mut skipped)
+            .await;
+        if cancel.is_cancelled() {
+            // Both are still in the plan, for the successor.
             return;
         }
+        // From here until this recall offers its own undo there is none: the
+        // one before would not undo this cue.
+        self.forget_recalled().await;
+        self.automation_override.memory_fired();
 
         // Mark suppression BEFORE sending so the follow dispatcher ignores the
         // resulting echo as our own write. Keyed in STORED space (the desk's
@@ -622,19 +769,6 @@ impl SnapshotEngine {
             let mut sup = self.console_fire_suppression.write().await;
             sup.insert(row, Instant::now());
         }
-        // Firing a console memory is a GP OSC system command with no Pad-tree
-        // equivalent yet, so on a Pad-only desk (SD/Quantum) there is nothing
-        // to send. Say so plainly rather than silently doing nothing — the
-        // operator asked for a console recall and is not getting one.
-        let Some(gp) = self.tx.gp_sender() else {
-            warn!(
-                row,
-                "Console-memory recall needs the GP OSC dialect, which this console \
-                 family does not have — skipping the console row (the app's own \
-                 parameter overlay still recalls)"
-            );
-            return;
-        };
         // Convert the stored 1-based row to the desk's wire base only at the
         // wire boundary (see CONSOLE_SNAPSHOT_WIRE_OFFSET).
         let wire = row + CONSOLE_SNAPSHOT_WIRE_OFFSET;
@@ -663,19 +797,34 @@ impl SnapshotEngine {
         self.state.write().await.current_console_snapshot = Some(row);
 
         // Wait for the console to settle after the memory load — cut short
-        // if this recall is superseded (the successor fires its own memory
-        // and does its own settling; ours is moot).
-        tokio::select! {
-            () = cancel.cancelled() => {
-                debug!(row, "Console-memory settle cut short — recall superseded");
+        // if this recall is superseded. The successor waits out the rest, or
+        // fires its own memory and does its own settling.
+        *self.memory_settled_at.lock().unwrap() =
+            Some(Instant::now() + Duration::from_millis(CONSOLE_MEMORY_SETTLE_MS));
+        self.wait_for_memory(cancel).await;
+    }
+
+    /// Wait until the console memory fired last has settled, or this recall is
+    /// superseded.
+    async fn wait_for_memory(&self, cancel: &CancellationToken) {
+        let settled_at = *self.memory_settled_at.lock().unwrap();
+        if let Some(at) = settled_at {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    debug!("Console-memory settle cut short — recall superseded");
+                }
+                () = tokio::time::sleep_until(at.into()) => {}
             }
-            () = tokio::time::sleep(Duration::from_millis(CONSOLE_MEMORY_SETTLE_MS)) => {}
         }
     }
 
     /// Update the cue manager's "last recalled" pointer after a successful
     /// recall. No-op if the cue manager isn't attached.
     async fn mark_last_recalled(&self, snapshot_id: Uuid) {
+        // Not in Offline mode: the desk is still on the one before.
+        if self.tx.is_offline() {
+            return;
+        }
         if let Some(cue_arc) = self.cue_manager.as_ref() {
             cue_arc.write().await.set_last_recalled(snapshot_id);
         }
@@ -706,6 +855,26 @@ impl SnapshotEngine {
             t.clear();
         }
         result
+    }
+
+    /// End a cue recall's bracket: everything it sends from here on is
+    /// automation the registry knows about, so what else arrives is the
+    /// operator's and counts as such. It used to stay open until the last fade
+    /// ended, and moves made meanwhile were neither saved nor pan-linked
+    /// (audit 2026-12-25, recall-8).
+    ///
+    /// `recalled`: the snapshot now current, moved inside the bracket so the
+    /// absorb loop never pairs it with changes made before it.
+    async fn close_bracket(&self, bracket: RecallBracket, recalled: Option<Uuid>) {
+        if let Some(id) = recalled {
+            self.mark_last_recalled(id).await;
+        }
+        if let Some(dirty) = &self.dirty_tracker {
+            let mut t = dirty.write().await;
+            drop(bracket.guard);
+            t.clear();
+        }
+        drop(bracket.gate);
     }
 
     /// Recall a snapshot using the given scope.
@@ -742,8 +911,27 @@ impl SnapshotEngine {
         // Latest-wins: cancel any in-flight recall, then serialize the send
         // phase behind the gate. Cancelling first means the previous
         // holder's settle/sends/fades cut short, so the wait here is brief.
-        let (epoch, cancel) = self.begin_recall_epoch();
-        let gate = self.recall_gate.clone().lock_owned().await;
+        let claim = self.claim_recall();
+        self.recall_claimed(claim, snapshot, scope, palettes, ignore_scope)
+            .await
+    }
+
+    /// [`recall`](Self::recall) with its place in the order taken beforehand.
+    pub async fn recall_claimed(
+        &self,
+        claim: RecallClaim,
+        snapshot: &Snapshot,
+        scope: &ScopeTemplate,
+        palettes: &HashMap<Uuid, ChannelPalette>,
+        ignore_scope: bool,
+    ) -> RecallResult {
+        let RecallClaim {
+            epoch,
+            cancel,
+            gate,
+            ..
+        } = claim;
+        let gate = gate.wait().await;
         if cancel.is_cancelled() {
             // Superseded while queued (rapid GO-GO-GO): send nothing, but
             // contribute our end-values to the successor's snap-through plan
@@ -759,7 +947,10 @@ impl SnapshotEngine {
                 .map(|(a, v)| (a, v.clone()))
                 .collect();
             drop_safed(self.active_safe().as_deref(), &mut own);
-            self.merge_superseded_plan(epoch, own);
+            self.automation_override
+                .plan_unsent(None, Some(snapshot.id), &own);
+            // It may bring a palette over one an earlier cue left on the desk.
+            self.clear_last_sent_palettes();
             debug!(epoch, snapshot = %snapshot.name, "Recall superseded while queued — merged into snap plan");
             return RecallResult {
                 parameters_sent: 0,
@@ -771,7 +962,7 @@ impl SnapshotEngine {
 
         // Auto-update: must run BEFORE dirty suppression bracket clears
         // the tracker. Filtered by the previous snapshot's scope template.
-        self.auto_save_previous_snapshot(snapshot.id).await;
+        self.auto_save_previous_snapshot(Some(snapshot.id)).await;
 
         let result = self
             .with_dirty_suppression(async {
@@ -812,7 +1003,7 @@ impl SnapshotEngine {
     /// "Latest cue wins": called FIRST by every recall/undo entry point,
     /// before awaiting the gate, so a long fade dies immediately even while
     /// the new recall is still queued.
-    fn begin_recall_epoch(&self) -> (u64, CancellationToken) {
+    pub fn claim_recall(&self) -> RecallClaim {
         // Everything under one lock so epoch order == token-swap order: the
         // last caller always ends holding the highest epoch and the only
         // uncancelled token.
@@ -826,71 +1017,96 @@ impl SnapshotEngine {
             self.clear_last_sent_palettes();
         }
         let epoch = self.recall_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let fresh = CancellationToken::new();
+        let fresh = self.connection.child_token();
         *guard = fresh.clone();
-        (epoch, fresh)
-    }
-
-    /// Register this recall's fully-resolved end-state as the current plan,
-    /// prepending any predecessor entries for addresses this plan does not
-    /// cover (chained supersede: a rapid triple-GO must not lose the middle
-    /// cue's unique params). Returns the snap set — predecessor entries NOT
-    /// covered by `own` — which the caller sends as instant discrete snaps
-    /// before its own values ("snap-through with redundancy elision").
-    fn register_recall_plan(
-        &self,
-        epoch: u64,
-        own: &[(ParameterAddress, ParameterValue)],
-    ) -> Vec<(ParameterAddress, ParameterValue)> {
-        let own_addrs: std::collections::HashSet<&ParameterAddress> =
-            own.iter().map(|(a, _)| a).collect();
-        let mut plan = self.superseded_plan.lock().unwrap();
-        let snap: Vec<(ParameterAddress, ParameterValue)> = plan
-            .take()
-            .map(|(_, entries)| {
-                entries
-                    .into_iter()
-                    .filter(|(a, _)| !own_addrs.contains(a))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Full plan = leftover snaps + our own values: if a THIRD recall
-        // supersedes us mid-flight it inherits both.
-        let mut full = snap.clone();
-        full.extend_from_slice(own);
-        *plan = Some((epoch, full));
-        snap
-    }
-
-    /// Merge this (already superseded, never-sent) recall's resolved values
-    /// into the pending plan so the successor snaps them. Used by a recall
-    /// that lost the race while queued on the gate: it sends nothing itself,
-    /// but its unique end-values must still land ("as if played in order").
-    fn merge_superseded_plan(&self, epoch: u64, own: Vec<(ParameterAddress, ParameterValue)>) {
-        let own_addrs: std::collections::HashSet<ParameterAddress> =
-            own.iter().map(|(a, _)| a.clone()).collect();
-        let mut plan = self.superseded_plan.lock().unwrap();
-        let mut merged: Vec<(ParameterAddress, ParameterValue)> = plan
-            .take()
-            .map(|(_, entries)| {
-                entries
-                    .into_iter()
-                    .filter(|(a, _)| !own_addrs.contains(a))
-                    .collect()
-            })
-            .unwrap_or_default();
-        merged.extend(own);
-        *plan = Some((epoch, merged));
-    }
-
-    /// Drop this recall's plan on clean completion — everything in it landed
-    /// on the desk, so there is nothing for a successor to snap. Keyed by
-    /// epoch so a slow finisher can't discard a NEWER recall's plan.
-    fn clear_recall_plan(&self, epoch: u64) {
-        let mut plan = self.superseded_plan.lock().unwrap();
-        if plan.as_ref().is_some_and(|(e, _)| *e == epoch) {
-            *plan = None;
+        RecallClaim {
+            epoch,
+            cancel: fresh,
+            gate: self.join_gate(),
+            desk_loaded: false,
         }
+    }
+
+    /// Join the queue at the gate now; one poll is enough, and the gate is fair.
+    fn join_gate(&self) -> GateTurn {
+        let mut turn: std::pin::Pin<Box<_>> = Box::pin(tokio::task::unconstrained(
+            self.recall_gate.clone().lock_owned(),
+        ));
+        match futures_util::FutureExt::now_or_never(&mut turn) {
+            Some(guard) => GateTurn::Mine(guard),
+            None => GateTurn::Queued(turn),
+        }
+    }
+
+    /// Take a place among the recalls for [`Self::apply_palette_claimed`],
+    /// without cancelling a running one. Use it soon: later ones wait for it.
+    pub fn claim_palette(&self) -> PaletteTurn {
+        PaletteTurn(self.join_gate())
+    }
+
+    /// Slots that something other than a cue has written, for the macro engine
+    /// to add to. A cue linking the same palette as before then sends it again.
+    pub fn slots_taken(&self) -> SlotsTaken {
+        self.slots_taken.clone()
+    }
+
+    /// Send what an unfinished predecessor still owed: at once, without fades,
+    /// and paced like every other recall send.
+    async fn send_leftovers(
+        &self,
+        leftovers: &[(ParameterAddress, ParameterValue)],
+        generation: u64,
+        cancel: &CancellationToken,
+        sent: &mut usize,
+        skipped: &mut usize,
+    ) {
+        let pace = self.pace_us.load(Ordering::Relaxed);
+        for (addr, value) in leftovers {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if self.send_now(addr, value, sent, skipped).await {
+                self.automation_override.landed(addr, generation);
+                if pace > 0 {
+                    tokio::time::sleep(Duration::from_micros(pace)).await;
+                }
+            }
+        }
+    }
+
+    /// Offer the undo of a recall that is about to send its first value.
+    ///
+    /// It used to be stored when the recall was over. So Undo during a fade
+    /// put back what the cue before had changed, and left the running one
+    /// half done (audit 2026-12-25, recall-6).
+    ///
+    /// `on_the_way`: where the controls this recall takes over from an
+    /// unfinished one were going. That, not the point they had reached, is
+    /// what undoing this recall returns to. `unfinished` is its snapshot.
+    async fn offer_undo(
+        &self,
+        snapshot: &Snapshot,
+        mut live: HashMap<ParameterAddress, ParameterValue>,
+        on_the_way: HashMap<ParameterAddress, ParameterValue>,
+        unfinished: Option<Uuid>,
+    ) {
+        // The desk gets nothing in Offline mode, so the last undo stands.
+        if self.tx.is_offline() {
+            return;
+        }
+        live.extend(on_the_way);
+        let previous_snapshot = match &self.cue_manager {
+            _ if unfinished.is_some() => unfinished,
+            Some(cues) => cues.read().await.last_recalled(),
+            None => None,
+        };
+        // Without anything to put back, the undo of the recall before is no
+        // good either: it would not undo this one.
+        *self.undo.write().await = (!live.is_empty()).then(|| UndoState {
+            previous_snapshot,
+            previous_values: live,
+            label: format!("Undo '{}'", snapshot.name),
+        });
     }
 
     /// Compute the palette skip set for this recall and drop the skippable
@@ -908,8 +1124,16 @@ impl SnapshotEngine {
         ignore_scope: bool,
         resolved: &mut Vec<(&'a ParameterAddress, &'a ParameterValue)>,
     ) -> HashMap<(ChannelId, PaletteKind), (Uuid, u64)> {
+        if let Some(handle) = &self.console_load_suppression {
+            let mark = handle.load(Ordering::Relaxed);
+            if self.desk_change_seen.swap(mark, Ordering::Relaxed) != mark {
+                self.clear_last_sent_palettes();
+            }
+        }
+        let taken = std::mem::take(&mut *self.slots_taken.lock().unwrap());
         let skip_slots = {
-            let last = self.last_sent_palettes.lock().unwrap();
+            let mut last = self.last_sent_palettes.lock().unwrap();
+            last.retain(|slot, _| !taken.contains(slot));
             if ignore_scope {
                 std::collections::HashSet::new()
             } else {
@@ -971,14 +1195,16 @@ impl SnapshotEngine {
         &self,
         epoch: u64,
         cancel: &CancellationToken,
-        next: HashMap<(ChannelId, PaletteKind), (Uuid, u64)>,
+        mut next: HashMap<(ChannelId, PaletteKind), (Uuid, u64)>,
     ) {
         if self.recall_epoch.load(Ordering::Relaxed) != epoch {
             return;
         }
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.tx.is_offline() {
             self.clear_last_sent_palettes();
         } else {
+            let taken = self.slots_taken.lock().unwrap();
+            next.retain(|slot, _| !taken.contains(slot));
             *self.last_sent_palettes.lock().unwrap() = next;
         }
     }
@@ -1007,7 +1233,7 @@ impl SnapshotEngine {
         let cached = self
             .recall_cache
             .as_ref()
-            .and_then(|c| c.get_valid(snapshot, scope.id));
+            .and_then(|c| c.get_valid(snapshot, scope));
         debug!(cache_hit = cached.is_some(), snapshot = %snapshot.name, "Recall: resolution source");
 
         // Resolve all candidates (ignore_scope=true) so we can count
@@ -1058,25 +1284,34 @@ impl SnapshotEngine {
             .iter()
             .map(|&(a, v)| (a.clone(), v.clone()))
             .collect();
-        let mut snap_set = self.register_recall_plan(epoch, &own_plan);
+        let generation = self.automation_override.begin_recall();
+        let inherited =
+            self.automation_override
+                .plan_recall(generation, Some(snapshot.id), &own_plan);
+        let mut snap_set = inherited.rest;
         // The predecessor planned these before this recall read the safe.
         drop_safed(safe.as_deref(), &mut snap_set);
 
-        // Capture pre-recall live values for undo — best-effort, via TRY_read.
-        // This recall runs right after firing a console memory, while the desk
-        // floods echoes; a blocking `state.read().await` would, on tokio's
-        // write-preferring RwLock, STARVE behind that continuous flood and hang
-        // the whole recall here (the App→Console stall). `try_read` never
-        // blocks: if the lock is busy we simply skip undo capture this time
-        // (undo is a convenience, and the recall force-sends every param
-        // regardless, so it needs no live read to be correct).
+        // Capture pre-recall live values for undo, with a bounded wait. This
+        // recall may run right after firing a console memory, while the desk
+        // floods echoes; an unbounded `state.read().await` would, on tokio's
+        // write-preferring RwLock, starve behind that flood and hang the whole
+        // recall here (the App→Console stall). Undo is a convenience, and the
+        // recall force-sends every param regardless, so it needs no live read
+        // to be correct.
         let mut undo_map: HashMap<ParameterAddress, ParameterValue> = HashMap::new();
-        if let Ok(state) = self.state.try_read() {
+        if let Ok(state) =
+            tokio::time::timeout(Duration::from_millis(UNDO_CAPTURE_MS), self.state.read()).await
+        {
             for &(addr, _) in &resolved {
                 if let Some(live) = state.get(addr) {
                     undo_map.insert(addr.clone(), live.clone());
                 }
             }
+        }
+        if !resolved.is_empty() && !cancel.is_cancelled() {
+            self.offer_undo(snapshot, undo_map, inherited.replaced, inherited.snapshot)
+                .await;
         }
 
         // Drive the shared progress line: one op spanning every snap +
@@ -1097,6 +1332,9 @@ impl SnapshotEngine {
                 break;
             }
             let did_send = self.send_now(addr, value, &mut sent, &mut skipped).await;
+            if did_send {
+                self.automation_override.landed(addr, generation);
+            }
             if let Some(p) = &self.recall_progress {
                 p.bump();
             }
@@ -1113,6 +1351,9 @@ impl SnapshotEngine {
             let did_send = self
                 .send_now(addr, effective_value, &mut sent, &mut skipped)
                 .await;
+            if did_send {
+                self.automation_override.landed(addr, generation);
+            }
             if let Some(p) = &self.recall_progress {
                 p.bump();
             }
@@ -1131,18 +1372,7 @@ impl SnapshotEngine {
         self.finish_last_sent_palettes(epoch, cancel, next_palettes);
         if !cancelled {
             // Everything landed — nothing left for a successor to snap.
-            self.clear_recall_plan(epoch);
-        }
-
-        // Store undo state (overwrites any previous — one level only). A
-        // cancelled recall stores nothing: its capture describes a state the
-        // desk was never fully moved away from, and the superseding recall
-        // records its own.
-        if !cancelled && !undo_map.is_empty() {
-            *self.undo.write().await = Some(UndoState {
-                previous_values: undo_map,
-                label: format!("Undo '{}'", snapshot.name),
-            });
+            self.automation_override.finish_plan(generation);
         }
 
         info!(sent, skipped, safed, cancelled, "Snapshot recall complete");
@@ -1225,6 +1455,11 @@ impl SnapshotEngine {
                 warn!(%addr, "Recall skip: non-finite value");
                 false
             }
+            SendOutcome::Offline => {
+                *skipped += 1;
+                debug!(%addr, "Recall skip: offline mode");
+                false
+            }
         }
     }
 
@@ -1254,6 +1489,64 @@ impl SnapshotEngine {
         sent
     }
 
+    /// Put a palette on `channel`, which need not be the one it was captured
+    /// from: the macro step "Recall Palette". Sends the values a cue linking
+    /// it would, live tweaks included, except what the show's safe holds back
+    /// and what this kind of channel doesn't have. Returns how many were sent
+    /// and how many were left out.
+    ///
+    /// Like any macro step it takes the controls over from a running fade, but
+    /// doesn't end the cue.
+    pub async fn apply_palette_claimed(
+        &self,
+        turn: PaletteTurn,
+        palette: &ChannelPalette,
+        channel: &ChannelId,
+    ) -> (usize, usize) {
+        let _gate = turn.0.wait().await;
+        let kinds = palette.kinds();
+        // Earlier tweaks on these slots are gone from the desk. Left marked as
+        // changed, they would have this palette's values absorbed into the one
+        // the current snapshot links.
+        let _suppressed = match &self.dirty_tracker {
+            Some(dirty) => {
+                let mut dirty = dirty.write().await;
+                for kind in &kinds {
+                    dirty.clear_channel_section(channel, kind.section());
+                }
+                Some(dirty.suppress())
+            }
+            None => None,
+        };
+        let safe = self.active_safe();
+        let pace = self.pace_us.load(Ordering::Relaxed);
+        let mut sent = 0usize;
+        let mut skipped = 0usize;
+        for (path, value) in palette.iter_effective() {
+            let addr = ParameterAddress {
+                channel: channel.clone(),
+                parameter: path.clone(),
+            };
+            if !path.available_for_channel(channel)
+                || safe.as_ref().is_some_and(|s| s.blocks(&addr))
+            {
+                skipped += 1;
+                continue;
+            }
+            self.automation_override.release(&addr);
+            if self.send_now(&addr, value, &mut sent, &mut skipped).await && pace > 0 {
+                tokio::time::sleep(Duration::from_micros(pace)).await;
+            }
+        }
+        // Whatever a cue put on these slots is no longer what the desk holds.
+        self.slots_taken
+            .lock()
+            .unwrap()
+            .extend(kinds.into_iter().map(|kind| (channel.clone(), kind)));
+        info!(palette = %palette.name, %channel, sent, skipped, "Palette applied");
+        (sent, skipped)
+    }
+
     /// Recall a cue — resolves effective scope and delegates to recall().
     ///
     /// When the effective scope carries per-category timing, continuous
@@ -1270,31 +1563,92 @@ impl SnapshotEngine {
         palettes: &HashMap<Uuid, ChannelPalette>,
         ignore_scope: bool,
     ) -> RecallResult {
-        // Latest-wins: cancel any in-flight recall FIRST (its fades die
-        // within a tick), then serialize the bracket phase behind the gate.
-        let (epoch, cancel) = self.begin_recall_epoch();
-        let gate = self.recall_gate.clone().lock_owned().await;
+        let claim = self.claim_cue(cue, snapshot);
+        self.recall_cue_claimed(claim, cue, snapshot, palettes, ignore_scope)
+            .await
+    }
+
+    /// Take a cue's place in the order of GOs, ending the running recall
+    /// ("latest cue wins"). Call it where the playhead moves, under the same
+    /// lock, when the recall itself runs on a task of its own: two GOs close
+    /// together could otherwise start in the wrong order, and leave the desk
+    /// on the older cue.
+    ///
+    /// `None` for a cue that puts nothing on the desk, only external triggers.
+    /// It leaves a running recall alone. It used to stop it half way.
+    pub fn claim_cue(&self, cue: &Cue, snapshot: Option<&Snapshot>) -> Option<RecallClaim> {
+        if snapshot.is_none() && !self.pushes_console_row(cue.console_snapshot) {
+            return None;
+        }
+        Some(self.claim_recall())
+    }
+
+    /// [`Self::claim_cue`] for a cue the operator fired on the desk, which has
+    /// loaded its memory already.
+    pub fn claim_followed_cue(&self) -> RecallClaim {
+        RecallClaim {
+            desk_loaded: true,
+            ..self.claim_recall()
+        }
+    }
+
+    /// [`recall_cue`](Self::recall_cue) with the place taken beforehand.
+    pub async fn recall_cue_claimed(
+        &self,
+        claim: Option<RecallClaim>,
+        cue: &Cue,
+        snapshot: Option<&Snapshot>,
+        palettes: &HashMap<Uuid, ChannelPalette>,
+        ignore_scope: bool,
+    ) -> RecallResult {
+        let Some(RecallClaim {
+            epoch,
+            cancel,
+            gate,
+            desk_loaded,
+        }) = claim
+        else {
+            self.spawn_triggers(cue, snapshot);
+            return RecallResult {
+                parameters_sent: 0,
+                parameters_skipped: 0,
+                cancelled: false,
+            };
+        };
+        // Serialize the bracket phase behind the gate. The recall before ends
+        // within a tick, as the claim has cancelled it.
+        let gate = gate.wait().await;
+        if desk_loaded {
+            self.automation_override.begin_recall();
+            self.automation_override.discard_plan();
+        }
         if cancel.is_cancelled() {
             // Superseded while queued (rapid GO-GO-GO): send nothing, but
             // contribute this cue's end-values to the successor's snap plan
             // so params only THIS cue touches still land ("as if played in
-            // order"). Note the cue's console-memory row is deliberately NOT
-            // fired — the successor's row supersedes it on the desk.
+            // order"). Its console memory is left to the successor too, which
+            // fires it unless it has one of its own.
+            let memory = cue
+                .console_snapshot
+                .filter(|_| self.pushes_console_row(cue.console_snapshot));
+            let mut own = Vec::new();
             if let Some(snap) = snapshot {
                 let effective_scope = cue.scope_override.as_ref().unwrap_or(&snap.scope);
-                let mut own: Vec<(ParameterAddress, ParameterValue)> =
-                    crate::model::snapshot::resolve_recall_values(
-                        snap,
-                        effective_scope,
-                        palettes,
-                        ignore_scope,
-                    )
-                    .into_iter()
-                    .map(|(a, v)| (a, v.clone()))
-                    .collect();
+                own = crate::model::snapshot::resolve_recall_values(
+                    snap,
+                    effective_scope,
+                    palettes,
+                    ignore_scope,
+                )
+                .into_iter()
+                .map(|(a, v)| (a, v.clone()))
+                .collect();
                 drop_safed(self.active_safe().as_deref(), &mut own);
-                self.merge_superseded_plan(epoch, own);
             }
+            self.automation_override
+                .plan_unsent(memory, snapshot.map(|s| s.id), &own);
+            // It may bring a palette over one an earlier cue left on the desk.
+            self.clear_last_sent_palettes();
             debug!(
                 epoch,
                 cue_number = cue.cue_number,
@@ -1313,63 +1667,75 @@ impl SnapshotEngine {
         self.recall_in_flight.store(epoch, Ordering::Relaxed);
         self.spawn_triggers(cue, snapshot);
 
-        // Auto-update only applies when there's a snapshot overlay — there's
-        // nothing to compare a "previous snapshot's scope" against otherwise.
-        if let Some(snap) = snapshot {
-            self.auto_save_previous_snapshot(snap.id).await;
-        }
-
-        // Phase C: bracket the whole cue recall in dirty suppression so
-        // BOTH the no-fade path (which calls recall_inner) AND the fade
-        // path's discrete-target writes are suppressed and the dirty set
-        // is cleared on success.
-        let result = self
-            .with_dirty_suppression(async {
-                // Fire the cue's console memory row (if any) inside the
-                // suppression bracket so its echo flood doesn't pollute
-                // the dirty tracker.
-                self.fire_console_memory_if_needed(cue.console_snapshot, &cancel)
-                    .await;
-                let result = match snapshot {
-                    Some(snap) => {
-                        self.recall_cue_inner(
-                            cue,
-                            snap,
-                            palettes,
-                            ignore_scope,
-                            epoch,
-                            &cancel,
-                            gate,
-                        )
-                        .await
-                    }
-                    None => {
-                        drop(gate);
-                        RecallResult {
-                            parameters_sent: 0,
-                            parameters_skipped: 0,
-                            cancelled: cancel.is_cancelled(),
-                        }
-                    }
-                };
-                // Point the absorb loop at this snapshot only for a COMPLETED
-                // recall, and inside the suppression bracket — after the
-                // bracket there'd be a window where foreign echoes can mark
-                // dirty while the pointer already moved (the palette bleed).
-                if !result.cancelled {
-                    if let Some(snap) = snapshot {
-                        self.mark_last_recalled(snap.id).await;
-                    }
-                }
-                result
-            })
+        // Save the operator's tweaks into the snapshot they were made on,
+        // whatever this cue brings.
+        self.auto_save_previous_snapshot(snapshot.map(|s| s.id))
             .await;
+
+        // Phase C: bracket the start of the cue recall in dirty suppression,
+        // so the console memory's echo flood and the recall's own writes
+        // don't pollute the dirty tracker, which is cleared at its end.
+        let guard = match &self.dirty_tracker {
+            Some(dirty) => Some(dirty.write().await.suppress()),
+            None => None,
+        };
+        let bracket = RecallBracket { guard, gate };
+        if snapshot.is_none() || desk_loaded {
+            self.forget_recalled().await;
+        }
+        self.fire_console_memory_if_needed(cue.console_snapshot, &cancel)
+            .await;
+        let result = match snapshot {
+            Some(snap) => {
+                self.recall_cue_inner(cue, snap, palettes, ignore_scope, epoch, &cancel, bracket)
+                    .await
+            }
+            None => {
+                let cancelled = cancel.is_cancelled();
+                self.close_bracket(bracket, None).await;
+                RecallResult {
+                    parameters_sent: 0,
+                    parameters_skipped: 0,
+                    cancelled,
+                }
+            }
+        };
 
         let _ =
             self.recall_in_flight
                 .compare_exchange(epoch, 0, Ordering::Relaxed, Ordering::Relaxed);
 
         result
+    }
+
+    /// The desk is on a memory of its own now, with no app snapshot on top yet.
+    /// No snapshot is current, so tweaks belong to none, also after an undo
+    /// that takes a snapshot off that memory again. And there is nothing the
+    /// app could undo.
+    async fn forget_recalled(&self) {
+        *self.undo.write().await = None;
+        if let Some(cues) = &self.cue_manager {
+            cues.write().await.restore_last_recalled(None);
+        }
+    }
+
+    /// The operator loaded a memory on the desk that the app has a cue for,
+    /// but no snapshot. End a running recall: its fades would go on over the
+    /// new memory.
+    ///
+    /// `claim` comes from [`Self::claim_followed_cue`].
+    pub async fn desk_took_over(&self, claim: RecallClaim) {
+        let _gate = claim.gate.wait().await;
+        self.automation_override.begin_recall();
+        self.automation_override.discard_plan();
+        if claim.cancel.is_cancelled() {
+            return;
+        }
+        self.auto_save_previous_snapshot(None).await;
+        self.forget_recalled().await;
+        if let Some(dirty) = &self.dirty_tracker {
+            dirty.write().await.clear();
+        }
     }
 
     /// Fire the cue's external triggers (QLab / LiveProfessor / MIDI / Go.dot)
@@ -1403,7 +1769,7 @@ impl SnapshotEngine {
         ignore_scope: bool,
         epoch: u64,
         cancel: &CancellationToken,
-        gate: tokio::sync::OwnedMutexGuard<()>,
+        bracket: RecallBracket,
     ) -> RecallResult {
         let effective_scope = cue.scope_override.as_ref().unwrap_or(&snapshot.scope);
         info!(
@@ -1426,7 +1792,7 @@ impl SnapshotEngine {
                     ignore_scope,
                     epoch,
                     cancel,
-                    gate,
+                    bracket,
                 )
                 .await;
         }
@@ -1446,7 +1812,8 @@ impl SnapshotEngine {
                 cancel,
             )
             .await;
-        drop(gate);
+        let recalled = (!result.cancelled).then_some(snapshot.id);
+        self.close_bracket(bracket, recalled).await;
         result
     }
 
@@ -1466,7 +1833,7 @@ impl SnapshotEngine {
         ignore_scope: bool,
         epoch: u64,
         cancel: &CancellationToken,
-        gate: tokio::sync::OwnedMutexGuard<()>,
+        bracket: RecallBracket,
     ) -> RecallResult {
         use tokio::time::{Duration, sleep};
 
@@ -1477,8 +1844,8 @@ impl SnapshotEngine {
         // Begin a fresh live-override generation: clears any prior cue's
         // automation entries so overrides can't leak across cues. `gen_id` stamps
         // every register/note_sent below.
-        let registry = self.automation_override.clone();
-        let gen_id = registry.as_ref().map(|r| r.begin_recall()).unwrap_or(0);
+        let registry = Some(self.automation_override.clone());
+        let gen_id = self.automation_override.begin_recall();
 
         // Fade START VALUES must be reliable, so read the live mirror with a
         // real (blocking) read — a `try_read` miss would yield `None` start
@@ -1493,7 +1860,7 @@ impl SnapshotEngine {
         let cached = self
             .recall_cache
             .as_ref()
-            .and_then(|c| c.get_valid(snapshot, effective_scope.id));
+            .and_then(|c| c.get_valid(snapshot, effective_scope));
         debug!(cache_hit = cached.is_some(), snapshot = %snapshot.name, "Timed recall: resolution source");
 
         let state = Some(self.state.read().await);
@@ -1546,7 +1913,10 @@ impl SnapshotEngine {
             .iter()
             .map(|&(a, v)| (a.clone(), v.clone()))
             .collect();
-        let mut snap_set = self.register_recall_plan(epoch, &own_plan);
+        let inherited = self
+            .automation_override
+            .plan_recall(gen_id, Some(snapshot.id), &own_plan);
+        let mut snap_set = inherited.rest;
         // The predecessor planned these before this recall read the safe.
         drop_safed(safe.as_deref(), &mut snap_set);
 
@@ -1596,20 +1966,18 @@ impl SnapshotEngine {
         // cues had played in order. Runs under the gate + suppression
         // bracket, before any of our own groups start.
         let mut total_sent = 0usize;
-        {
-            let pace = self.pace_us.load(Ordering::Relaxed);
-            for (addr, value) in &snap_set {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let did_send = self
-                    .send_now(addr, value, &mut total_sent, &mut total_skipped)
-                    .await;
-                if did_send && pace > 0 {
-                    sleep(Duration::from_micros(pace)).await;
-                }
-            }
+        if !resolved.is_empty() && !cancel.is_cancelled() {
+            self.offer_undo(snapshot, undo_map, inherited.replaced, inherited.snapshot)
+                .await;
         }
+        self.send_leftovers(
+            &snap_set,
+            gen_id,
+            cancel,
+            &mut total_sent,
+            &mut total_skipped,
+        )
+        .await;
 
         // Step 3: For each channel, determine mute direction
         let mut mute_directions: HashMap<ChannelId, bool> = HashMap::new(); // true=ON, false=OFF
@@ -1760,6 +2128,7 @@ impl SnapshotEngine {
                     if ok {
                         if let Some(r) = reg {
                             r.note_sent(addr, value, gen_id);
+                            r.landed(addr, gen_id);
                         }
                         // Optimistically reflect our own send into the mirror so
                         // the next recall/fade reads the value we set (the desk
@@ -2232,8 +2601,10 @@ impl SnapshotEngine {
         // Release the gate so the NEXT GO can start its bracket immediately
         // (it cancels our root token first, so our tasks exit within a
         // tick). Holding the gate here would make a GO during a 10 s fade
-        // wait the full 10 s.
-        drop(gate);
+        // wait the full 10 s. A recall superseded by now leaves the snapshot
+        // pointer to its successor.
+        let recalled = (!cancel.is_cancelled()).then_some(snapshot.id);
+        self.close_bracket(bracket, recalled).await;
 
         // Wait for all channels to complete
         for h in all_handles {
@@ -2248,17 +2619,7 @@ impl SnapshotEngine {
         self.finish_last_sent_palettes(epoch, cancel, next_palettes);
         if !cancelled {
             // Everything landed — nothing left for a successor to snap.
-            self.clear_recall_plan(epoch);
-        }
-
-        // Store undo state. A superseded recall stores nothing — its capture
-        // describes a state the desk never fully left, and the superseding
-        // recall records its own.
-        if !cancelled && !undo_map.is_empty() {
-            *self.undo.write().await = Some(UndoState {
-                previous_values: undo_map,
-                label: format!("Undo '{}'", snapshot.name),
-            });
+            self.automation_override.finish_plan(gen_id);
         }
 
         info!(
@@ -2273,30 +2634,51 @@ impl SnapshotEngine {
     }
 
     /// Forget the last recall's undo. After Open or New it would put the desk
-    /// back as it was before a cue of the previous show (audit M4).
+    /// back as it was before a cue of the previous show (audit M4). A cue that
+    /// is still fading goes on to its end, but a cue of the new show doesn't
+    /// complete it.
     pub async fn clear_undo(&self) {
         *self.undo.write().await = None;
+        self.automation_override.discard_plan();
     }
 
     /// Undo the last recall: cancel any active fades and send the pre-recall
     /// values back to the console. Consumes the undo state (can't undo an undo).
     pub async fn undo_recall(&self) -> Option<RecallResult> {
+        // Nothing would reach the desk, and the undo would be used up.
+        if self.tx.is_offline() {
+            return None;
+        }
+        // Nor may it end a running cue when there is nothing to undo.
+        if self.undo.read().await.is_none() {
+            return None;
+        }
         // Latest-wins, undo included: cancel any in-flight recall (its fades
         // die within a tick) and serialize behind the gate like a recall.
-        let (_epoch, cancel) = self.begin_recall_epoch();
-        let gate = self.recall_gate.clone().lock_owned().await;
+        let RecallClaim { cancel, gate, .. } = self.claim_recall();
+        let gate = gate.wait().await;
         if cancel.is_cancelled() {
             // A recall raced in after this undo — the operator's newest
             // intent wins; leave the undo state for a later attempt.
             return None;
         }
 
-        // Undo REVERTS — it must not complete a superseded recall's plan, so
-        // drop any pending snap-through values outright.
-        *self.superseded_plan.lock().unwrap() = None;
+        // Undo REVERTS — it must not complete the recall it undoes. But what
+        // that one was still sending for the cue before stays owed. Beginning
+        // a new generation ends the last steps of its fades.
+        let generation = self.automation_override.begin_recall();
+        let inherited = self.automation_override.undo_plan();
 
         // Consume undo state
-        let undo = self.undo.write().await.take()?;
+        let mut undo = self.undo.write().await.take()?;
+        for (addr, value) in inherited {
+            undo.previous_values.entry(addr).or_insert(value);
+        }
+        // A plan like a recall's, so that a GO cutting this short completes it.
+        let plan: Vec<_> = undo.previous_values.clone().into_iter().collect();
+        self.automation_override
+            .plan_recall(generation, undo.previous_snapshot, &plan);
+        self.wait_for_memory(&cancel).await;
 
         // Undo restores arbitrary pre-recall values, so the desk no longer
         // matches any palette we tracked — force palettes to re-send next recall.
@@ -2323,11 +2705,23 @@ impl SnapshotEngine {
                     // we hold no state lock across the loop — avoiding the same
                     // reader-starvation that froze the App→Console path.
                     let did_send = self.send_now(addr, value, &mut sent, &mut skipped).await;
+                    if did_send {
+                        self.automation_override.landed(addr, generation);
+                    }
                     if did_send && pace > 0 {
                         tokio::time::sleep(Duration::from_micros(pace)).await;
                     }
                 }
+                if !cancel.is_cancelled() {
+                    self.automation_override.finish_plan(generation);
+                }
 
+                // Tweaks made from here on belong to that snapshot again.
+                if let Some(cues) = &self.cue_manager {
+                    cues.write()
+                        .await
+                        .restore_last_recalled(undo.previous_snapshot);
+                }
                 RecallResult {
                     parameters_sent: sent,
                     parameters_skipped: skipped,
@@ -2386,7 +2780,10 @@ impl SnapshotEngine {
                 *skipped += 1;
                 false
             }
-            SendOutcome::NoEncoding | SendOutcome::NoPadSender | SendOutcome::NonFinite => {
+            SendOutcome::NoEncoding
+            | SendOutcome::NoPadSender
+            | SendOutcome::NonFinite
+            | SendOutcome::Offline => {
                 *skipped += 1;
                 false
             }
@@ -2557,6 +2954,43 @@ mod tests {
         let mut r4 = make();
         let _ = engine.palette_skip_and_next(&snap, &palettes, true, &mut r4);
         assert_eq!(r4.len(), owned.len(), "Recall full force-sends palettes");
+    }
+
+    /// The desk loading a memory of its own, or the app reading the desk
+    /// again after a break, may have replaced a palette sent earlier.
+    #[tokio::test]
+    async fn a_change_on_the_desk_forgets_the_palettes_sent() {
+        let (mut engine, _state) = setup_test().await;
+        // A mark is 1 ms ahead in the first millisecond of the process clock.
+        note_desk_changed(&AtomicU64::new(0));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let handle: ConsoleLoadSuppression = Arc::new(AtomicU64::new(0));
+        engine.set_console_load_suppression(handle.clone());
+        let channel = ChannelId::Input(5);
+        let palette = eq_palette(channel.clone());
+        let snap = snap_linking(&channel, palette.id);
+        let palettes = HashMap::from([(palette.id, palette)]);
+        let owned =
+            crate::model::snapshot::resolve_recall_values(&snap, &snap.scope, &palettes, true);
+        let done = CancellationToken::new();
+        let recall = || {
+            let mut resolved = owned.iter().map(|(a, v)| (a, *v)).collect();
+            let next = engine.palette_skip_and_next(&snap, &palettes, false, &mut resolved);
+            engine.finish_last_sent_palettes(0, &done, next);
+            resolved.len()
+        };
+
+        assert_eq!(recall(), owned.len());
+        assert!(recall() < owned.len(), "control: skipped as already there");
+        note_desk_changed(&handle);
+        assert!(!console_load_active(&handle), "holds nothing back");
+        assert_eq!(recall(), owned.len());
+        assert!(recall() < owned.len());
+        arm_console_load(&handle);
+        assert_eq!(recall(), owned.len());
+        note_desk_changed(&handle);
+        assert!(console_load_active(&handle), "keeps an open window open");
+        assert_eq!(recall(), owned.len());
     }
 
     #[tokio::test]
@@ -2822,7 +3256,7 @@ mod tests {
             d.suppress() // a predecessor recall's bracket is open
         };
 
-        let count = engine.auto_save_previous_snapshot(next_id).await;
+        let count = engine.auto_save_previous_snapshot(Some(next_id)).await;
 
         assert_eq!(count, 0, "must not merge while a recall bracket is open");
         assert!(
@@ -2862,7 +3296,7 @@ mod tests {
             .update(addr.clone(), ParameterValue::Float(-5.0));
         dirty.write().await.mark(&addr);
 
-        let count = engine.auto_save_previous_snapshot(next_id).await;
+        let count = engine.auto_save_previous_snapshot(Some(next_id)).await;
 
         assert_eq!(count, 1);
         assert_eq!(
@@ -2879,7 +3313,7 @@ mod tests {
         );
 
         // Second immediate call has nothing left to merge (no double-merge).
-        let count2 = engine.auto_save_previous_snapshot(next_id).await;
+        let count2 = engine.auto_save_previous_snapshot(Some(next_id)).await;
         assert_eq!(count2, 0);
     }
 
@@ -2904,7 +3338,7 @@ mod tests {
             .update(addr.clone(), ParameterValue::Float(-5.0));
         dirty.write().await.mark(&addr);
 
-        let count = engine.auto_save_previous_snapshot(next_id).await;
+        let count = engine.auto_save_previous_snapshot(Some(next_id)).await;
 
         assert_eq!(count, 0);
         assert!(
@@ -3029,6 +3463,7 @@ mod tests {
         crate::console::recall_cache::CachedResolution {
             snapshot_id: snapshot.id,
             scope_id: scope.id,
+            scope: scope.clone(),
             snapshot_modified_at: snapshot.modified_at,
             generation,
             all: vec![(addr.clone(), ParameterValue::Float(-7.0))],
@@ -4119,7 +4554,11 @@ mod tests {
 
         // Safed AFTER planning: a plan left behind holds Input 3's fader, then
         // it is safed, then the next recall picks the plan up.
-        engine.merge_superseded_plan(99, vec![(c_addr.clone(), ParameterValue::Float(-3.0))]);
+        engine.automation_override.plan_unsent(
+            None,
+            None,
+            &[(c_addr.clone(), ParameterValue::Float(-3.0))],
+        );
         shared.set(safe_of(std::slice::from_ref(&c_addr)));
         let r3 = engine
             .recall(&snap_b, &snap_b.scope, &no_palettes(), false)
@@ -4700,5 +5139,718 @@ mod tests {
         let start =
             effective_fade_start(&fresh.or_else(|| captured.clone()), &ParameterPath::Fader);
         assert_eq!(start, Some(ParameterValue::Float(FADER_INF_DB)));
+    }
+
+    // ── Overlapping recalls ─────────────────────────────────────────
+
+    /// Snapshot of fader values; `fade` puts a fader fade on some channels.
+    fn audit_snap(name: &str, vals: &[(u16, f32)], fade: &[(u16, f32)]) -> Snapshot {
+        let scopes = vals
+            .iter()
+            .map(|(ch, _)| {
+                let mut s = ChannelScope::from_sections(
+                    ChannelId::Input(*ch),
+                    HashSet::from([ParameterSection::FaderMutePan]),
+                );
+                if let Some((_, secs)) = fade.iter().find(|(c, _)| c == ch) {
+                    s.category_timings.insert(
+                        TimingCategory::Fader,
+                        crate::model::snapshot::CategoryTiming {
+                            pre_wait_secs: 0.0,
+                            fade_time_secs: *secs,
+                        },
+                    );
+                }
+                s
+            })
+            .collect();
+        let values = vals
+            .iter()
+            .map(|(ch, db)| (fader_addr(*ch), ParameterValue::Float(*db)))
+            .collect();
+        Snapshot::new(
+            name.into(),
+            ScopeTemplate::new(name.into(), scopes),
+            SnapshotData { values },
+            SnapshotKind::ApplyOnSave,
+        )
+    }
+
+    fn audit_go(
+        engine: &Arc<SnapshotEngine>,
+        snap: &Snapshot,
+    ) -> tokio::task::JoinHandle<RecallResult> {
+        let (engine, snap) = (engine.clone(), snap.clone());
+        let cue =
+            crate::model::snapshot::Cue::new(1.0, snap.name.clone()).with_snapshot_id(snap.id);
+        tokio::spawn(async move {
+            engine
+                .recall_cue(&cue, Some(&snap), &no_palettes(), false)
+                .await
+        })
+    }
+
+    async fn audit_level(state: &Arc<RwLock<ConsoleState>>, ch: u16) -> f32 {
+        match state.read().await.get(&fader_addr(ch)) {
+            Some(ParameterValue::Float(v)) => *v,
+            other => panic!("ch {ch}: {other:?}"),
+        }
+    }
+
+    async fn audit_seed(state: &Arc<RwLock<ConsoleState>>, vals: &[(u16, f32)]) {
+        for (ch, db) in vals {
+            state
+                .write()
+                .await
+                .update(fader_addr(*ch), ParameterValue::Float(*db));
+        }
+    }
+
+    #[tokio::test]
+    async fn snap_through_keeps_hands_on_moves() {
+        use crate::console::inbound::{InboundSource, apply_inbound_parameter};
+        let (mut engine, state) = setup_test().await;
+        let registry: AutomationOverride =
+            Arc::new(crate::console::automation_registry::AutomationRegistry::new());
+        engine.set_automation_override(registry.clone());
+        let engine = Arc::new(engine);
+        let mut daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+        daemon.automation_override = Some(registry);
+
+        audit_seed(&state, &[(1, -20.0), (23, 0.0), (24, 0.0), (30, 0.0)]).await;
+        // Ch 1 lands at once; 23 and 24 fade for 3 s.
+        let cue1 = audit_snap(
+            "One",
+            &[(1, -5.0), (23, -30.0), (24, -30.0)],
+            &[(23, 3.0), (24, 3.0)],
+        );
+        let cue2 = audit_snap("Two", &[(30, -7.0)], &[]);
+        let h1 = audit_go(&engine, &cue1);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(audit_level(&state, 1).await, -5.0, "control: ch 1 landed");
+
+        // The desk reports two operator moves: a landed fader, and one mid-fade.
+        for (ch, db) in [(1, -40.0), (23, -55.0)] {
+            apply_inbound_parameter(
+                &daemon,
+                &fader_addr(ch),
+                &ParameterValue::Float(db),
+                InboundSource::GpOsc,
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!h1.is_finished(), "control: cue 1 is still fading ch 24");
+        let before = (audit_level(&state, 1).await, audit_level(&state, 23).await);
+        assert_eq!(
+            before,
+            (-40.0, -55.0),
+            "control: the running recall respects both hands-on moves"
+        );
+
+        let r2 = audit_go(&engine, &cue2).await.unwrap();
+        assert!(h1.await.unwrap().cancelled);
+        assert_eq!(audit_level(&state, 30).await, -7.0, "control: cue 2 ran");
+        let after = (audit_level(&state, 1).await, audit_level(&state, 23).await);
+        assert_eq!(
+            after, before,
+            "cue 2 (ch 30 only) moved ch 1 / ch 23 off the operator's levels; {r2:?}"
+        );
+    }
+
+    /// `row` None: a trigger-only cue. Some: a console-row-only cue.
+    /// Returns (cue 1 result, ch 1 once cue 1 is over, ch 1 after cue 3).
+    async fn audit_recall_3_run(row: Option<i32>, with_cue2: bool) -> (RecallResult, f32, f32) {
+        use crate::model::cue_trigger::{CueTrigger, TriggerAction};
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0), (3, 0.0)]).await;
+        let h1 = audit_go(&engine, &audit_snap("One", &[(1, -30.0)], &[(1, 1.5)]));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!h1.is_finished());
+
+        if with_cue2 {
+            let mut cue2 = crate::model::snapshot::Cue::new(2.0, "Two".into());
+            cue2.console_snapshot = row;
+            if row.is_none() {
+                cue2.triggers.push(CueTrigger::new(TriggerAction::Osc {
+                    target_id: None,
+                    host: Some("127.0.0.1".into()),
+                    port: Some(1),
+                    path: "/go".into(),
+                    args: vec![],
+                }));
+            }
+            engine.recall_cue(&cue2, None, &no_palettes(), false).await;
+        }
+        let r1 = h1.await.unwrap();
+        let settled = audit_level(&state, 1).await;
+
+        // The operator mixes on by hand; the show is even switched.
+        audit_seed(&state, &[(1, -12.0)]).await;
+        engine.clear_undo().await;
+        audit_go(&engine, &audit_snap("Three", &[(3, -7.0)], &[]))
+            .await
+            .unwrap();
+        assert_eq!(audit_level(&state, 3).await, -7.0, "control: cue 3 ran");
+        (r1, settled, audit_level(&state, 1).await)
+    }
+
+    #[tokio::test]
+    async fn cue_without_snapshot_leaves_the_fade_and_no_stale_plan() {
+        let (r, settled, later) = audit_recall_3_run(None, false).await;
+        assert_eq!(
+            (r.cancelled, settled, later),
+            (false, -30.0, -12.0),
+            "control: without the snapshot-less cue nothing goes wrong"
+        );
+        let trigger_only = audit_recall_3_run(None, true).await;
+        let row_only = audit_recall_3_run(Some(4), true).await;
+        println!("trigger-only: {trigger_only:?}\nrow-only: {row_only:?}");
+        assert_eq!(
+            (trigger_only.2, row_only.2),
+            (-12.0, -12.0),
+            "cue 3 (ch 3 only) sent cue 1's old value to ch 1 (trigger-only, row-only)"
+        );
+        assert_eq!(
+            (trigger_only.0.cancelled, trigger_only.1),
+            (false, -30.0),
+            "a trigger-only cue must not stop the running fade"
+        );
+    }
+
+    /// Cue A (ch 1 instant) completes, then cue B (ch 2 fade, ch 3 instant) is
+    /// undone, either while it fades or once done. Returns ch 1, 2, 3.
+    async fn audit_recall_6_run(let_b_finish: bool) -> (f32, f32, f32) {
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0), (3, 0.0)]).await;
+        audit_go(&engine, &audit_snap("A", &[(1, -5.0)], &[]))
+            .await
+            .unwrap();
+        let mut b = audit_go(
+            &engine,
+            &audit_snap("B", &[(2, -30.0), (3, -9.0)], &[(2, 1.5)]),
+        );
+        if let_b_finish {
+            (&mut b).await.unwrap();
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!b.is_finished());
+            assert_eq!(audit_level(&state, 3).await, -9.0, "control: ch 3 landed");
+        }
+        println!("undo label: {:?}", engine.undo_label());
+        engine.undo_recall().await.expect("an undo is offered");
+        if !let_b_finish {
+            b.await.unwrap();
+        }
+        (
+            audit_level(&state, 1).await,
+            audit_level(&state, 2).await,
+            audit_level(&state, 3).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn undo_during_a_fade_undoes_the_running_cue() {
+        assert_eq!(
+            audit_recall_6_run(true).await,
+            (-5.0, 0.0, 0.0),
+            "control: undo after the fade reverts cue B only"
+        );
+
+        // First recall of a session: is undo on offer while it fades?
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(2, 0.0)]).await;
+        let h = audit_go(&engine, &audit_snap("First", &[(2, -30.0)], &[(2, 1.0)]));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let offered_mid_fade = engine.has_undo();
+        h.await.unwrap();
+        println!(
+            "first recall: has_undo mid-fade {offered_mid_fade}, after {}",
+            engine.has_undo()
+        );
+
+        assert_eq!(
+            audit_recall_6_run(false).await,
+            (-5.0, 0.0, 0.0),
+            "undo during cue B's fade must put B's channels back and leave cue A's \
+             (ch 1, ch 2, ch 3)"
+        );
+        assert!(offered_mid_fade, "undo is offered during the first fade");
+    }
+
+    /// Undoing a cue that cut another short leaves that other one played: it
+    /// goes where those faders were heading, not where they had got to.
+    #[tokio::test]
+    async fn undo_after_cutting_a_fade_short_returns_to_the_end_of_that_cue() {
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0), (3, 0.0)]).await;
+        let first = audit_go(
+            &engine,
+            &audit_snap("B", &[(1, -30.0), (2, -20.0)], &[(1, 5.0), (2, 5.0)]),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        audit_go(&engine, &audit_snap("C", &[(1, -9.0), (3, -7.0)], &[]))
+            .await
+            .unwrap();
+        assert!(first.await.unwrap().cancelled);
+        assert_eq!(audit_level(&state, 2).await, -20.0, "B is completed");
+        assert_eq!(engine.undo_label().as_deref(), Some("Undo 'C'"));
+
+        engine.undo_recall().await.unwrap();
+        let after = [
+            audit_level(&state, 1).await,
+            audit_level(&state, 2).await,
+            audit_level(&state, 3).await,
+        ];
+        assert_eq!(after, [-30.0, -20.0, 0.0]);
+    }
+
+    /// Disconnect ends a running fade.
+    #[tokio::test]
+    async fn a_fade_ends_with_the_connection() {
+        let (mut engine, state) = setup_test().await;
+        let connection = CancellationToken::new();
+        engine.set_connection_token(connection.clone());
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0)]).await;
+        let cue = audit_go(&engine, &audit_snap("One", &[(1, -60.0)], &[(1, 20.0)]));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        connection.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), cue)
+            .await
+            .expect("ends at once")
+            .unwrap();
+        assert!(result.cancelled);
+        assert!(audit_level(&state, 1).await > -10.0);
+    }
+
+    /// While a cue fades, a move the operator makes is saved with it, and a
+    /// ganged fader leaves its own fade together with the one that was moved.
+    #[tokio::test]
+    async fn moves_made_during_a_fade_count() {
+        use crate::console::inbound::{InboundSource, apply_inbound_parameter};
+        let (mut engine, state, dirty, cues, _auto) = setup_auto_save().await;
+        let registry = AutomationOverride::default();
+        engine.set_automation_override(registry.clone());
+        let engine = Arc::new(engine);
+        let mut daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+        daemon.automation_override = Some(registry);
+        daemon.dirty_tracker = dirty.clone();
+        daemon
+            .gang_manager
+            .write()
+            .await
+            .add_group(crate::model::gang::GangGroup::new(
+                "pair".into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([ParameterSection::FaderMutePan]),
+            ));
+
+        audit_seed(&state, &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0)]).await;
+        let one = audit_snap(
+            "One",
+            &[(1, -30.0), (2, -30.0), (3, -30.0), (4, -5.0)],
+            &[(1, 2.0), (2, 2.0), (3, 2.0)],
+        );
+        cues.write().await.add_snapshot(one.clone());
+        let first = audit_go(&engine, &one);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(cues.read().await.last_recalled(), Some(one.id));
+
+        for (ch, db) in [(4, -12.0), (1, -3.0)] {
+            apply_inbound_parameter(
+                &daemon,
+                &fader_addr(ch),
+                &ParameterValue::Float(db),
+                InboundSource::GpOsc,
+            )
+            .await;
+        }
+        let follower = audit_level(&state, 2).await;
+        assert!(!first.await.unwrap().cancelled);
+        assert_eq!(audit_level(&state, 3).await, -30.0, "control: the fade ran");
+        assert_eq!(audit_level(&state, 1).await, -3.0);
+        assert_eq!(audit_level(&state, 2).await, follower, "left its fade");
+
+        audit_go(&engine, &audit_snap("Two", &[(9, -7.0)], &[]))
+            .await
+            .unwrap();
+        let mgr = cues.read().await;
+        let saved = &mgr.snapshots[&one.id].data.values;
+        assert_eq!(saved[&fader_addr(4)], ParameterValue::Float(-12.0));
+        assert_eq!(saved[&fader_addr(1)], ParameterValue::Float(-3.0));
+    }
+
+    /// The path and value of everything the desk gets, in order.
+    async fn recorded_engine() -> (
+        Arc<SnapshotEngine>,
+        Arc<RwLock<ConsoleState>>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let desk = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client = OscClient::new(local, desk.local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let (sender, _rx) = client.into_parts();
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let engine = SnapshotEngine::new(state.clone(), sender, Arc::new(AtomicU64::new(0)));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l = log.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = desk.recv_from(&mut buf).await {
+                if let Ok((_, rosc::OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n]) {
+                    let args = crate::osc::client::format_osc_args(&m.args);
+                    l.lock().unwrap().push(format!("{} {args}", m.addr));
+                }
+            }
+        });
+        (Arc::new(engine), state, log)
+    }
+
+    /// GO, GO: the first cue is superseded before it starts. What it would
+    /// have done still happens, in playing order: its console memory, then its
+    /// own values over it, then the second cue.
+    #[tokio::test]
+    async fn a_cue_superseded_while_queued_is_completed_in_playing_order() {
+        for second_row in [None, Some(9)] {
+            let (engine, state, log) = recorded_engine().await;
+            audit_seed(&state, &[(1, 0.0), (2, 0.0), (3, 0.0)]).await;
+            // Before both, a cue still fading.
+            let fading = audit_go(&engine, &audit_snap("0", &[(3, -30.0)], &[(3, 5.0)]));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut tasks = Vec::new();
+            // Both claimed before either starts, and started in reverse.
+            for (row, ch) in [(Some(4), 1), (second_row, 2)] {
+                let snap = audit_snap("S", &[(ch, -5.0)], &[]);
+                let mut cue =
+                    crate::model::snapshot::Cue::new(1.0, "Q".into()).with_snapshot_id(snap.id);
+                cue.console_snapshot = row;
+                let claim = engine.claim_cue(&cue, Some(&snap));
+                tasks.push((claim, cue, snap));
+            }
+            log.lock().unwrap().clear();
+            let mut running = Vec::new();
+            for (claim, cue, snap) in tasks.into_iter().rev() {
+                let engine = engine.clone();
+                running.push(tokio::spawn(async move {
+                    engine
+                        .recall_cue_claimed(claim, &cue, Some(&snap), &no_palettes(), false)
+                        .await
+                }));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for t in running {
+                t.await.unwrap();
+            }
+            assert!(fading.await.unwrap().cancelled);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let fired = |row| {
+                let cmd = SystemCommand::SnapshotFire(row + CONSOLE_SNAPSHOT_WIRE_OFFSET);
+                let args = crate::osc::client::format_osc_args(&cmd.args());
+                format!("{} {args}", cmd.path())
+            };
+            let level = |ch, db: f32| format!("/channel/{ch}/fader {db:.3}");
+            let expected = match second_row {
+                None => [level(3, -30.0), fired(4), level(1, -5.0), level(2, -5.0)],
+                Some(row) => [level(3, -30.0), level(1, -5.0), fired(row), level(2, -5.0)],
+            };
+            assert_eq!(*log.lock().unwrap(), expected, "second row {second_row:?}");
+            assert_eq!(engine.undo_label().as_deref(), Some("Undo 'S'"));
+        }
+    }
+
+    /// Following the desk, it has loaded its memory by the time the cue is
+    /// recalled. What the cue before still owed must not go over that.
+    #[tokio::test]
+    async fn a_followed_cue_does_not_complete_the_one_before() {
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0)]).await;
+        let first = audit_go(&engine, &audit_snap("One", &[(1, -30.0)], &[(1, 5.0)]));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        audit_seed(&state, &[(1, 3.0)]).await;
+        let claim = engine.claim_followed_cue();
+        audit_seed(&state, &[(1, 3.0)]).await;
+        let two = audit_snap("Two", &[(2, -7.0)], &[]);
+        let cue = crate::model::snapshot::Cue::new(2.0, "Two".into()).with_snapshot_id(two.id);
+        engine
+            .recall_cue_claimed(Some(claim), &cue, Some(&two), &no_palettes(), false)
+            .await;
+        assert!(first.await.unwrap().cancelled);
+        assert_eq!(audit_level(&state, 2).await, -7.0);
+        assert_eq!(audit_level(&state, 1).await, 3.0);
+    }
+
+    /// A cue superseded before it starts may bring another palette to a slot.
+    /// The next cue must then send its own, though it was the last one sent.
+    #[tokio::test]
+    async fn a_superseded_cue_makes_the_next_send_its_palette_again() {
+        let (engine, _state, log) = recorded_engine().await;
+        let ch = ChannelId::Input(5);
+        let gain = |db| {
+            ChannelPalette::new(
+                format!("{db}"),
+                ChannelId::Input(5),
+                &[PaletteKind::Eq],
+                HashMap::from([(ParameterPath::EqBandGain(1), ParameterValue::Float(db))]),
+            )
+        };
+        let (p, q) = (gain(3.0), gain(-6.0));
+        let snaps = [&p, &q, &p].map(|palette| snap_linking(&ch, palette.id));
+        let palettes = HashMap::from([(p.id, p.clone()), (q.id, q)]);
+        let cue = crate::model::snapshot::Cue::new(1.0, "C".into());
+        engine
+            .recall_cue(&cue, Some(&snaps[0]), &palettes, false)
+            .await;
+        let claims = [1, 2].map(|i| (engine.claim_cue(&cue, Some(&snaps[i])), &snaps[i]));
+        for (claim, snap) in claims {
+            engine
+                .recall_cue_claimed(claim, &cue, Some(snap), &palettes, false)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let last = log.lock().unwrap().last().cloned().unwrap();
+        assert!(last.ends_with(" 3.000"), "{:?}", log.lock().unwrap());
+    }
+
+    /// A GO that cuts an undo short completes it.
+    #[tokio::test]
+    async fn an_undo_cut_short_is_completed() {
+        let (engine, state) = setup_test().await;
+        let engine = Arc::new(engine);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0)]).await;
+        let first = audit_snap("A", &[(1, -5.0), (2, -5.0), (3, -5.0)], &[]);
+        audit_go(&engine, &first).await.unwrap();
+        engine.pace_us.store(100_000, Ordering::Relaxed);
+        let undoing = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.undo_recall().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        audit_go(&engine, &audit_snap("B", &[(4, -7.0)], &[]))
+            .await
+            .unwrap();
+        assert!(undoing.await.unwrap().unwrap().cancelled);
+        for ch in 1..=3 {
+            assert_eq!(audit_level(&state, ch).await, 0.0, "ch {ch}");
+        }
+        assert_eq!(audit_level(&state, 4).await, -7.0);
+    }
+
+    /// Audit ganging-macros-7: an operator move on a ganged fader (and a
+    /// linked pan) through the real inbound chain, then a GO with auto-update
+    /// on. The outgoing snapshot must get what the desk was at, the followers
+    /// included.
+    #[tokio::test]
+    async fn auto_update_saves_the_channels_a_gang_moved() {
+        use crate::console::inbound::{InboundSource, apply_inbound_parameter};
+        use crate::console::pan_link_engine::PanLinkEngine;
+        use crate::model::gang::GangGroup;
+
+        let (engine, state, dirty, cue_mgr, _auto) = setup_auto_save().await;
+        let mut daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+        daemon.dirty_tracker = dirty.clone();
+        daemon.gang_manager.write().await.add_group(GangGroup::new(
+            "pair".into(),
+            vec![ChannelId::Input(1), ChannelId::Input(2)],
+            HashSet::from([ParameterSection::FaderMutePan]),
+        ));
+        let mut bindings = crate::model::pan_link::PanLinkBindings::default();
+        bindings.set_active(3, 1, true);
+        let sender = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        )
+        .await
+        .unwrap()
+        .into_parts()
+        .0;
+        daemon.pan_link_engine = Arc::new(RwLock::new(PanLinkEngine::new(
+            state.clone(),
+            sender,
+            Arc::new(RwLock::new(bindings)),
+            dirty.clone(),
+            daemon.gang_manager.clone(),
+        )));
+
+        let (f1, f2) = (fader_addr(1), fader_addr(2));
+        let pan = input_addr(3, ParameterPath::Pan);
+        let send_pan = input_addr(3, ParameterPath::SendPan(1));
+        let mut data = SnapshotData::new();
+        for (addr, v) in [(&f1, -10.0), (&f2, -10.0), (&pan, 0.0), (&send_pan, 0.0)] {
+            data.values.insert(addr.clone(), ParameterValue::Float(v));
+            state
+                .write()
+                .await
+                .update(addr.clone(), ParameterValue::Float(v));
+        }
+        let scope = ScopeTemplate::new(
+            "all".into(),
+            [1, 2, 3]
+                .map(|n| {
+                    ChannelScope::from_sections(
+                        ChannelId::Input(n),
+                        HashSet::from([ParameterSection::FaderMutePan, ParameterSection::Sends]),
+                    )
+                })
+                .to_vec(),
+        );
+        let scene1 = Snapshot::new("1".into(), scope, data, SnapshotKind::ApplyOnSave);
+        let (scene2, _) = scoped_snap("2");
+        let scene1_id = scene1.id;
+        {
+            let mut mgr = cue_mgr.write().await;
+            mgr.add_snapshot(scene1);
+            mgr.add_snapshot(scene2.clone());
+            mgr.set_last_recalled(scene1_id);
+        }
+
+        for (addr, v) in [(&f1, -4.0), (&pan, 0.5)] {
+            apply_inbound_parameter(
+                &daemon,
+                addr,
+                &ParameterValue::Float(v),
+                InboundSource::GpOsc,
+            )
+            .await;
+        }
+        // Control: the followers did move, on the desk and in the mirror.
+        let live = |a: ParameterAddress| {
+            let state = state.clone();
+            async move { state.read().await.get(&a).cloned() }
+        };
+        assert_eq!(live(f2.clone()).await, Some(ParameterValue::Float(-4.0)));
+        assert_eq!(
+            live(send_pan.clone()).await,
+            Some(ParameterValue::Float(0.5))
+        );
+
+        engine
+            .recall(&scene2, &scene2.scope, &no_palettes(), false)
+            .await;
+
+        let mgr = cue_mgr.read().await;
+        let saved = |a: &ParameterAddress| mgr.snapshots[&scene1_id].data.values[a].clone();
+        // Control: auto-update ran and saved what the operator touched.
+        assert_eq!(saved(&f1), ParameterValue::Float(-4.0), "control");
+        assert_eq!(saved(&pan), ParameterValue::Float(0.5), "control");
+        assert_eq!(
+            (saved(&f2), saved(&send_pan)),
+            (ParameterValue::Float(-4.0), ParameterValue::Float(0.5)),
+            "scene 1 as saved: (In2 fader, ganged to In1; In3 aux 1 send pan, linked to its pan)"
+        );
+    }
+
+    /// A palette put on a channel by a macro leaves out what is safed, and the
+    /// next cue doesn't take its own palette for still being there.
+    #[tokio::test]
+    async fn an_applied_palette_heeds_the_safe_and_is_replaced_by_the_next_cue() {
+        let (engine, _state, log) = recorded_engine().await;
+        let ch = ChannelId::Input(5);
+        let eq = |name: &str, db| {
+            let values = [1, 2].map(|b| (ParameterPath::EqBandGain(b), ParameterValue::Float(db)));
+            ChannelPalette::new(name.into(), ch.clone(), &[PaletteKind::Eq], values.into())
+        };
+        let (cue_eq, macro_eq) = (eq("Cue", 3.0), eq("Macro", -6.0));
+        let snap = snap_linking(&ch, cue_eq.id);
+        let palettes = HashMap::from([(cue_eq.id, cue_eq)]);
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let shared = SharedParameterSafe::default();
+        engine.set_parameter_safe(shared.clone());
+        engine.recall(&snap, &snap.scope, &palettes, false).await;
+
+        let mut safe = ParameterSafe {
+            enabled: true,
+            ..Default::default()
+        };
+        safe.channel_paths
+            .insert(ch.clone(), HashSet::from([ParameterPath::EqBandGain(2)]));
+        shared.set(safe);
+        assert_eq!(
+            engine
+                .apply_palette_claimed(engine.claim_palette(), &macro_eq, &ch)
+                .await,
+            (1, 1)
+        );
+        shared.set(ParameterSafe::default());
+
+        // Let the packets sent so far be logged.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        log.lock().unwrap().clear();
+        engine.recall(&snap, &snap.scope, &palettes, false).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(log.lock().unwrap().len(), 2, "the cue's palette is back");
+    }
+
+    /// A macro puts a palette on a channel whose own is linked by the cue still
+    /// fading: the next cue linking that one sends it again, and the tweaks
+    /// waiting to be absorbed into it don't pick up the macro's values.
+    #[tokio::test]
+    async fn a_palette_applied_during_a_fade_stays_apart_from_the_cues() {
+        let (engine, state, log) = recorded_engine().await;
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+        engine.set_dirty_tracker(dirty.clone());
+        let engine = Arc::new(engine);
+        let ch = ChannelId::Input(5);
+        let gain = ParameterPath::EqBandGain(1);
+        let eq = |name: &str, db| {
+            let values = HashMap::from([(gain.clone(), ParameterValue::Float(db))]);
+            ChannelPalette::new(name.into(), ch.clone(), &[PaletteKind::Eq], values)
+        };
+        let (cue_eq, macro_eq) = (eq("Cue", 3.0), eq("Macro", -6.0));
+        let palettes = HashMap::from([(cue_eq.id, cue_eq.clone())]);
+        audit_seed(&state, &[(1, 0.0), (2, 0.0)]).await;
+        let link = |mut snap: Snapshot| {
+            snap.palette_refs
+                .insert((ch.clone(), PaletteKind::Eq), cue_eq.id);
+            snap
+        };
+        let one = link(audit_snap("One", &[(1, -30.0)], &[(1, 0.8)]));
+        let two = link(audit_snap("Two", &[(2, -7.0)], &[]));
+        let go = |snap: Snapshot| {
+            let (engine, palettes) = (engine.clone(), palettes.clone());
+            tokio::spawn(async move {
+                let cue =
+                    crate::model::snapshot::Cue::new(1.0, "C".into()).with_snapshot_id(snap.id);
+                engine.recall_cue(&cue, Some(&snap), &palettes, false).await
+            })
+        };
+        let fading = go(one);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        dirty.write().await.mark(&ParameterAddress {
+            channel: ch.clone(),
+            parameter: gain.clone(),
+        });
+        assert_eq!(
+            engine
+                .apply_palette_claimed(engine.claim_palette(), &macro_eq, &ch)
+                .await,
+            (1, 0)
+        );
+        assert!(!dirty.read().await.is_dirty(&ch, &gain));
+        assert!(!dirty.read().await.is_suppressed());
+        assert!(!fading.await.unwrap().cancelled, "the cue went on");
+
+        go(two).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("/channel/5/eq/"))
+            .map(|m| m.rsplit(' ').next().unwrap().to_string())
+            .collect();
+        assert_eq!(sent, ["3.000", "-6.000", "3.000"]);
     }
 }

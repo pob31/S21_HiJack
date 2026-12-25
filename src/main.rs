@@ -8,9 +8,10 @@
 // On Windows, a Rust binary defaults to the "console" subsystem, so launching
 // the GUI also pops a terminal window. Mark RELEASE builds as the "windows"
 // (GUI) subsystem so no console appears — logs already go to a rotating file
-// (see `logging`), not the console, so nothing is lost. Debug builds keep the
-// console so `cargo run` still shows stdout/tracing during development. No-op on
-// macOS / Linux, which have no such subsystem concept.
+// (see `logging`), not the console, so nothing is lost; the command-line modes
+// get one from `win_console`. Debug builds keep the console so `cargo run`
+// still shows stdout/tracing during development. No-op on macOS / Linux, which
+// have no such subsystem concept.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod console;
@@ -23,12 +24,14 @@ mod session;
 mod ui;
 mod version;
 mod web;
+#[cfg(windows)]
+mod win_console;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -37,6 +40,7 @@ use console::cue_manager::CueManager;
 use console::gang_engine::GangEngine;
 use console::gang_manager::GangManager;
 use console::ipad_connection;
+use console::macro_actions::{CueingTarget, HeadlessActions};
 use console::macro_engine::MacroEngine;
 use console::macro_manager::MacroManager;
 use console::monitor_engine::MonitorEngine;
@@ -118,13 +122,12 @@ struct Args {
     monitor_port: u16,
 
     /// Repeatable: source-IP CIDR allowed to talk to the monitor server
-    /// (e.g. `192.168.10.0/24`). Empty = accept all (current behavior).
-    /// See audit C2 for the closed-LAN deployment rationale.
+    /// (e.g. `192.168.10.0/24`). Empty = accept all.
     #[arg(long = "monitor-allow-cidr")]
     monitor_allow_cidrs: Vec<String>,
 
     /// Repeatable: source-IP CIDR allowed to talk to the trigger listener.
-    /// Empty = accept all. See audit H5.
+    /// Empty = accept all.
     #[arg(long = "trigger-allow-cidr")]
     trigger_allow_cidrs: Vec<String>,
 
@@ -139,12 +142,12 @@ struct Args {
     web_allow_cidrs: Vec<String>,
 
     /// Go.dot's IP, when the show's cueing system is Go.dot. Overrides the
-    /// one saved in the show (headless only).
+    /// one saved in the show.
     #[arg(long)]
     godot_ip: Option<String>,
 
     /// Go.dot's OSC port, when the show's cueing system is Go.dot.
-    /// Overrides the one saved in the show (headless only).
+    /// Overrides the one saved in the show.
     #[arg(long)]
     godot_port: Option<u16>,
 
@@ -171,10 +174,42 @@ impl Args {
     fn effective_ipad_receive_port(&self) -> u16 {
         self.ipad_receive_port.unwrap_or(self.ipad_port)
     }
+
+    /// Whether this run talks to the terminal rather than opening the window.
+    fn uses_console(&self) -> bool {
+        self.headless
+            || self.dump_help_template
+            || self.dump_session.is_some()
+            || self.session_report.is_some()
+    }
+
+    /// The source allowlists for the GUI. Headless reads the flags itself.
+    fn cli_allowlists(&self) -> ui::setup_tab::CliAllowlists {
+        ui::setup_tab::CliAllowlists {
+            monitor: self.monitor_allow_cidrs.clone(),
+            trigger: self.trigger_allow_cidrs.clone(),
+            web: self.web_allow_cidrs.clone(),
+        }
+    }
+}
+
+/// Print a command-line error, `--help` or `--version`, and exit.
+fn exit_with(e: clap::Error) -> ! {
+    #[cfg(windows)]
+    win_console::attach(false);
+    e.exit()
 }
 
 fn main() {
-    let args = Args::parse();
+    let matches = Args::command()
+        .try_get_matches()
+        .unwrap_or_else(|e| exit_with(e));
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| exit_with(e));
+    #[cfg(windows)]
+    if args.uses_console() {
+        win_console::attach(args.headless);
+    }
+    let cli_overrides = cli_overrides(&args, &matches);
 
     // Translator helper: print the English help-bubble template as JSON and
     // exit before any logging, so stdout carries only the template — redirect
@@ -224,7 +259,7 @@ fn main() {
     // panic hook. The returned guard flushes the async file writer on exit, so
     // it must stay alive for the whole program — hold it across both the
     // headless and UI branches below.
-    let _log_guard = logging::init();
+    let _log_flush = logging::init();
     info!(
         "S21 HiJack v{} on {}/{} — logs at {}",
         env!("CARGO_PKG_VERSION"),
@@ -255,7 +290,31 @@ fn main() {
         let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         runtime.block_on(run_headless(args));
     } else {
-        run_ui(args);
+        run_ui(args, cli_overrides);
+    }
+}
+
+/// The connection flags typed on the command line, as opposed to their
+/// defaults: in the GUI they win over the settings of the show given with them.
+fn cli_overrides(args: &Args, matches: &clap::ArgMatches) -> ui::setup_tab::CliOverrides {
+    let given = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    // `--ipad-port 0` means "not set".
+    let ipad_port = (given("ipad_port") && args.ipad_port > 0).then_some(args.ipad_port);
+    ui::setup_tab::CliOverrides {
+        console_ip: given("console_ip").then(|| args.console_ip.clone()),
+        console_port: given("console_port").then_some(args.console_port),
+        local_port: given("local_port").then_some(args.local_port),
+        trigger_port: given("trigger_port").then_some(args.trigger_port),
+        operating_mode: given("mode")
+            .then(|| OperatingMode::from_cli(&args.mode))
+            .flatten(),
+        ipad_ip: args.ipad_ip.clone(),
+        ipad_send_port: args.ipad_send_port.or(ipad_port),
+        ipad_receive_port: args.ipad_receive_port.or(ipad_port),
+        monitor_port: given("monitor_port").then_some(args.monitor_port),
+        web_port: given("web_port").then_some(args.web_port),
+        godot_ip: args.godot_ip.clone(),
+        godot_port: args.godot_port,
     }
 }
 
@@ -292,7 +351,7 @@ async fn load_headless_show(
         }
         Err(e) => {
             error!(path = %path.display(), "Failed to load show file: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     }
 }
@@ -303,7 +362,7 @@ async fn load_headless_show(
 fn ip_arg(what: &str, ip: &str) -> IpAddr {
     ip.trim().parse().unwrap_or_else(|e| {
         error!("Invalid {what} {ip:?}: {e}");
-        std::process::exit(1);
+        logging::exit(1);
     })
 }
 
@@ -314,7 +373,7 @@ fn ip_arg(what: &str, ip: &str) -> IpAddr {
 fn allowlist_arg(flag: &str, raw: &[String]) -> Vec<model::cidr::Ipv4Cidr> {
     persistence::show_file::parse_cidr_allowlist(raw).unwrap_or_else(|e| {
         error!("Invalid {flag}: {e}");
-        std::process::exit(1);
+        logging::exit(1);
     })
 }
 
@@ -343,46 +402,95 @@ fn headless_godot_target(
     ))
 }
 
-/// Headless, Go.dot show: send the macros' cue steps to Go.dot (translated
-/// as the UI does, see `godot_cue_builder::macro_step_messages`) and drop
-/// every other app-action event, which headless has no UI to carry out.
-/// Pause and Resume, which Go.dot has no verb for, are logged.
-fn spawn_headless_godot_macro_steps(
-    events: std::sync::mpsc::Receiver<ui::UiEvent>,
-    (godot_ip, godot_port): (String, u16),
-) {
-    let runtime = tokio::runtime::Handle::current();
-    std::thread::spawn(move || {
-        while let Ok(event) = events.recv() {
-            let ui::UiEvent::MacroQLabSend {
-                addr,
-                string_arg,
-                label,
-            } = event
-            else {
-                continue;
-            };
-            let label = label.replacen("QLab", "Go.dot", 1);
-            match osc::godot_cue_builder::macro_step_messages(&addr, string_arg.as_deref()) {
-                Ok(msgs) => {
-                    let godot_ip = godot_ip.clone();
-                    runtime.spawn(async move {
-                        let sent = match osc::godot_client::GoDotClient::new(&godot_ip, godot_port)
-                            .await
-                        {
-                            Ok(client) => client.send_all(&msgs).await,
-                            Err(e) => Err(e),
-                        };
-                        match sent {
-                            Ok(()) => info!("Macro step {label} sent to Go.dot"),
-                            Err(e) => warn!("Macro step {label} failed: {e}"),
-                        }
-                    });
-                }
-                Err(sentence) => warn!("Macro step {label}: {sentence}"),
-            }
-        }
-    });
+/// Where the macros' cue steps go: Go.dot, or the QLab address saved in the
+/// show (this computer when there is none, as in the UI).
+fn headless_cueing_target(
+    args: &Args,
+    show: Option<&persistence::show_file::ShowFile>,
+) -> CueingTarget {
+    if let Some((ip, port)) = headless_godot_target(args, show) {
+        return CueingTarget::GoDot { ip, port };
+    }
+    let connection = show.map(|s| s.connection.clone()).unwrap_or_default();
+    let ip = match connection.qlab_ip.trim() {
+        "" => "127.0.0.1".to_string(),
+        ip => ip.to_string(),
+    };
+    CueingTarget::QLab {
+        ip,
+        port: connection.qlab_port,
+    }
+}
+
+/// Why this show can't run headless at all, if it can't: SD and Quantum desks
+/// have no GP OSC, the only console link headless opens by itself. It used to
+/// say "Connected successfully" and send nothing.
+fn headless_refusal(show: &persistence::show_file::ShowFile) -> Option<String> {
+    let has_gp = show
+        .console_config
+        .profile()
+        .has_surface(model::family::ConsoleSurface::SSeriesGp);
+    (!has_gp).then(|| {
+        format!(
+            "This show is for a console of the {} family. Headless mode only connects to an \
+             S21 or S31: run the app with its window for this console.",
+            show.console_config.family.label()
+        )
+    })
+}
+
+/// What the show uses that headless mode doesn't do, one sentence each. Keep
+/// the list in the README's headless section in step.
+fn headless_limits(show: &persistence::show_file::ShowFile) -> Vec<&'static str> {
+    use model::cue_trigger::TriggerAction;
+    use model::macro_def::MacroStepKind;
+
+    let direction = show.connection.effective_sync_direction();
+    let midi = show
+        .cue_list
+        .cues
+        .iter()
+        .flat_map(|c| &c.triggers)
+        .any(|t| t.enabled && matches!(t.action, TriggerAction::Midi { .. }));
+    let connects = show
+        .macros
+        .iter()
+        .flat_map(|m| &m.steps)
+        .any(|s| matches!(s.kind, MacroStepKind::Connect | MacroStepKind::Disconnect));
+    let palettes = show.snapshots.iter().any(|s| !s.palette_refs.is_empty());
+
+    [
+        (
+            direction.follows_console(),
+            "The show follows the console's snapshots (Console → App). Headless mode does not: \
+             a snapshot loaded on the desk recalls nothing here, and cues load none on the desk.",
+        ),
+        (
+            midi,
+            "The show has cues with MIDI triggers. Headless mode has no MIDI port, so they are \
+             not sent.",
+        ),
+        (
+            connects,
+            "The show has macros with Connect or Disconnect steps. Headless mode skips them.",
+        ),
+        (
+            palettes,
+            "The show has snapshots linked to palettes. Headless mode recalls the stored \
+             palettes, but changes made on the desk are not taken into them.",
+        ),
+        (
+            show.stream_deck.enabled,
+            "The show uses a Stream Deck. Headless mode does not run it.",
+        ),
+        (
+            show.sidecar.enabled,
+            "The show uses the fader sidecar. Headless mode does not run it.",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(used, sentence)| used.then_some(sentence))
+    .collect()
 }
 
 /// Go.dot's address and the app's ports for the declare, when the loaded
@@ -422,6 +530,15 @@ async fn run_headless(args: Args) {
     // Load the show before anything connects, so every manager starts
     // populated and the console config is right from the first message.
     let show = load_headless_show(args.show_file.as_deref()).await;
+    if let Some(show) = &show {
+        if let Some(refusal) = headless_refusal(show) {
+            error!("{refusal}");
+            logging::exit(1);
+        }
+        for limit in headless_limits(show) {
+            warn!("{limit}");
+        }
+    }
 
     // Set up macro, monitor, and gang systems
     let mut macros = MacroManager::new();
@@ -460,7 +577,7 @@ async fn run_headless(args: Args) {
         Ok(c) => c,
         Err(e) => {
             error!("Failed to create OSC client: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     };
     let (sender, rx) = client.into_parts();
@@ -478,7 +595,7 @@ async fn run_headless(args: Args) {
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let offline_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let last_received = Arc::new(tokio::sync::RwLock::new(None));
+    let last_received = Arc::default();
     let recall_progress = Arc::new(model::recall_progress::RecallProgress::new());
     let console_load_suppression: console::snapshot_engine::ConsoleLoadSuppression =
         Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -552,6 +669,7 @@ async fn run_headless(args: Args) {
     snapshot_engine.set_recall_progress(recall_progress.clone());
     snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
     snapshot_engine.set_automation_override(automation_override.clone());
+    snapshot_engine.set_connection_token(cancel_token.clone());
     snapshot_engine.set_sent_log(sent_log.clone());
     snapshot_engine.set_profile(profile.clone());
     // The recall behaviour the show was saved with, as the UI applies it.
@@ -601,31 +719,23 @@ async fn run_headless(args: Args) {
     );
     trigger_dispatcher.set_godot_target(headless_godot_target(&args, show.as_ref()));
     snapshot_engine.set_trigger_dispatcher(trigger_dispatcher.clone());
-    // Headless path: no UI thread to consume macro app-action
-    // events (Go / Prev / Connect / Disconnect / RecallSnapshot /
-    // RecallPalette). Use a dummy channel whose receiver is dropped
-    // immediately — those step kinds become silent no-ops in
-    // headless mode. Parameter writes work normally.
-    //
-    // One exception: in a Go.dot show the macro cue steps (QLab GO, GO cue,
-    // Stop, Panic) go to Go.dot, so a thread drains the channel for those and
-    // drops the rest as before. In a QLab show they stay no-ops.
-    let (headless_macro_tx, headless_macro_rx) = std::sync::mpsc::channel::<ui::UiEvent>();
-    match headless_godot_target(&args, show.as_ref()) {
-        Some(target) => spawn_headless_godot_macro_steps(headless_macro_rx, target),
-        None => drop(headless_macro_rx),
-    }
+    // The macros' app steps (GO, Recall Snapshot, QLab GO, …). With no UI
+    // thread to carry them out, `HeadlessActions` does, started below.
+    let (macro_action_tx, macro_action_rx) = std::sync::mpsc::channel::<ui::UiEvent>();
     let mut macro_engine = MacroEngine::new(
         manager.state(),
         manager.sender(),
         macro_manager.clone(),
-        headless_macro_tx,
+        macro_action_tx,
         send_pace_us.clone(),
     );
     macro_engine.set_dirty_tracker(dirty_tracker.clone());
     macro_engine.set_recall_progress(recall_progress.clone());
     macro_engine.set_sent_log(sent_log.clone());
+    macro_engine.set_automation_override(automation_override.clone());
+    macro_engine.set_slots_taken(snapshot_engine.slots_taken());
     macro_engine.set_profile(profile.clone());
+    macro_engine.set_fixed_connection();
     // Wrapped in `Arc` after the iPad sender is wired in below (see the
     // `ipad_sender_for_monitor` block), so iPad-only macro steps can fall
     // back to the iPad protocol on playback like the gang/snapshot engines.
@@ -635,6 +745,12 @@ async fn run_headless(args: Args) {
     let recv_port = args.effective_ipad_receive_port();
     let mut ipad_sender_for_monitor = None;
 
+    if mode.uses_ipad_protocol() && send_port == 0 {
+        error!(
+            "{mode}: no console iPad port given (--ipad-send-port), so the iPad protocol is not \
+             started: parameters that only it can set (gain, phantom, graphic EQ, …) are skipped"
+        );
+    }
     if mode.uses_ipad_protocol() && send_port > 0 {
         let console_ipad_addr = SocketAddr::new(console_addr.ip(), send_port);
 
@@ -648,15 +764,12 @@ async fn run_headless(args: Args) {
                     daemon.clone(),
                     cancel_token.clone(),
                     None,
-                    None, // headless: no OSC Log
+                    None,             // headless: no OSC Log
+                    Box::new(|_| {}), // the log has it
                 )
                 .await
                 {
-                    Ok((ipad_sender, result)) => {
-                        info!(
-                            name = %result.config.console_name,
-                            "Mode 2: iPad protocol connected"
-                        );
+                    Ok(ipad_sender) => {
                         ipad_sender_for_monitor = Some(ipad_sender.clone());
                         snapshot_engine.set_ipad_sender(Some(ipad_sender));
                     }
@@ -748,8 +861,9 @@ async fn run_headless(args: Args) {
     let run_monitor_engine = args.monitor_port > 0 || args.web_port > 0;
     let (monitor_cmd_tx, monitor_cmd_rx) =
         tokio::sync::mpsc::channel::<osc::monitor_server::MonitorCommand>(256);
-    let (monitor_events_tx, _) =
-        tokio::sync::broadcast::channel::<console::monitor_event::MonitorStateEvent>(1024);
+    let (monitor_events_tx, _) = tokio::sync::broadcast::channel::<
+        console::monitor_event::MonitorStateEvent,
+    >(crate::console::monitor_event::EVENT_QUEUE);
 
     // Native UDP monitor server (if enabled): reply socket + UDP fan-out task.
     if args.monitor_port > 0 {
@@ -855,7 +969,7 @@ async fn run_headless(args: Args) {
         Ok(rx) => rx,
         Err(e) => {
             error!("Failed to start trigger listener: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     };
 
@@ -884,7 +998,13 @@ async fn run_headless(args: Args) {
     let trigger_palette_mgr = palette_manager.clone();
     let trigger_macro_eng = macro_engine.clone();
     let trigger_engine = Arc::new(snapshot_engine);
-    let reply_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
+    HeadlessActions {
+        cue_manager: cue_manager.clone(),
+        palette_manager: palette_manager.clone(),
+        snapshot_engine: trigger_engine.clone(),
+        cueing: headless_cueing_target(&args, show.as_ref()),
+    }
+    .spawn(macro_action_rx);
 
     tokio::spawn(async move {
         while let Some(event) = trigger_rx.recv().await {
@@ -895,7 +1015,6 @@ async fn run_headless(args: Args) {
                 &trigger_macro_mgr,
                 &trigger_macro_eng,
                 &trigger_engine,
-                reply_socket.as_ref(),
             )
             .await;
         }
@@ -948,7 +1067,7 @@ async fn run_headless(args: Args) {
 }
 
 /// Run with the egui UI.
-fn run_ui(args: Args) {
+fn run_ui(args: Args, cli_overrides: ui::setup_tab::CliOverrides) {
     let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
 
     let mode = OperatingMode::from_cli(&args.mode).unwrap_or_default();
@@ -967,6 +1086,8 @@ fn run_ui(args: Args) {
         prefs,
         runtime.handle().clone(),
         args.show_file.clone(),
+        cli_overrides,
+        args.cli_allowlists(),
     );
 
     // Load the app icon. Embedded at compile time so the binary is
@@ -1059,6 +1180,80 @@ mod tests {
         show
     }
 
+    /// Audit x-gaps-3: a flag typed on the command line wins over the show
+    /// given with it; a flag left at its default doesn't.
+    #[test]
+    fn flags_typed_with_a_show_win_over_it() {
+        let overrides = |argv: &[&str]| {
+            let matches = Args::command().get_matches_from(argv);
+            cli_overrides(&Args::from_arg_matches(&matches).unwrap(), &matches)
+        };
+        let show = || {
+            let mut conn = go_dot_show().connection;
+            conn.console_ip = "10.0.0.5".into();
+            conn.console_gp_port = 8024;
+            conn.monitor_port = 8026;
+            conn
+        };
+
+        let mut conn = show();
+        assert!(
+            overrides(&["s21_hijack", "gig"])
+                .apply(&mut conn)
+                .is_empty()
+        );
+        assert_eq!(conn.console_ip, "10.0.0.5");
+
+        let argv = [
+            "s21_hijack",
+            "--console-ip",
+            "192.168.1.10",
+            "--mode",
+            "mode2",
+            "--monitor-port",
+            "0",
+            "--ipad-port",
+            "8030",
+            "--web-port",
+            "8090",
+            "--godot-ip",
+            "10.0.0.9",
+            "--godot-port",
+            "9011",
+            // Typed, though it is the default.
+            "--trigger-port",
+            "53001",
+            "gig",
+        ];
+        let mut conn = show();
+        conn.trigger_port = 53005;
+        let names = overrides(&argv).apply(&mut conn);
+        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(conn.console_ip, "192.168.1.10");
+        assert_eq!(conn.operating_mode, OperatingMode::Mode2);
+        assert_eq!((conn.monitor_port, conn.trigger_port), (0, 53001));
+        assert_eq!((conn.ipad_send_port, conn.ipad_receive_port), (8030, 8030));
+        assert_eq!(conn.web_port, 8090);
+        assert_eq!(
+            (conn.godot_ip.as_str(), conn.godot_port),
+            ("10.0.0.9", 9011)
+        );
+        assert_eq!(conn.console_gp_port, 8024, "not on the command line");
+    }
+
+    /// Audit x-gaps-8: on Windows only these get the terminal's console. The
+    /// GUI must not: a Ctrl+C typed there would end the show.
+    #[test]
+    fn only_the_command_line_modes_use_the_console() {
+        let uses = |argv: &[&str]| Args::parse_from(argv).uses_console();
+        assert!(!uses(&["s21_hijack"]));
+        assert!(!uses(&["s21_hijack", "--mode", "mode2", "gig.s21show"]));
+        assert!(uses(&["s21_hijack", "--headless"]));
+        assert!(uses(&["s21_hijack", "--dump-session", "a.session"]));
+        assert!(uses(&["s21_hijack", "--session-report", "a.session"]));
+        assert!(uses(&["s21_hijack", "--dump-help-template"]));
+    }
+
     /// Headless declares only for a Go.dot show, with the show's address
     /// unless the command line says otherwise, and the web port as the query
     /// port only when the web server is up.
@@ -1098,5 +1293,97 @@ mod tests {
         let qlab = ShowFile::new(model::config::ConsoleConfig::default());
         assert!(headless_godot_link(&args, Some(&qlab), true).is_none());
         assert!(headless_godot_link(&args, None, true).is_none());
+    }
+
+    /// Cue steps in macros go to the show's cueing system, at the address
+    /// saved in the show.
+    #[test]
+    fn headless_cue_steps_go_to_the_shows_cueing_system() {
+        let args = Args::parse_from(["s21_hijack", "--headless"]);
+        let mut show = ShowFile::new(model::config::ConsoleConfig::default());
+        let qlab = |ip: &str, port| CueingTarget::QLab {
+            ip: ip.into(),
+            port,
+        };
+        assert_eq!(
+            headless_cueing_target(&args, Some(&show)),
+            qlab("127.0.0.1", 53000)
+        );
+        show.connection.qlab_ip = "10.0.0.2".into();
+        show.connection.qlab_port = 53010;
+        assert_eq!(
+            headless_cueing_target(&args, Some(&show)),
+            qlab("10.0.0.2", 53010)
+        );
+        assert_eq!(
+            headless_cueing_target(&args, Some(&go_dot_show())),
+            CueingTarget::GoDot {
+                ip: "10.0.0.7".into(),
+                port: 9010
+            }
+        );
+    }
+
+    /// Headless opens no Pad link, so an SD or Quantum show is refused.
+    #[test]
+    fn headless_refuses_a_show_for_a_pad_only_console() {
+        use model::family::ConsoleFamily;
+        for family in ConsoleFamily::ALL {
+            let mut show = ShowFile::new(model::config::ConsoleConfig::default());
+            show.console_config.family = family;
+            assert_eq!(
+                headless_refusal(&show).is_some(),
+                family != ConsoleFamily::SSeries,
+                "{family:?}"
+            );
+        }
+    }
+
+    /// Each thing the show uses that headless leaves out is warned about.
+    #[test]
+    fn headless_names_what_it_leaves_out() {
+        use model::cue_trigger::{CueTrigger, MidiMessage, TriggerAction};
+        use model::macro_def::{MacroDef, MacroStep, MacroStepKind};
+        use model::sync_direction::SnapshotSyncDirection;
+
+        let plain = || ShowFile::new(model::config::ConsoleConfig::default());
+        assert_eq!(headless_limits(&plain()), Vec::<&str>::new());
+
+        let only = |change: &dyn Fn(&mut ShowFile), word: &str| {
+            let mut show = plain();
+            change(&mut show);
+            let limits = headless_limits(&show);
+            assert_eq!(limits.len(), 1, "{word}: {limits:?}");
+            assert!(limits[0].contains(word), "{word}: {limits:?}");
+        };
+        only(
+            &|s| {
+                s.connection.snapshot_sync_direction = SnapshotSyncDirection::ConsoleToApp;
+            },
+            "Console → App",
+        );
+        only(
+            &|s| {
+                let mut cue = model::snapshot::Cue::new(1.0, "Cue".into());
+                cue.triggers.push(CueTrigger::new(TriggerAction::Midi {
+                    message: MidiMessage::ProgramChange {
+                        channel: 1,
+                        program: 1,
+                    },
+                }));
+                s.cue_list.cues.push(cue);
+            },
+            "MIDI",
+        );
+        only(
+            &|s| {
+                let kind = MacroStepKind::Disconnect;
+                let steps = vec![MacroStep { kind, delay_ms: 0 }];
+                s.macros.push(MacroDef::new("M".into(), steps));
+            },
+            "Disconnect",
+        );
+        only(&|s| s.stream_deck.enabled = true, "Stream Deck");
+        only(&|s| s.sidecar.enabled = true, "sidecar");
     }
 }

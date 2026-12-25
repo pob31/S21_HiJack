@@ -58,6 +58,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{RwLock, mpsc, watch};
@@ -106,6 +107,12 @@ const MOTOR_UNKNOWN_POS: u16 = 8192;
 /// How far (normalized travel) the console may sit from a relative
 /// encoder's last send before the encoder starts again from the console.
 const RESEED_TOLERANCE: f32 = 0.005;
+/// How long a raw OSC destination is idle before its host name is looked up
+/// again.
+const RAW_OSC_REFRESH: Duration = Duration::from_secs(60);
+/// At most one raw OSC warning per destination in this time: a moving fader
+/// sends many values a second.
+const RAW_OSC_WARN_EVERY: Duration = Duration::from_secs(10);
 /// Hardware-echo tolerance in 14-bit steps, per mode: a 7-bit surface
 /// echoes our 14-bit motor value quantized to the MSB (up to 127 off).
 fn motor_echo_tolerance(mode: &ControlMode) -> u16 {
@@ -130,6 +137,10 @@ pub enum SvcCmd {
     /// to be (audit M19). The other port's state stays: forgetting it
     /// would ramp its faders from mid-travel.
     SurfaceReconnected { port: u8 },
+    /// A port's output came up after its input. As `SurfaceReconnected`, since
+    /// the commands sent meanwhile moved nothing, but its input never went
+    /// away, so the touches held there still hold.
+    OutputConnected { port: u8 },
 }
 
 /// The live console connection as the sidecar sees it.
@@ -157,6 +168,9 @@ pub struct SidecarDeps {
     pub senders: watch::Receiver<Option<SidecarLink>>,
     /// For resolving `RawOsc { target_id }` against the show's targets.
     pub cue_manager: Arc<RwLock<CueManager>>,
+    /// Offline mode. The console senders check it themselves; raw OSC
+    /// targets need no console link, so it is checked here for them.
+    pub offline: Arc<AtomicBool>,
     /// Learn capture shared with the Sidecar tab.
     pub learn: Arc<std::sync::Mutex<LearnShared>>,
     /// Motor output (port, control, mode, 14-bit position) — the app
@@ -178,17 +192,22 @@ pub fn spawn(deps: SidecarDeps) -> tokio::task::JoinHandle<()> {
 #[derive(Default)]
 struct Runtime {
     decode: HashMap<Uuid, DecodeState>,
-    /// Console-echo suppression: what we sent, consumed on match.
-    sent_to_console: HashMap<ParameterAddress, (f32, Instant)>,
+    /// Console-echo suppression: what we sent and which binding it came from,
+    /// consumed on match.
+    sent_to_console: HashMap<ParameterAddress, (f32, Instant, Uuid)>,
     /// Hardware-echo suppression: the positions we just drove each motor
     /// (port, control) through.
     motor_echo: HashMap<(u8, ControlSelector), MotorEcho>,
-    /// Touch selectors currently held down, with their port.
+    /// Notes currently held down, with their port: the touched faders are
+    /// those whose touch selector is among them.
     touched: HashSet<(u8, ControlSelector)>,
     /// Where each binding's fader is, as far as we know: the last position
     /// its hardware reported, or the last we commanded. The motor poll
     /// dedups against it.
     fader_pos: HashMap<Uuid, u16>,
+    /// The last position a hand put each binding's fader in. While the surface
+    /// has no output, that is where it still is, whatever was commanded.
+    hand_pos: HashMap<Uuid, u16>,
     /// Long motor moves in progress, advanced one step per tick.
     ramps: HashMap<Uuid, MotorRamp>,
     /// The normalized value each binding last sent to the console, so a
@@ -203,6 +222,8 @@ struct Runtime {
     display: DisplayCache,
     /// Ticks since the last display refresh.
     display_ticks: u32,
+    /// Raw OSC destinations in use, each with a task of its own.
+    raw_osc: HashMap<(String, u16), mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 /// What the surface's displays were last told, so a refresh sends only
@@ -256,7 +277,6 @@ struct MotorRamp {
 
 pub async fn run(mut deps: SidecarDeps) {
     let mut rt = Runtime::default();
-    let mut raw_osc_socket: Option<tokio::net::UdpSocket> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -268,12 +288,15 @@ pub async fn run(mut deps: SidecarDeps) {
                     info!("Sidecar service stopping — hardware channel closed");
                     return;
                 };
-                handle_hw_event(&deps, &mut rt, &mut raw_osc_socket, &ev).await;
+                handle_hw_event(&deps, &mut rt, &ev).await;
             }
             cmd = deps.svc_rx.recv() => {
                 match cmd {
                     Some(SvcCmd::SyncSurface) => sync_surface(&deps, &mut rt).await,
-                    Some(SvcCmd::SurfaceReconnected { port }) => {
+                    Some(
+                        cmd @ (SvcCmd::SurfaceReconnected { port }
+                        | SvcCmd::OutputConnected { port }),
+                    ) => {
                         let on_port: HashSet<Uuid> = deps
                             .config
                             .read()
@@ -284,9 +307,16 @@ pub async fn run(mut deps: SidecarDeps) {
                             .map(|b| b.id)
                             .collect();
                         rt.fader_pos.retain(|id, _| !on_port.contains(id));
+                        if matches!(cmd, SvcCmd::SurfaceReconnected { .. }) {
+                            rt.hand_pos.retain(|id, _| !on_port.contains(id));
+                        }
+                        let known = rt.hand_pos.iter().filter(|(id, _)| on_port.contains(id));
+                        rt.fader_pos.extend(known.map(|(id, v14)| (*id, *v14)));
                         rt.ramps.retain(|_, r| r.port != port);
                         rt.motor_echo.retain(|(p, _), _| *p != port);
-                        rt.touched.retain(|(p, _)| *p != port);
+                        if matches!(cmd, SvcCmd::SurfaceReconnected { .. }) {
+                            rt.touched.retain(|(p, _)| *p != port);
+                        }
                         sync_surface(&deps, &mut rt).await;
                     }
                     None => {
@@ -325,20 +355,20 @@ pub async fn run(mut deps: SidecarDeps) {
 }
 
 /// One hardware event: learn capture, touch gating, decode, send.
-async fn handle_hw_event(
-    deps: &SidecarDeps,
-    rt: &mut Runtime,
-    raw_osc_socket: &mut Option<tokio::net::UdpSocket>,
-    sev: &SurfaceEvent,
-) {
+async fn handle_hw_event(deps: &SidecarDeps, rt: &mut Runtime, sev: &SurfaceEvent) {
     let port = sev.port;
     let ev = &sev.ev;
-    // A touch release always lets go, even while learning or switched off:
-    // dropped there, the fader stayed "touched" and its motor never
-    // followed the console again.
-    if let HwEvent::Note { on: false, .. } = ev {
-        rt.touched
-            .retain(|(p, t)| !(*p == port && event_matches(t, ev)));
+    // Touches are followed even while learning or switched off. A release
+    // dropped there left the fader "touched" and its motor never followed the
+    // console again; a touch dropped there let the sync that comes with a new
+    // binding, or with switching on, drive the motor under the hand.
+    if let HwEvent::Note { channel, note, on } = *ev {
+        let held = (port, ControlSelector::Note { channel, note });
+        if on {
+            rt.touched.insert(held);
+        } else {
+            rt.touched.remove(&held);
+        }
     }
 
     // Learn swallows everything while armed (it lets go on detection or
@@ -366,11 +396,15 @@ async fn handle_hw_event(
                 matched = true;
                 if *on {
                     // The hand has it: stop moving the motor under it.
-                    rt.touched.insert((port, *touch));
                     rt.ramps.remove(&b.id);
                     rt.motor_echo.remove(&(port, b.control));
                 } else {
-                    rt.touched.remove(&(port, *touch));
+                    // The end of a fast move may still wait for its turn: sent
+                    // first, or the motor would go back to the value before.
+                    if let Some(norm) = rt.pending_console.remove(&b.id) {
+                        rt.last_console_send.insert(b.id, Instant::now());
+                        send_console_value(deps, rt, b, norm).await;
+                    }
                     push_binding_to_motor(deps, rt, b).await;
                 }
             }
@@ -433,7 +467,7 @@ async fn handle_hw_event(
             }
             hand_moved(rt, b, v14);
         }
-        dispatch_value(deps, rt, raw_osc_socket, b, norm, now).await;
+        dispatch_value(deps, rt, b, norm, now).await;
     }
 }
 
@@ -441,7 +475,14 @@ async fn handle_hw_event(
 /// somewhere else would fight the hand, so it stops (audit M19).
 fn hand_moved(rt: &mut Runtime, b: &SidecarBinding, v14: u16) {
     rt.fader_pos.insert(b.id, v14);
+    rt.hand_pos.insert(b.id, v14);
     rt.ramps.remove(&b.id);
+}
+
+/// Is a hand on `b`'s fader?
+fn is_touched(rt: &Runtime, b: &SidecarBinding) -> bool {
+    b.touch
+        .is_some_and(|touch| rt.touched.contains(&(b.port, touch)))
 }
 
 /// Is `v14`, reported by `b`'s control, our own motor movement coming back?
@@ -456,7 +497,6 @@ fn is_motor_echo(rt: &Runtime, b: &SidecarBinding, v14: u16, now: Instant) -> bo
 async fn dispatch_value(
     deps: &SidecarDeps,
     rt: &mut Runtime,
-    raw_osc_socket: &mut Option<tokio::net::UdpSocket>,
     b: &SidecarBinding,
     norm: f32,
     now: Instant,
@@ -478,7 +518,7 @@ async fn dispatch_value(
             }
         }
         BindingTarget::RawOsc { .. } => {
-            send_raw_osc(deps, raw_osc_socket, b, norm).await;
+            send_raw_osc(deps, rt, b, norm).await;
         }
     }
 }
@@ -499,7 +539,7 @@ async fn send_console_value(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBin
     };
 
     rt.sent_to_console
-        .insert(address.clone(), (v, Instant::now()));
+        .insert(address.clone(), (v, Instant::now(), b.id));
     rt.last_sent_norm.insert(b.id, taper_to_norm(&b.taper, v));
     if link.tx.send_parameter(address, &value).await.is_sent() {
         // An operator change: updates the mirror (so the UI reflects the
@@ -511,15 +551,13 @@ async fn send_console_value(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBin
     }
 }
 
-/// Send a raw OSC value to an external target (fire-and-forget UDP,
-/// same pattern as the trigger dispatcher). The tapered value is
-/// appended as a trailing Float after the fixed args.
-async fn send_raw_osc(
-    deps: &SidecarDeps,
-    socket_slot: &mut Option<tokio::net::UdpSocket>,
-    b: &SidecarBinding,
-    norm: f32,
-) {
+/// Send a raw OSC value to an external target (fire-and-forget UDP, by the
+/// destination's own task). The tapered value is appended as a trailing Float
+/// after the fixed args.
+async fn send_raw_osc(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBinding, norm: f32) {
+    if deps.offline.load(Ordering::Relaxed) {
+        return;
+    }
     let BindingTarget::RawOsc {
         target_id,
         host,
@@ -560,20 +598,66 @@ async fn send_raw_osc(
         return;
     };
 
-    if socket_slot.is_none() {
-        match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => *socket_slot = Some(s),
-            Err(e) => {
-                warn!("Raw OSC socket bind failed: {e}");
-                return;
+    let out = rt.raw_osc.entry((host.clone(), port)).or_insert_with(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_raw_osc_out(host, port, rx));
+        tx
+    });
+    let _ = out.send(buf);
+}
+
+/// Sends one raw OSC destination's datagrams in order, on a task of its own so
+/// that looking up its host name holds up no fader, motor or display. Ends
+/// when the service does.
+async fn run_raw_osc_out(host: String, port: u16, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+    let mut out: Option<(std::net::SocketAddr, tokio::net::UdpSocket)> = None;
+    let mut warned_at: Option<Instant> = None;
+    loop {
+        let buf = match tokio::time::timeout(RAW_OSC_REFRESH, rx.recv()).await {
+            Ok(Some(buf)) => buf,
+            Ok(None) => return,
+            // Nobody waits now: see whether the name has moved to another
+            // address. If it can't be looked up, the old one stays.
+            Err(_) => {
+                if out.is_some()
+                    && let Ok(fresh) = open_raw_osc(&host, port).await
+                {
+                    out = Some(fresh);
+                }
+                continue;
             }
+        };
+        let sent = match &out {
+            Some((dest, socket)) => socket.send_to(&buf, dest).await.map(drop),
+            None => match open_raw_osc(&host, port).await {
+                Ok((dest, socket)) => {
+                    let sent = socket.send_to(&buf, dest).await.map(drop);
+                    out = Some((dest, socket));
+                    sent
+                }
+                Err(e) => {
+                    // What queued up meanwhile would wait for a lookup each.
+                    while rx.try_recv().is_ok() {}
+                    Err(e)
+                }
+            },
+        };
+        if let Err(e) = sent
+            && warned_at.is_none_or(|t| t.elapsed() >= RAW_OSC_WARN_EVERY)
+        {
+            warned_at = Some(Instant::now());
+            warn!(%host, port, "Sidecar raw OSC not sent: {e}");
         }
     }
-    if let Some(socket) = socket_slot
-        && let Err(e) = socket.send_to(&buf, (host.as_str(), port)).await
-    {
-        debug!(host = %host, port, "Raw OSC send failed: {e}");
-    }
+}
+
+async fn open_raw_osc(
+    host: &str,
+    port: u16,
+) -> std::io::Result<(std::net::SocketAddr, tokio::net::UdpSocket)> {
+    let dest = crate::osc::resolve_udp_target(host, port).await?;
+    let socket = tokio::net::UdpSocket::bind(crate::osc::unspecified_bind_for(&dest)).await?;
+    Ok((dest, socket))
 }
 
 /// Flush coalesced console values whose send floor has elapsed.
@@ -631,10 +715,14 @@ async fn motor_poll(deps: &SidecarDeps, rt: &mut Runtime) {
         let Some(ParameterValue::Float(v)) = deps.state.read().await.get(address).cloned() else {
             continue;
         };
-        // Our own send (or its echo): consume the suppression entry
-        // instead of bouncing it back to the motor.
-        if let Some((sent, at)) = rt.sent_to_console.get(address).copied() {
-            if at.elapsed() <= SUPPRESSION_WINDOW && (v - sent).abs() <= FLOAT_TOLERANCE {
+        // This fader's own send (or its echo): consume the suppression entry
+        // instead of bouncing it back to the motor. Another fader on the same
+        // parameter has to follow.
+        if let Some((sent, at, from)) = rt.sent_to_console.get(address).copied() {
+            if from == b.id
+                && at.elapsed() <= SUPPRESSION_WINDOW
+                && (v - sent).abs() <= FLOAT_TOLERANCE
+            {
                 rt.sent_to_console.remove(address);
                 continue;
             }
@@ -643,9 +731,7 @@ async fn motor_poll(deps: &SidecarDeps, rt: &mut Runtime) {
             }
         }
         // Never fight the operator's hand.
-        if let Some(touch) = &b.touch
-            && rt.touched.contains(&(b.port, *touch))
-        {
+        if is_touched(rt, b) {
             continue;
         }
         let v14 = (taper_to_norm(&b.taper, v) * 16383.0).round() as u16;
@@ -800,7 +886,8 @@ async fn push_binding_to_motor(deps: &SidecarDeps, rt: &mut Runtime, b: &Sidecar
 /// Console-wins sweep: push mirror values to every feedback-capable
 /// motor, bypassing dedup, and reset decode state so edited bindings
 /// restart clean. Parameters the mirror has never seen are skipped —
-/// we don't guess.
+/// we don't guess — and so are faders under a hand, whose release pushes
+/// the console's value.
 async fn sync_surface(deps: &SidecarDeps, rt: &mut Runtime) {
     let config = deps.config.read().await.clone();
     rt.decode.clear();
@@ -815,7 +902,7 @@ async fn sync_surface(deps: &SidecarDeps, rt: &mut Runtime) {
     }
     let mut pushed = 0usize;
     for b in &config.bindings {
-        if !b.enabled || !b.wants_motor_feedback() {
+        if !b.enabled || !b.wants_motor_feedback() || is_touched(rt, b) {
             continue;
         }
         let BindingTarget::ConsoleParameter { address } = &b.target else {
@@ -952,6 +1039,7 @@ mod tests {
         senders_tx: watch::Sender<Option<SidecarLink>>,
         state: Arc<RwLock<ConsoleState>>,
         daemon: DaemonState,
+        offline: Arc<AtomicBool>,
         motor_log: Arc<StdMutex<Vec<(ControlSelector, u16)>>>,
         /// Every motor command with its port.
         port_log: Arc<StdMutex<Vec<(u8, ControlSelector, u16)>>>,
@@ -1005,6 +1093,7 @@ mod tests {
         let surface_log: Arc<StdMutex<Vec<(u8, Vec<u8>)>>> = Arc::new(StdMutex::new(Vec::new()));
         let surface_log_clone = surface_log.clone();
 
+        let offline = Arc::new(AtomicBool::new(false));
         let deps = SidecarDeps {
             config: config.clone(),
             state: state.clone(),
@@ -1014,6 +1103,7 @@ mod tests {
             cue_manager: Arc::new(RwLock::new(CueManager::new(
                 crate::model::snapshot::CueList::default(),
             ))),
+            offline: offline.clone(),
             learn: Arc::new(StdMutex::new(LearnShared::default())),
             surface: Arc::new(move |p, msgs| {
                 let mut log = surface_log_clone.lock().unwrap();
@@ -1032,6 +1122,7 @@ mod tests {
             senders_tx,
             state,
             daemon,
+            offline,
             motor_log,
             port_log,
             surface_log,
@@ -1403,6 +1494,38 @@ mod tests {
         assert_eq!(log[0].1, MOTOR_UNKNOWN_POS - MOTOR_MAX_STEP);
     }
 
+    /// A surface whose output opens late: a fader moved by hand is still where
+    /// the hand left it, whatever was commanded into nowhere since.
+    #[tokio::test]
+    async fn a_late_output_starts_from_where_the_hand_left_the_fader() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        let hand = 16383;
+        h.hw_tx
+            .send(HwEvent::PitchBend {
+                channel: 1,
+                value: hand,
+            })
+            .unwrap();
+        let _ = recv_osc(&h.console_sock).await;
+        // The console goes to the bottom, and so did the motor, had it been
+        // reached.
+        h.state
+            .write()
+            .await
+            .update(fader_addr(12), ParameterValue::Float(FADER_INF_DB));
+        await_motor_at(&h, "commanded to the bottom", 0.0).await;
+
+        h.motor_log.lock().unwrap().clear();
+        h.svc_tx.send(SvcCmd::OutputConnected { port: 0 }).unwrap();
+        let log = await_motor(&h, "the sync", |log| !log.is_empty()).await;
+        assert_eq!(log[0].1, hand - MOTOR_MAX_STEP);
+    }
+
     /// A touch release that arrives while the sidecar is off still lets go;
     /// dropped, the motor never followed that fader again.
     #[tokio::test]
@@ -1607,6 +1730,115 @@ mod tests {
         .expect("motor snapped on release");
     }
 
+    /// Audit surfaces-sessions-8: a sync moved a touched fader when the way
+    /// was short.
+    #[tokio::test]
+    async fn a_sync_leaves_a_touched_fader_alone() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        let set = async |db| {
+            h.state
+                .write()
+                .await
+                .update(fader_addr(12), ParameterValue::Float(db));
+        };
+        set(0.0).await;
+        await_motor_at(&h, "the motor at unity", 0.75).await;
+
+        // Touched while the sidecar is off, and still held when it goes on.
+        h.config.write().await.enabled = false;
+        h.hw_tx.send(touch_1(true)).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.motor_log.lock().unwrap().clear();
+        set(-0.5).await;
+        h.config.write().await.enabled = true;
+        for cmd in [SvcCmd::SyncSurface, SvcCmd::OutputConnected { port: 0 }] {
+            h.svc_tx.send(cmd).unwrap();
+            let moves = motor_moves_within(&h, 100).await;
+            assert!(moves.is_empty(), "{cmd:?} moved it: {moves:?}");
+        }
+
+        h.hw_tx.send(touch_1(false)).unwrap();
+        await_motor(&h, "the release", |log| !log.is_empty()).await;
+    }
+
+    /// Audit surfaces-sessions-9: letting go right after a fast move sent the
+    /// motor back to the value before the last.
+    #[tokio::test]
+    async fn a_release_right_after_a_fast_move_keeps_the_last_position() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        h.hw_tx.send(touch_1(true)).unwrap();
+        // The second one comes too soon after the first and has to wait.
+        for value in [12000, 12600] {
+            h.hw_tx
+                .send(HwEvent::PitchBend { channel: 1, value })
+                .unwrap();
+        }
+        h.hw_tx.send(touch_1(false)).unwrap();
+
+        let moves = motor_moves_within(&h, 150).await;
+        assert!(!moves.is_empty());
+        assert!(
+            moves.iter().all(|(_, v)| v.abs_diff(12600) < 20),
+            "{moves:?}"
+        );
+        let _ = recv_osc(&h.console_sock).await.expect("the first value");
+        let (_, args) = recv_osc(&h.console_sock).await.expect("the last value");
+        let rosc::OscType::Float(db) = args[0] else {
+            panic!("{args:?}")
+        };
+        let last = taper_to_value(&Taper::FaderDb { max_db: 10.0 }, 12600.0 / 16383.0);
+        assert!((db - last).abs() < 0.1, "{db} is not {last}");
+    }
+
+    /// Audit surfaces-sessions-10: of two faders on one parameter, the one
+    /// listed first stayed behind when the other was moved.
+    #[tokio::test]
+    async fn two_faders_on_one_parameter_follow_each_other() {
+        for (moved, other) in [(1, 2), (2, 1)] {
+            let h = harness(SidecarConfig {
+                enabled: true,
+                bindings: vec![pb_binding(1, 12), pb_binding(2, 12)],
+                ..Default::default()
+            })
+            .await;
+            h.hw_tx
+                .send(HwEvent::PitchBend {
+                    channel: moved,
+                    value: 12287,
+                })
+                .unwrap();
+            let moves = motor_moves_within(&h, 400).await;
+            let of = |channel| {
+                moves
+                    .iter()
+                    .filter(move |(c, _)| *c == ControlSelector::PitchBend { channel })
+            };
+            assert_eq!(of(moved).count(), 0, "the moved one: {moves:?}");
+            let end = of(other).next_back().expect("the other one follows").1;
+            assert!(end.abs_diff(12287) < 20, "{moves:?}");
+        }
+    }
+
+    /// Touch or let go of the fader of `pb_binding(1, _)`.
+    fn touch_1(on: bool) -> HwEvent {
+        let Some(ControlSelector::Note { channel, note }) =
+            crate::model::sidecar::mcu_default_touch_note(1)
+        else {
+            panic!()
+        };
+        HwEvent::Note { channel, note, on }
+    }
+
     #[tokio::test]
     async fn sync_surface_pushes_all_feedback_motors() {
         let cfg = SidecarConfig {
@@ -1724,6 +1956,7 @@ mod tests {
             cue_manager: Arc::new(RwLock::new(CueManager::new(
                 crate::model::snapshot::CueList::default(),
             ))),
+            offline: Arc::default(),
             learn: learn.clone(),
             motor: Arc::new(|_, _, _, _| {}),
             surface: Arc::new(|_, _| {}),
@@ -1762,46 +1995,86 @@ mod tests {
         );
     }
 
+    /// A 7-bit CC on channel 1 bound to `/x/dim` at `host`:`port`.
+    fn raw_osc_binding(cc: u8, host: &str, port: u16) -> SidecarBinding {
+        SidecarBinding {
+            id: Uuid::from_bytes([cc; 16]),
+            label: "ext".into(),
+            control: ControlSelector::Cc { channel: 1, cc },
+            mode: ControlMode::Absolute7,
+            target: BindingTarget::RawOsc {
+                target_id: None,
+                host: Some(host.into()),
+                port: Some(port),
+                path: "/x/dim".into(),
+                args: vec![crate::model::cue_trigger::OscArg::Int(4)],
+            },
+            taper: Taper::Linear { min: 0.0, max: 1.0 },
+            motor_feedback: false,
+            touch: None,
+            relative_step: 1.0 / 300.0,
+            enabled: true,
+            port: 0,
+            color: None,
+        }
+    }
+
+    fn cc(cc: u8, value: u8) -> HwEvent {
+        HwEvent::Cc {
+            channel: 1,
+            cc,
+            value,
+        }
+    }
+
     #[tokio::test]
     async fn raw_osc_binding_sends_scaled_float() {
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let l_addr = listener.local_addr().unwrap();
+        let port = listener.local_addr().unwrap().port();
         let cfg = SidecarConfig {
             enabled: true,
-            bindings: vec![SidecarBinding {
-                id: Uuid::from_bytes([7; 16]),
-                label: "ext".into(),
-                control: ControlSelector::Cc { channel: 1, cc: 20 },
-                mode: ControlMode::Absolute7,
-                target: BindingTarget::RawOsc {
-                    target_id: None,
-                    host: Some(l_addr.ip().to_string()),
-                    port: Some(l_addr.port()),
-                    path: "/x/dim".into(),
-                    args: vec![crate::model::cue_trigger::OscArg::Int(4)],
-                },
-                taper: Taper::Linear { min: 0.0, max: 1.0 },
-                motor_feedback: false,
-                touch: None,
-                relative_step: 1.0 / 300.0,
-                enabled: true,
-                port: 0,
-                color: None,
-            }],
+            bindings: vec![raw_osc_binding(20, "127.0.0.1", port)],
             ..Default::default()
         };
         let h = harness(cfg).await;
-        h.hw_tx
-            .send(HwEvent::Cc {
-                channel: 1,
-                cc: 20,
-                value: 127,
-            })
-            .unwrap();
+        h.hw_tx.send(cc(20, 127)).unwrap();
         let (path, args) = recv_osc(&listener).await.expect("raw OSC datagram");
         assert_eq!(path, "/x/dim");
         assert_eq!(args[0], rosc::OscType::Int(4));
         assert_eq!(args[1], rosc::OscType::Float(1.0));
+
+        // Offline mode sends nothing out.
+        h.offline.store(true, Ordering::Relaxed);
+        h.hw_tx.send(cc(20, 64)).unwrap();
+        assert!(recv_osc(&listener).await.is_none());
+    }
+
+    /// While one destination's name is being looked up, the others and the
+    /// service itself go on, and each destination's values stay in order.
+    #[tokio::test]
+    async fn a_slow_host_lookup_holds_up_no_other_binding() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![
+                raw_osc_binding(20, crate::osc::NO_ANSWER_HOST, 9000),
+                raw_osc_binding(21, "localhost", port),
+            ],
+            ..Default::default()
+        })
+        .await;
+        for value in [0, 127] {
+            h.hw_tx.send(cc(20, value)).unwrap();
+            h.hw_tx.send(cc(21, value)).unwrap();
+        }
+        // `recv_osc` waits half a second, the lookup takes one.
+        for want in [0.0, 1.0] {
+            let (_, args) = recv_osc(&listener)
+                .await
+                .expect("the other binding's value");
+            assert_eq!(args[1], rosc::OscType::Float(want));
+        }
     }
 
     /// Fader 1 on port 2 is not fader 1 on port 1: each port's binding
@@ -1953,5 +2226,94 @@ mod tests {
         h.config.write().await.display = SurfaceDisplay::Off;
         let blank = text(0, 0, 0, "");
         await_surface(&h, "the blanked strip", |log| has(log, 0, &blank)).await;
+    }
+
+    /// Audit ui-editors-3: the first encoder click on a freshly learned
+    /// binding nudges the value; it doesn't throw it across its range.
+    #[tokio::test]
+    async fn first_click_after_learn_is_a_nudge() {
+        use crate::model::sidecar::{RelativeMode, is_valid_console_target};
+        use ParameterPath as P;
+        // Parameter, desk value, and how far one click may move it.
+        let cases = [
+            (P::EqBandGain(1), -5.0_f32, 1.0_f32), // control
+            (P::AnalogGain, 45.0, 3.0),
+            (P::Trim, -10.0, 3.0),
+            (P::HighpassFrequency, 200.0, 150.0),
+            (P::Dyn1Threshold(1), -30.0, 3.0),
+        ];
+        let mut out = Vec::new();
+        for (parameter, before, tolerance) in cases {
+            let address = ParameterAddress {
+                channel: ChannelId::Input(1),
+                parameter,
+            };
+            assert!(is_valid_console_target(&address), "Learn accepts it");
+            // What the Learn card's Confirm adds.
+            let binding = crate::ui::sidecar_tab::build_binding(
+                &BindingTarget::ConsoleParameter {
+                    address: address.clone(),
+                },
+                0,
+                ControlSelector::Cc { channel: 1, cc: 16 },
+                ControlMode::Relative(RelativeMode::TwosComplement),
+                None,
+                &SidecarConfig::default(),
+            );
+            let taper = binding.taper;
+            let h = harness(SidecarConfig {
+                enabled: true,
+                bindings: vec![binding],
+                ..Default::default()
+            })
+            .await;
+            // Analog gain only exists on the Pad link: add one, same desk.
+            {
+                let mut link = h.senders_tx.borrow().clone().unwrap();
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                link.tx
+                    .set_pad_sender(Some(crate::osc::ipad_client::IpadSender::from_socket(
+                        sock,
+                        h.console_sock.local_addr().unwrap(),
+                    )));
+                h.senders_tx.send(Some(link)).unwrap();
+            }
+            h.state
+                .write()
+                .await
+                .update(address.clone(), ParameterValue::Float(before));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // One click up.
+            h.hw_tx
+                .send(HwEvent::Cc {
+                    channel: 1,
+                    cc: 16,
+                    value: 1,
+                })
+                .unwrap();
+            // Nothing sent (a parked binding) would be fine too.
+            let sent = recv_osc(&h.console_sock).await;
+            let after = match &sent {
+                Some((_, args)) => match args.last() {
+                    Some(rosc::OscType::Float(v)) => *v,
+                    other => panic!("{other:?}"),
+                },
+                None => before,
+            };
+            out.push((
+                (after - before).abs() <= tolerance,
+                format!(
+                    "{:?} {before} -> {sent:?} with {taper:?}",
+                    address.parameter
+                ),
+            ));
+        }
+        assert!(
+            out[0].0 && !out[0].1.contains("None"),
+            "control: {}",
+            out[0].1
+        );
+        let jumps: Vec<_> = out.iter().filter(|o| !o.0).map(|o| &o.1).collect();
+        assert!(jumps.is_empty(), "one click up jumped: {jumps:#?}");
     }
 }

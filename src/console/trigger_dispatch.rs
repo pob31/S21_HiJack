@@ -10,14 +10,12 @@
 //! Behavior contract:
 //! - Missing-snapshot lookup logs at `warn!`. Silent-fail in the UI copy was
 //!   not load-bearing.
-//! - `/cue/current` replies via `reply_socket` when `Some`; otherwise just
-//!   logs the query (matches the UI copy's pre-consolidation behavior).
+//! - `/cue/current` is answered from the trigger listener's own socket.
 //! - Log messages use the `"Trigger {KIND} …"` prefix uniformly.
 
 use std::sync::Arc;
 
 use rosc::OscType;
-use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -28,11 +26,22 @@ use crate::console::palette_manager::PaletteManager;
 use crate::console::snapshot_engine::SnapshotEngine;
 use crate::osc::trigger_listener::{self, TriggerEvent};
 
+/// What an incoming trigger asks for, to tell the operator about one that
+/// Offline mode ignored. `None` for a query, which moves nothing.
+pub fn describe(event: &TriggerEvent) -> Option<String> {
+    Some(match event {
+        TriggerEvent::GoNext => "GO".into(),
+        TriggerEvent::GoPrevious => "PREV".into(),
+        TriggerEvent::FireCue(number) => format!("cue {number}"),
+        TriggerEvent::QueryCurrent { .. } => return None,
+        TriggerEvent::MacroFire(name) => format!("macro '{name}'"),
+        TriggerEvent::SnapshotRecall { identifier, .. } => {
+            format!("recall of snapshot '{identifier}'")
+        }
+    })
+}
+
 /// Run a single `TriggerEvent` against the shared manager handles.
-///
-/// `reply_socket` is optional: when `Some`, `/cue/current` writes a reply to
-/// the requester; when `None`, the query is just logged (UI default — the
-/// setup tab doesn't bind a reply socket).
 pub async fn handle_trigger_event(
     event: TriggerEvent,
     cue_manager: &Arc<RwLock<CueManager>>,
@@ -40,20 +49,13 @@ pub async fn handle_trigger_event(
     macro_manager: &Arc<RwLock<MacroManager>>,
     macro_engine: &Arc<MacroEngine>,
     snapshot_engine: &Arc<SnapshotEngine>,
-    reply_socket: Option<&UdpSocket>,
 ) {
     match event {
         TriggerEvent::GoNext => {
-            recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "GO", |m| {
-                m.go_next().cloned()
-            })
-            .await;
+            fire_go(cue_manager, palette_manager, snapshot_engine).await;
         }
         TriggerEvent::GoPrevious => {
-            recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "PREV", |m| {
-                m.go_previous().cloned()
-            })
-            .await;
+            fire_prev(cue_manager, palette_manager, snapshot_engine).await;
         }
         TriggerEvent::FireCue(number) => {
             recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "FIRE", |m| {
@@ -61,21 +63,23 @@ pub async fn handle_trigger_event(
             })
             .await;
         }
-        TriggerEvent::QueryCurrent { reply_addr } => {
+        TriggerEvent::QueryCurrent { reply_addr, socket } => {
             let mgr = cue_manager.read().await;
             let current = mgr.current_cue_number().unwrap_or(-1.0);
             drop(mgr);
-            if let Some(sock) = reply_socket {
-                info!(current, %reply_addr, "Trigger /cue/current → reply");
-                let _ = trigger_listener::send_reply(
-                    sock,
-                    reply_addr,
-                    "/cue/current",
-                    vec![OscType::Float(current)],
-                )
-                .await;
-            } else {
-                info!(current, %reply_addr, "Trigger /cue/current query (no reply socket)");
+            let Some(socket) = socket else {
+                return;
+            };
+            info!(current, %reply_addr, "Trigger /cue/current → reply");
+            if let Err(e) = trigger_listener::send_reply(
+                &socket,
+                reply_addr,
+                "/cue/current",
+                vec![OscType::Float(current)],
+            )
+            .await
+            {
+                warn!(%reply_addr, "Trigger /cue/current: reply not sent: {e}");
             }
         }
         TriggerEvent::MacroFire(name) => {
@@ -115,10 +119,13 @@ pub async fn handle_trigger_event(
             // Spawn the recall so the trigger event loop never blocks behind a
             // long fade — otherwise a MIDI/OSC GO arriving mid-fade would
             // queue instead of superseding it ("latest cue wins").
+            // The claim is made here, so that a GO right behind it counts as
+            // the later one.
             let engine = snapshot_engine.clone();
+            let claim = engine.claim_recall();
             tokio::spawn(async move {
                 let result = engine
-                    .recall(&snapshot, &scope, &palettes, ignore_scope)
+                    .recall_claimed(claim, &snapshot, &scope, &palettes, ignore_scope)
                     .await;
                 info!(
                     identifier,
@@ -130,6 +137,30 @@ pub async fn handle_trigger_event(
             });
         }
     }
+}
+
+/// GO: advance to the next cue and recall it.
+pub async fn fire_go(
+    cue_manager: &Arc<RwLock<CueManager>>,
+    palette_manager: &Arc<RwLock<PaletteManager>>,
+    snapshot_engine: &Arc<SnapshotEngine>,
+) {
+    recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "GO", |m| {
+        m.go_next().cloned()
+    })
+    .await;
+}
+
+/// Go back to the previous cue and recall it.
+pub async fn fire_prev(
+    cue_manager: &Arc<RwLock<CueManager>>,
+    palette_manager: &Arc<RwLock<PaletteManager>>,
+    snapshot_engine: &Arc<SnapshotEngine>,
+) {
+    recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "PREV", |m| {
+        m.go_previous().cloned()
+    })
+    .await;
 }
 
 /// Common cue-recall path used by `GoNext` / `GoPrevious` / `FireCue`. The
@@ -155,18 +186,19 @@ async fn recall_cue_with_label<F>(
     if cue.snapshot_id.is_some() && snapshot.is_none() {
         warn!(snapshot_id = ?cue.snapshot_id, label, "Trigger: snapshot not found for cue");
     }
+    let claim = snapshot_engine.claim_cue(&cue, snapshot.as_ref());
     drop(mgr);
     // Clone palettes and drop the read guard before the recall await (avoids the
     // palette<->state ABBA deadlock; see palette_tracker.rs).
     let palettes = palette_manager.read().await.palettes.clone();
     // Spawn the recall (mirrors cue_transport.rs): cue-pointer moves above
-    // stay strictly ordered under the write lock, but the engine await must
+    // stay strictly ordered under the write lock, and the claims with them, but the engine await must
     // not block this event loop — a rapid second trigger has to be able to
     // supersede an in-flight fade, not queue behind it.
     let engine = snapshot_engine.clone();
     tokio::spawn(async move {
         let result = engine
-            .recall_cue(&cue, snapshot.as_ref(), &palettes, false)
+            .recall_cue_claimed(claim, &cue, snapshot.as_ref(), &palettes, false)
             .await;
         info!(
             label,
@@ -289,13 +321,60 @@ mod tests {
                 &empty_macro_manager(),
                 &empty_macro_engine().await,
                 &engine,
-                None,
             )
             .await;
         }
 
         assert_eq!(count_packets_on_sink(&sink).await, 0);
         assert_eq!(state.read().await.get(&addr), None);
+    }
+
+    /// Audit osc-integration-6: `/cue/current` had no answer in the app, and
+    /// headless one from another port than the one asked.
+    #[tokio::test]
+    async fn a_cue_query_is_answered_from_the_trigger_port() {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap();
+        drop(probe);
+        let mut events = crate::osc::trigger_listener::TriggerListener::start(port)
+            .await
+            .unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: "/cue/current".into(),
+            args: vec![],
+        }))
+        .unwrap();
+        asker.send_to(&query, port).await.unwrap();
+        let wait = Duration::from_secs(2);
+        let event = tokio::time::timeout(wait, events.recv()).await.unwrap();
+
+        let mut cues = CueManager::new(CueList::default());
+        cues.add_cue(Cue::new(2.5, "two and a half".into()));
+        cues.go_next();
+        let (engine, _state, _sink) = setup_engine_with_sink().await;
+        handle_trigger_event(
+            event.unwrap(),
+            &Arc::new(RwLock::new(cues)),
+            &empty_palette_manager(),
+            &empty_macro_manager(),
+            &empty_macro_engine().await,
+            &engine,
+        )
+        .await;
+
+        let mut buf = [0u8; 256];
+        let (n, from) = tokio::time::timeout(wait, asker.recv_from(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert_eq!(from, port);
+        let (_, packet) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+        let rosc::OscPacket::Message(answer) = packet else {
+            panic!("{packet:?}")
+        };
+        assert_eq!(answer.addr, "/cue/current");
+        assert_eq!(answer.args, vec![OscType::Float(2.5)]);
     }
 
     async fn count_packets_on_sink(sink: &UdpSocket) -> usize {
@@ -374,7 +453,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None, // no reply socket needed
         )
         .await;
 
@@ -415,7 +493,6 @@ mod tests {
                 &macros,
                 &empty_macro_engine().await,
                 &engine,
-                None,
             ),
         )
         .await;
@@ -463,7 +540,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None,
         )
         .await;
 
@@ -492,7 +568,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None,
         )
         .await;
 

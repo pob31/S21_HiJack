@@ -13,6 +13,7 @@ use crate::console::gang_engine::GangEngine;
 use crate::console::gang_manager::GangManager;
 use crate::console::inbound::{self, InboundSource};
 use crate::console::macro_manager::MacroManager;
+use crate::console::mirror_sync::{DumpPhase, DumpProgress, MirrorSync, OfflineWatch};
 use crate::console::pan_link_engine::PanLinkEngine;
 use crate::model::dirty_tracker::DirtyTracker;
 use crate::model::recall_progress::{RecallKind, RecallProgress};
@@ -33,6 +34,13 @@ const PING_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_UNANSWERED_PINGS: u8 = 3;
 /// Loop tick rate for the idle/ping check.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long to wait for the channel counts before asking for the dump anyway.
+const COUNTS_TIMEOUT: Duration = Duration::from_secs(3);
+/// While the desk answers but has not given its counts, ask again this often.
+const COUNTS_RETRY: Duration = Duration::from_secs(5);
+/// How often in a row a dump is asked for again from a desk that answers but
+/// sends no values, which may still be starting up.
+const EMPTY_DUMP_RETRIES: u8 = 3;
 
 /// Bundle of daemon-wide handles that travel together through the connection
 /// pipeline (audit M10). Cheap to clone — every field is `Arc<…>`. Replaces
@@ -59,7 +67,7 @@ pub struct DaemonState {
     /// mirror the operator's currently-touched parameter into the Add
     /// Step form. Updated unconditionally on every inbound parameter
     /// (one address clone per message — negligible).
-    pub last_received: Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    pub last_received: Arc<RwLock<crate::console::inbound::LastReceived>>,
     /// Forwards the desk's current snapshot row (from inbound GP OSC) to the
     /// follow-mode dispatcher so Console→App follow works in every mode.
     /// `None` when there is no dispatcher to feed (e.g. headless).
@@ -79,6 +87,15 @@ pub struct DaemonState {
     /// echo of our own write isn't mistaken for an operator move (GP OSC
     /// doesn't echo, so it's inert for GP-only sessions).
     pub sent_log: SentLog,
+}
+
+impl DaemonState {
+    /// Which mirrored values the desk is still being asked for, so the answers
+    /// aren't taken for operator moves. Fresh for each connection, like the
+    /// sent-value log that carries it.
+    pub fn mirror_sync(&self) -> &MirrorSync {
+        self.sent_log.mirror_sync()
+    }
 }
 
 /// Connection manager handles the lifecycle of the console connection.
@@ -144,15 +161,230 @@ impl ConnectionManager {
     }
 }
 
+/// Fills the mirror from the desk, and does it again whenever the mirror may
+/// have fallen behind: after a silence, and at the end of Offline mode.
+///
+/// Counts first, so the bus messages of the dump are read with the right
+/// aux/group split, then `/console/resend`, then the values the dump left
+/// out. Until all that has landed, [`MirrorSync`] tells the inbound chain that
+/// these values are not operator moves.
+struct Resync {
+    phase: SyncPhase,
+    /// Values the last dump left out and the desk has been asked for.
+    gap_check: Option<GapCheck>,
+    /// The desk has given its channel counts since the last `start`.
+    counts_known: bool,
+    counts_asked: Instant,
+    /// The desk went silent before the mirror was filled or while it was in
+    /// use. The first sign of life starts over.
+    behind: bool,
+    empty_dumps: u8,
+}
+
+enum SyncPhase {
+    Idle,
+    /// Waiting for the channel counts.
+    Counts,
+    Dump(DumpProgress),
+}
+
+impl Resync {
+    fn new() -> Self {
+        Self {
+            phase: SyncPhase::Idle,
+            gap_check: None,
+            counts_known: false,
+            counts_asked: Instant::now(),
+            behind: false,
+            empty_dumps: 0,
+        }
+    }
+
+    async fn start(&mut self, sender: &OscSender, daemon: &DaemonState) {
+        self.behind = false;
+        self.counts_known = false;
+        self.drop_gap_check(daemon);
+        self.phase = SyncPhase::Counts;
+        daemon.mirror_sync().set_out_of_touch(false);
+        daemon.mirror_sync().set_unsettled(true);
+        // What only the iPad link carries is not in the dump and can't be read
+        // again.
+        doubt_mirrored(daemon, |addr| addr.parameter.to_gp_osc_suffix().is_none()).await;
+        crate::console::snapshot_engine::note_desk_changed(&daemon.console_load_suppression);
+        self.ask_counts(sender).await;
+    }
+
+    async fn ask_counts(&mut self, sender: &OscSender) {
+        self.counts_asked = Instant::now();
+        send_system(sender, SystemCommand::ChannelCountsQuery).await;
+    }
+
+    async fn ask_dump(&mut self, sender: &OscSender, daemon: &DaemonState) {
+        self.drop_gap_check(daemon);
+        daemon.mirror_sync().set_unsettled(true);
+        send_system(sender, SystemCommand::Resend).await;
+        // The progress line. The estimate uses the channel counts just
+        // received; the bar fills as values come in and snaps to 100 % when
+        // the dump has landed. A running recall keeps the line to itself.
+        let progress = &daemon.recall_progress;
+        if !(progress.is_active() && progress.kind() == RecallKind::Recall) {
+            let total = estimate_expected_param_count(&daemon.state.read().await.config);
+            progress.begin(RecallKind::Dump, total);
+        }
+        self.phase = SyncPhase::Dump(DumpProgress::new(Instant::now()));
+    }
+
+    /// The desk gave its channel counts. A repeat of known ones asks nothing.
+    async fn on_counts(&mut self, sender: &OscSender, daemon: &DaemonState) {
+        if !std::mem::replace(&mut self.counts_known, true) {
+            info!("Channel counts received — requesting full state dump");
+            self.ask_dump(sender, daemon).await;
+        }
+    }
+
+    fn on_value(&mut self, addr: &crate::model::parameter::ParameterAddress, daemon: &DaemonState) {
+        if let SyncPhase::Dump(dump) = &mut self.phase {
+            dump.note(addr, Instant::now());
+            // A recall's values are counted by the recall engine on the send
+            // side, so only a dump's line advances here.
+            if daemon.recall_progress.is_active()
+                && daemon.recall_progress.kind() == RecallKind::Dump
+            {
+                daemon.recall_progress.bump();
+            }
+        } else if let Some(check) = &mut self.gap_check {
+            check.unanswered.remove(addr);
+        }
+    }
+
+    /// Offline mode: nothing can be sent or heard. The mirror stays unsettled,
+    /// on every link, until a dump has followed.
+    fn suspend(&mut self, daemon: &DaemonState) {
+        self.stop(daemon);
+        daemon.mirror_sync().set_unsettled(true);
+    }
+
+    /// Stop whatever is running and drop its progress line.
+    fn stop(&mut self, daemon: &DaemonState) {
+        self.phase = SyncPhase::Idle;
+        self.drop_gap_check(daemon);
+        daemon.mirror_sync().set_unsettled(false);
+        finish_dump_line(daemon);
+    }
+
+    /// Stop waiting for what the last dump left out, or a gang would stay
+    /// held for a value nobody expects any more.
+    fn drop_gap_check(&mut self, daemon: &DaemonState) {
+        if self.gap_check.take().is_some() {
+            daemon.mirror_sync().give_up_all();
+        }
+    }
+
+    /// The desk doesn't answer: start over at its first sign of life.
+    ///
+    /// An iPad link may still be up, and its moves have to go on working. So
+    /// the values are in doubt one by one, not the mirror as a whole.
+    async fn desk_lost(&mut self, daemon: &DaemonState) {
+        self.stop(daemon);
+        daemon.mirror_sync().set_out_of_touch(true);
+        if !std::mem::replace(&mut self.behind, true) {
+            doubt_mirrored(daemon, |_| true).await;
+        }
+    }
+
+    /// `alive`: the desk answers at present.
+    async fn tick(
+        &mut self,
+        alive: bool,
+        sender: &OscSender,
+        daemon: &DaemonState,
+        cancel: &CancellationToken,
+    ) {
+        let now = Instant::now();
+        if self.gap_check.as_ref().is_some_and(|c| now >= c.due)
+            && let Some(check) = self.gap_check.take()
+        {
+            daemon.mirror_sync().give_up_all();
+            report_dump_gaps(&check);
+        }
+
+        let waited = now.saturating_duration_since(self.counts_asked);
+        match &self.phase {
+            SyncPhase::Idle => {}
+            SyncPhase::Counts => {
+                if waited >= COUNTS_TIMEOUT {
+                    warn!("Channel counts not received within 3s — proceeding with resend anyway");
+                    self.ask_dump(sender, daemon).await;
+                }
+            }
+            SyncPhase::Dump(dump) => match dump.phase(now) {
+                DumpPhase::Running => {}
+                DumpPhase::Landed => {
+                    self.empty_dumps = 0;
+                    let gaps = ask_for_dump_gaps(dump, sender, daemon, cancel).await;
+                    self.stop(daemon);
+                    self.gap_check = gaps;
+                    crate::console::snapshot_engine::note_desk_changed(
+                        &daemon.console_load_suppression,
+                    );
+                }
+                DumpPhase::NoShow => {
+                    if !alive {
+                        self.desk_lost(daemon).await;
+                    } else if self.empty_dumps < EMPTY_DUMP_RETRIES {
+                        self.empty_dumps += 1;
+                        warn!("The desk answers but sent no values — asking again");
+                        self.start(sender, daemon).await;
+                        return;
+                    } else {
+                        // Give up, and go by what the desk reports from now on.
+                        doubt_mirrored(daemon, |addr| !dump.brought(addr)).await;
+                        self.stop(daemon);
+                    }
+                }
+            },
+        }
+
+        // The query or its answer got lost, or the desk was still starting.
+        // Without the counts, group writes go to the wrong bus numbers.
+        if alive && !self.counts_known && waited >= COUNTS_RETRY {
+            self.ask_counts(sender).await;
+        }
+    }
+}
+
+/// Mark mirrored values that nothing has confirmed.
+pub(super) async fn doubt_mirrored(
+    daemon: &DaemonState,
+    which: impl Fn(&crate::model::parameter::ParameterAddress) -> bool,
+) {
+    let state = daemon.state.read().await;
+    daemon.mirror_sync().doubt(
+        state
+            .iter_parameters()
+            .map(|(addr, _)| addr)
+            .filter(|addr| which(addr))
+            .cloned(),
+    );
+}
+
+/// End the dump's progress line, leaving a recall's alone.
+fn finish_dump_line(daemon: &DaemonState) {
+    if daemon.recall_progress.is_active() && daemon.recall_progress.kind() == RecallKind::Dump {
+        daemon.recall_progress.finish();
+    }
+}
+
 /// Main state mirror loop.
 ///
-/// On startup: send `/console/resend` and `/console/channel/counts` to populate
-/// the parameter database and the bus layout. While running:
+/// Starts by filling the mirror (see [`Resync`]). While running:
 ///   - Any inbound message updates `last_inbound_at` and clears `unanswered_pings`.
 ///   - When idle for `IDLE_THRESHOLD`, the loop sends `/console/ping` every `PING_INTERVAL`.
-///   - After `MAX_UNANSWERED_PINGS` consecutive pings without a reply, fire one
-///     `/console/resend` as a recovery refresh; reset the counter and re-arm.
-///   - If pings still go unanswered after the recovery resend, mark health as `Lost`.
+///   - After `MAX_UNANSWERED_PINGS` consecutive pings without a reply, the
+///     mirror is filled again as a recovery refresh.
+///   - If pings still go unanswered after that, health is `Lost`, and the
+///     mirror is filled again as soon as the desk answers.
+///   - When Offline mode ends, the mirror is filled again too.
 async fn run_loop(
     sender: OscSender,
     mut rx: tokio::sync::mpsc::Receiver<ReceivedOscMessage>,
@@ -174,63 +406,10 @@ async fn run_loop(
     // A layout restored from the show file applies until discovery replaces it.
     publish_bus_layout(&sender, &daemon.state.read().await.config);
 
-    // Step 1: Query channel counts and wait for the reply before requesting
-    // the full state dump. This ensures the config is populated so the UI
-    // can display the correct channel counts and send counts.
-    send_system(&sender, SystemCommand::ChannelCountsQuery).await;
-
-    let mut counts_received = false;
-    let counts_timeout = Instant::now() + Duration::from_secs(3);
-
-    while !counts_received && Instant::now() < counts_timeout {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!("Connection cancelled during channel counts wait");
-                return;
-            }
-            Some(msg) = rx.recv() => {
-                if daemon.offline_mode.load(Ordering::Relaxed) {
-                    debug!(path = %msg.path, "Inbound OSC dropped (offline mode)");
-                    continue;
-                }
-                let parsed = parse::parse_gp_osc(&msg.path, &msg.args);
-                if matches!(parsed, ParsedOscMessage::Unknown(_)) {
-                    unplaced.note(&msg, None);
-                }
-                process_message(&parsed, &daemon, &sender).await;
-                // The console answered — the link is real.
-                ever_confirmed = true;
-                set_health(&daemon.state, ConnectionHealth::Connected).await;
-                match &parsed {
-                    ParsedOscMessage::ChannelCounts { .. } | ParsedOscMessage::DiscoveryCount { .. } => {
-                        counts_received = true;
-                        info!("Channel counts received — requesting full state dump");
-                    }
-                    _ => {}
-                }
-            }
-            _ = time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
-
-    if !counts_received {
-        warn!("Channel counts not received within 3s — proceeding with resend anyway");
-    }
-
-    // Step 2: Request full state dump now that config is populated.
-    send_system(&sender, SystemCommand::Resend).await;
-    // Start the progress line for the dump. The estimate uses the channel
-    // counts we just received; the bar fills as params flood in and snaps to
-    // 100 % when the inbound stream plateaus (tick arm below).
-    {
-        let total = estimate_expected_param_count(&daemon.state.read().await.config);
-        daemon.recall_progress.begin(RecallKind::Dump, total);
-    }
-    // When the current dump began, so the completion logic can tell "the flood
-    // hasn't started yet" (handshake delay) from "the flood finished".
-    let mut dump_begin: Option<Instant> = Some(Instant::now());
-    // Values the last dump left out and the desk has been asked for.
-    let mut gap_check: Option<GapCheck> = None;
+    let mut offline = OfflineWatch::default();
+    offline.back_online(&daemon.offline_mode);
+    let mut resync = Resync::new();
+    resync.start(&sender, &daemon).await;
 
     let mut last_inbound_at = Instant::now();
     let mut last_ping_at: Option<Instant> = None;
@@ -253,88 +432,31 @@ async fn run_loop(
                 return;
             }
 
-            // Process incoming OSC messages
-            msg = rx.recv() => {
-                // The receive loop only stops when cancelled; if it ever ends
-                // otherwise, say so rather than keep running deaf (audit M9).
-                let Some(msg) = msg else {
-                    warn!("GP OSC receive loop ended — marking link Lost");
-                    set_health(&daemon.state, ConnectionHealth::Lost).await;
-                    daemon.recall_progress.finish();
-                    return;
-                };
-                if daemon.offline_mode.load(Ordering::Relaxed) {
-                    debug!(path = %msg.path, "Inbound OSC dropped (offline mode)");
-                    continue;
-                }
-                let mix_types = {
-                    let s = daemon.state.read().await;
-                    if s.config.mix_output_types.is_empty() { None } else { Some(s.config.mix_output_types.clone()) }
-                };
-                let parsed = parse::parse_gp_osc_with_config(&msg.path, &msg.args, mix_types.as_deref());
-                if matches!(parsed, ParsedOscMessage::Unknown(_)) {
-                    unplaced.note(&msg, mix_types.as_deref());
-                }
-                process_message(&parsed, &daemon, &sender).await;
-
-                // Advance the dump progress bar per inbound parameter — only
-                // while a Dump op is active. A snapshot recall's inbound echoes
-                // are counted by the recall engine on the send side, so the
-                // `kind == Dump` guard keeps the two sources from double-counting.
-                if matches!(parsed, ParsedOscMessage::ParameterUpdate(..))
-                    && daemon.recall_progress.is_active()
-                    && daemon.recall_progress.kind() == RecallKind::Dump
-                {
-                    daemon.recall_progress.bump();
-                }
-
-                // Any inbound traffic counts as "alive": reset idle/ping bookkeeping.
-                last_inbound_at = Instant::now();
-                last_ping_at = None;
-                unanswered_pings = 0;
-                recovery_attempted = false;
-                ever_confirmed = true;
-                set_health(&daemon.state, ConnectionHealth::Connected).await;
-            }
-
-            // Idle / ping / recovery tick
+            // Idle / ping / recovery tick. Ahead of the messages: a desk that
+            // never stops sending must not keep a dump from ending.
             _ = tick_interval.tick() => {
                 // Picks up a layout the iPad link reported since the last tick.
                 publish_bus_layout(&sender, &daemon.state.read().await.config);
+                if offline.back_online(&daemon.offline_mode) {
+                    info!("Back online — reading the desk's state again");
+                    resync.start(&sender, &daemon).await;
+                    // The pings sent while offline never left, and whether
+                    // the desk is there has to be seen again.
+                    unanswered_pings = 0;
+                    recovery_attempted = false;
+                    last_inbound_at = Instant::now();
+                    last_ping_at = None;
+                    ever_confirmed = false;
+                    set_health(&daemon.state, ConnectionHealth::Connecting).await;
+                } else if daemon.offline_mode.load(Ordering::Relaxed) {
+                    resync.suspend(&daemon);
+                } else {
+                    let alive = ever_confirmed && unanswered_pings == 0;
+                    resync.tick(alive, &sender, &daemon, &cancel).await;
+                }
+
                 let now = Instant::now();
-                let idle_for = now.duration_since(last_inbound_at);
-
-                // Dump completion / abandonment. Crucially, do NOT finish before
-                // the flood has actually started: after `/console/resend` the
-                // desk can take a few seconds (handshake) to begin streaming, and
-                // finishing during that gap makes the bar flash and then sit out
-                // the real dump. So gate the plateau on having received at least
-                // one parameter; if none ever arrive, abandon after a generous
-                // wait so a non-responding desk can't leave a stuck 0 % bar.
-                if daemon.recall_progress.is_active()
-                    && daemon.recall_progress.kind() == RecallKind::Dump
-                {
-                    if daemon.recall_progress.done() > 0 {
-                        if idle_for >= Duration::from_millis(1000) {
-                            daemon.recall_progress.finish();
-                            dump_begin = None;
-                            gap_check = ask_for_dump_gaps(&sender, &daemon, &cancel).await;
-                        }
-                    } else if let Some(t) = dump_begin
-                        && now.duration_since(t) >= Duration::from_secs(12)
-                    {
-                        daemon.recall_progress.finish();
-                        dump_begin = None;
-                    }
-                }
-
-                if gap_check.as_ref().is_some_and(|check| now >= check.due)
-                    && let Some(check) = gap_check.take()
-                {
-                    report_dump_gaps(&check, &daemon).await;
-                }
-
-                if idle_for >= IDLE_THRESHOLD {
+                if now.duration_since(last_inbound_at) >= IDLE_THRESHOLD {
                     // Time to ping?
                     let ping_due = match last_ping_at {
                         None => true,
@@ -346,33 +468,31 @@ async fn run_loop(
                         last_ping_at = Some(now);
                         debug!(unanswered_pings, "GP OSC idle — sending /console/ping");
                         send_system(&sender, SystemCommand::Ping).await;
+                        // A desk that leaves pings unanswered may still answer
+                        // this. Without it, a quiet desk of that kind is sent
+                        // for a full dump over and over, holding the gangs.
+                        if unanswered_pings >= 2 {
+                            send_system(&sender, SystemCommand::ChannelCountsQuery).await;
+                        }
 
                         if unanswered_pings >= MAX_UNANSWERED_PINGS {
                             if !recovery_attempted {
                                 warn!(
                                     unanswered_pings,
-                                    "GP OSC unresponsive — issuing recovery /console/resend"
+                                    "GP OSC unresponsive — asking for the full state again"
                                 );
-                                send_system(&sender, SystemCommand::Resend).await;
-                                // Recovery resend re-floods the state — drive a
-                                // fresh dump bar so the operator sees it refill.
-                                {
-                                    let total = estimate_expected_param_count(
-                                        &daemon.state.read().await.config,
-                                    );
-                                    daemon.recall_progress.begin(RecallKind::Dump, total);
-                                }
-                                dump_begin = Some(now);
+                                resync.start(&sender, &daemon).await;
                                 recovery_attempted = true;
                                 unanswered_pings = 0; // re-arm; new pings count fresh
                                 set_health(&daemon.state, ConnectionHealth::Stale).await;
                             } else {
                                 warn!("GP OSC still unresponsive after recovery resend — marking link Lost");
                                 set_health(&daemon.state, ConnectionHealth::Lost).await;
-                                // Link is dead — clear any lingering dump bar.
-                                daemon.recall_progress.finish();
-                                dump_begin = None;
+                                resync.desk_lost(&daemon).await;
                             }
+                        } else if recovery_attempted {
+                            // Stale until the desk says something: green again
+                            // here unlocked the monitors of a dead desk.
                         } else if ever_confirmed {
                             // Pinging but threshold not yet hit. Only an
                             // established link earns the optimistic green
@@ -384,6 +504,55 @@ async fn run_loop(
                         }
                     }
                 }
+            }
+
+            // Process incoming OSC messages
+            msg = rx.recv() => {
+                // The receive loop only stops when cancelled; if it ever ends
+                // otherwise, say so rather than keep running deaf (audit M9).
+                let Some(msg) = msg else {
+                    warn!("GP OSC receive loop ended — marking link Lost");
+                    set_health(&daemon.state, ConnectionHealth::Lost).await;
+                    resync.stop(&daemon);
+                    return;
+                };
+                let back_online = offline.back_online(&daemon.offline_mode);
+                if daemon.offline_mode.load(Ordering::Relaxed) {
+                    debug!(path = %msg.path, "Inbound OSC dropped (offline mode)");
+                    continue;
+                }
+                // Before the message is processed, so that a value in it is
+                // taken as part of the new picture and not as a move away from
+                // the old one.
+                if back_online || resync.behind {
+                    info!(back_online, "Reading the desk's state again");
+                    resync.start(&sender, &daemon).await;
+                }
+
+                let mix_types = {
+                    let s = daemon.state.read().await;
+                    if s.config.mix_output_types.is_empty() { None } else { Some(s.config.mix_output_types.clone()) }
+                };
+                let parsed = parse::parse_gp_osc_with_config(&msg.path, &msg.args, mix_types.as_deref());
+                if matches!(parsed, ParsedOscMessage::Unknown(_)) {
+                    unplaced.note(&msg, mix_types.as_deref());
+                }
+                process_message(&parsed, &daemon, &sender).await;
+                match &parsed {
+                    ParsedOscMessage::ParameterUpdate(addr, _) => resync.on_value(addr, &daemon),
+                    ParsedOscMessage::ChannelCounts { .. } | ParsedOscMessage::DiscoveryCount { .. } => {
+                        resync.on_counts(&sender, &daemon).await;
+                    }
+                    _ => {}
+                }
+
+                // Any inbound traffic counts as "alive": reset idle/ping bookkeeping.
+                last_inbound_at = Instant::now();
+                last_ping_at = None;
+                unanswered_pings = 0;
+                recovery_attempted = false;
+                ever_confirmed = true;
+                set_health(&daemon.state, ConnectionHealth::Connected).await;
             }
 
             // Periodically log state mirror size
@@ -426,7 +595,8 @@ const GAP_QUERY_SETTLE: Duration = Duration::from_secs(2);
 
 /// Queries sent for what a dump left out, and when to count the answers.
 struct GapCheck {
-    asked: Vec<crate::model::parameter::ParameterAddress>,
+    asked: usize,
+    unanswered: std::collections::HashSet<crate::model::parameter::ParameterAddress>,
     due: Instant,
 }
 
@@ -437,25 +607,46 @@ struct GapCheck {
 ///
 /// [`dump_gaps`]: crate::console::dump_gaps
 async fn ask_for_dump_gaps(
+    dump: &DumpProgress,
     sender: &OscSender,
     daemon: &DaemonState,
     cancel: &CancellationToken,
 ) -> Option<GapCheck> {
     use crate::console::dump_gaps;
 
-    let mut missing = dump_gaps::missing_after_dump(&*daemon.state.read().await);
-    if missing.is_empty() {
-        info!("State dump complete: nothing missing");
-        return None;
-    }
+    let mut missing =
+        dump_gaps::missing_after_dump(&*daemon.state.read().await, |addr| dump.brought(addr));
     let found = missing.len();
     missing.truncate(GAP_QUERY_LIMIT);
+    // Values from before that the dump did not bring may only be late. They
+    // are waited for like the ones asked for, and in doubt after that.
+    let late: Vec<_> = daemon
+        .state
+        .read()
+        .await
+        .iter_parameters()
+        .map(|(addr, _)| addr)
+        .filter(|addr| addr.parameter.to_gp_osc_suffix().is_some() && !dump.brought(addr))
+        .cloned()
+        .collect();
     let layout = sender.bus_layout().get();
     let queries: Vec<String> = missing
         .iter()
         .filter_map(|addr| crate::osc::encode::encode_parameter_query(addr, layout.as_deref()))
         .map(|(path, _)| path)
         .collect();
+    let any_late = !late.is_empty();
+    daemon
+        .mirror_sync()
+        .await_values(missing.iter().cloned().chain(late));
+    if found == 0 {
+        info!("State dump complete: nothing missing");
+        return any_late.then(|| GapCheck {
+            asked: 0,
+            unanswered: Default::default(),
+            due: Instant::now() + GAP_QUERY_SETTLE,
+        });
+    }
     info!(
         missing = found,
         asking = queries.len(),
@@ -478,26 +669,22 @@ async fn ask_for_dump_gaps(
         }
     });
     Some(GapCheck {
-        asked: missing,
+        asked: missing.len(),
+        unanswered: missing.into_iter().collect(),
         due,
     })
 }
 
 /// Log how many of the values asked for after a dump the desk supplied.
-async fn report_dump_gaps(check: &GapCheck, daemon: &DaemonState) {
-    let unanswered: Vec<_> = {
-        let state = daemon.state.read().await;
-        check
-            .asked
-            .iter()
-            .filter(|addr| state.get(addr).is_none())
-            .cloned()
-            .collect()
-    };
-    let answered = check.asked.len() - unanswered.len();
-    if unanswered.is_empty() {
+fn report_dump_gaps(check: &GapCheck) {
+    if check.asked == 0 {
+        return;
+    }
+    let answered = check.asked - check.unanswered.len();
+    if check.unanswered.is_empty() {
         info!(answered, "The desk supplied every value the dump left out");
     } else {
+        let unanswered: Vec<_> = check.unanswered.iter().cloned().collect();
         warn!(
             answered,
             unanswered = unanswered.len(),
@@ -764,7 +951,7 @@ pub(crate) mod test_support {
             dirty_tracker,
             offline_mode: Arc::new(AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,
@@ -847,5 +1034,544 @@ mod tests {
             (10_000..=13_500).contains(&est),
             "dump estimate {est} not close to the desk-reported 11737"
         );
+    }
+
+    // ── A desk on loopback behind the real run_loop ──
+
+    use crate::model::channel::ChannelId;
+    use crate::model::config::ConsoleConfig;
+    use crate::model::gang::GangGroup;
+    use crate::model::parameter::{
+        ParameterAddress, ParameterPath, ParameterSection, ParameterValue,
+    };
+    use crate::osc::client::OscClient;
+    use rosc::{OscMessage, OscPacket, OscType};
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::net::UdpSocket;
+
+    #[derive(Default)]
+    struct DeskInner {
+        powered: bool,
+        app: Option<SocketAddr>,
+        values: BTreeMap<String, f32>,
+        /// Every request that reached a powered desk without arguments.
+        requests: Vec<String>,
+        /// Every value write that reached a powered desk.
+        writes: Vec<(String, f32)>,
+    }
+
+    /// Stands in for an S21 on GP OSC: answers counts, ping and resend, takes
+    /// writes without echoing them.
+    #[derive(Clone)]
+    struct FakeDesk {
+        socket: Arc<UdpSocket>,
+        inner: Arc<Mutex<DeskInner>>,
+    }
+
+    impl FakeDesk {
+        async fn start(powered: bool, values: &[(ParameterAddress, f32)]) -> Self {
+            let desk = Self {
+                socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                inner: Arc::new(Mutex::new(DeskInner {
+                    powered,
+                    // Enough other channels for the dump to look like one.
+                    values: (3..=48)
+                        .flat_map(|n| {
+                            [
+                                (input(n, ParameterPath::Fader), -10.0),
+                                (input(n, ParameterPath::Pan), 0.0),
+                            ]
+                        })
+                        .chain(values.iter().cloned())
+                        .map(|(a, v)| (path_of(&a), v))
+                        .collect(),
+                    ..Default::default()
+                })),
+            };
+            let d = desk.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok((n, from)) = d.socket.recv_from(&mut buf).await {
+                    let (_, packet) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+                    let OscPacket::Message(msg) = packet else {
+                        continue;
+                    };
+                    let replies = d.inner.lock().unwrap().handle(from, msg);
+                    for (path, args) in replies {
+                        d.send(from, &path, args).await;
+                    }
+                }
+            });
+            desk
+        }
+
+        async fn send(&self, to: SocketAddr, path: &str, args: Vec<OscType>) {
+            let packet = OscPacket::Message(OscMessage {
+                addr: path.into(),
+                args,
+            });
+            let bytes = rosc::encoder::encode(&packet).unwrap();
+            self.socket.send_to(&bytes, to).await.unwrap();
+        }
+
+        /// The operator moves a control on the desk.
+        async fn operator_moves(&self, addr: &ParameterAddress, value: f32) {
+            let path = path_of(addr);
+            let app = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.values.insert(path.clone(), value);
+                inner.app.expect("the app has spoken to the desk")
+            };
+            self.send(app, &path, vec![OscType::Float(value)]).await;
+        }
+
+        fn value(&self, addr: &ParameterAddress) -> f32 {
+            self.inner.lock().unwrap().values[&path_of(addr)]
+        }
+
+        fn writes(&self) -> Vec<(String, f32)> {
+            self.inner.lock().unwrap().writes.clone()
+        }
+
+        fn requests(&self, path: &str) -> usize {
+            let inner = self.inner.lock().unwrap();
+            inner.requests.iter().filter(|p| *p == path).count()
+        }
+    }
+
+    impl DeskInner {
+        fn handle(&mut self, from: SocketAddr, msg: OscMessage) -> Vec<(String, Vec<OscType>)> {
+            if !self.powered {
+                return vec![];
+            }
+            self.app = Some(from);
+            if let Some(OscType::Float(v)) = msg.args.first() {
+                self.values.insert(msg.addr.clone(), *v);
+                self.writes.push((msg.addr, *v));
+                return vec![];
+            }
+            self.requests.push(msg.addr.clone());
+            match msg.addr.as_str() {
+                "/console/channel/counts" => vec![(
+                    msg.addr,
+                    // 10 auxes: not the app's default split of 8.
+                    [48, 10, 8, 10, 8, 1].map(OscType::Int).to_vec(),
+                )],
+                "/console/ping" => vec![("/console/pong".into(), vec![])],
+                "/console/resend" => self
+                    .values
+                    .iter()
+                    .map(|(p, v)| (p.clone(), vec![OscType::Float(*v)]))
+                    .collect(),
+                _ => vec![],
+            }
+        }
+    }
+
+    fn input(n: u16, parameter: ParameterPath) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter,
+        }
+    }
+
+    fn path_of(addr: &ParameterAddress) -> String {
+        crate::osc::encode::encode_parameter(addr, &ParameterValue::Float(0.0))
+            .unwrap()
+            .0
+    }
+
+    /// Everything the GUI wires for a GP link, aimed at `desk`: the engines
+    /// share the connection's sender. Optionally a Relative gang of Input 1
+    /// and 2, and Input 1's pan linked to aux 1.
+    async fn connect_to(
+        desk: &FakeDesk,
+        gang_paused: Option<bool>,
+        pan_link: bool,
+    ) -> (DaemonState, OscSender, CancellationToken) {
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let mut daemon = test_support::daemon_with_state(state.clone()).await;
+        let cancel = CancellationToken::new();
+        let client = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            desk.socket.local_addr().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (mut sender, rx) = client.into_parts_with_log(None, cancel.clone());
+        sender.set_offline_flag(daemon.offline_mode.clone());
+        daemon.gang_engine = Arc::new(RwLock::new(GangEngine::new(state.clone(), sender.clone())));
+        let mut bindings = crate::model::pan_link::PanLinkBindings::default();
+        if pan_link {
+            bindings.set_active(1, 1, true);
+        }
+        daemon.pan_link_engine = Arc::new(RwLock::new(PanLinkEngine::new(
+            state,
+            sender.clone(),
+            Arc::new(RwLock::new(bindings)),
+            daemon.dirty_tracker.clone(),
+            daemon.gang_manager.clone(),
+        )));
+        if let Some(paused) = gang_paused {
+            let mut gang = GangGroup::new(
+                "pair".into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                [ParameterSection::FaderMutePan].into(),
+            );
+            assert_eq!(gang.mode, crate::model::gang::GangMode::Relative);
+            gang.paused = paused;
+            daemon.gang_manager.write().await.add_group(gang);
+        }
+        ConnectionManager::connect_from_parts(sender.clone(), rx, daemon.clone(), cancel.clone());
+        (daemon, sender, cancel)
+    }
+
+    /// Audit console-link-12: until the counts reply, a known bus layout is
+    /// used and not the default one of 8 auxes.
+    #[tokio::test]
+    async fn buses_heard_before_the_counts_follow_the_known_layout() {
+        let config = ConsoleConfig {
+            mix_output_types: (0..24).map(|i| i < 10).collect(),
+            ..Default::default()
+        };
+        let state = Arc::new(RwLock::new(ConsoleState::new(config)));
+        let daemon = test_support::daemon_with_state(state).await;
+        // A desk that never gives its counts.
+        let desk = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            desk.local_addr().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (sender, rx) = client.into_parts_with_log(None, cancel.clone());
+        ConnectionManager::connect_from_parts(sender, rx, daemon.clone(), cancel.clone());
+
+        let (_, app) = desk.recv_from(&mut [0u8; 256]).await.unwrap();
+        let aux9 = ChannelId::from_gp_osc_number_with_config(78, None);
+        assert_ne!(aux9, Some(ChannelId::Aux(9)), "the default split");
+        let packet = OscPacket::Message(OscMessage {
+            addr: "/channel/78/fader".into(),
+            args: vec![OscType::Float(-7.0)],
+        });
+        desk.send_to(&rosc::encoder::encode(&packet).unwrap(), app)
+            .await
+            .unwrap();
+        wait_health(&daemon, ConnectionHealth::Connected, 2).await;
+        let addr = ParameterAddress {
+            channel: ChannelId::Aux(9),
+            parameter: ParameterPath::Fader,
+        };
+        assert_eq!(mirrored(&daemon, &addr).await, Some(-7.0));
+        cancel.cancel();
+    }
+
+    async fn mirrored(daemon: &DaemonState, addr: &ParameterAddress) -> Option<f32> {
+        match daemon.state.read().await.get(addr) {
+            Some(ParameterValue::Float(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Wait (up to `secs`) until the link has this health.
+    async fn wait_health(daemon: &DaemonState, health: ConnectionHealth, secs: u64) {
+        let started = Instant::now();
+        while daemon.state.read().await.health != health {
+            assert!(
+                started.elapsed() < Duration::from_secs(secs),
+                "setup: the link never became {health:?}"
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until the app has asked for the dump, then let it land.
+    async fn dump_lands(desk: &FakeDesk, daemon: &DaemonState) {
+        let started = Instant::now();
+        while desk.requests("/console/resend") == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "no resend");
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        while daemon.mirror_sync().is_unsettled() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no end");
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Audit ganging-macros-1: the dump the app asks for on connect isn't an
+    /// operator move, so a gang must not answer it by writing to the desk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_dump_does_not_move_ganged_faders() {
+        let (f1, f2) = (
+            input(1, ParameterPath::Fader),
+            input(2, ParameterPath::Fader),
+        );
+        let levels = [(f1.clone(), -5.0), (f2.clone(), -20.0)];
+
+        // Control: the same dump with the gang paused writes nothing.
+        let desk = FakeDesk::start(true, &levels).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, Some(true), false).await;
+        dump_lands(&desk, &daemon).await;
+        assert_eq!(desk.writes(), vec![], "control");
+        assert_eq!(mirrored(&daemon, &f1).await, Some(-5.0), "control");
+        assert_eq!(mirrored(&daemon, &f2).await, Some(-20.0), "control");
+        cancel.cancel();
+
+        let desk = FakeDesk::start(true, &levels).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, Some(false), false).await;
+        dump_lands(&desk, &daemon).await;
+        cancel.cancel();
+        assert_eq!(
+            (desk.writes(), desk.value(&f1), desk.value(&f2)),
+            (vec![], -5.0, -20.0),
+            "nobody touched the desk: (writes received, In1, In2)"
+        );
+    }
+
+    /// Audit ganging-macros-1, pan link: nor may the dump overwrite the send
+    /// pans of bound auxes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_dump_does_not_overwrite_linked_send_pans() {
+        let (pan, send_pan) = (
+            input(1, ParameterPath::Pan),
+            input(1, ParameterPath::SendPan(1)),
+        );
+        let pans = [(pan.clone(), 0.3), (send_pan.clone(), -0.7)];
+
+        let desk = FakeDesk::start(true, &pans).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, None, false).await;
+        dump_lands(&desk, &daemon).await;
+        assert_eq!(desk.writes(), vec![], "control: no binding");
+        cancel.cancel();
+
+        let desk = FakeDesk::start(true, &pans).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, None, true).await;
+        dump_lands(&desk, &daemon).await;
+        cancel.cancel();
+        assert_eq!(
+            (desk.writes(), desk.value(&send_pan)),
+            (vec![], -0.7),
+            "nobody touched the desk: (writes received, In1 aux 1 send pan)"
+        );
+    }
+
+    /// Audit ganging-macros-2: drift while Offline must not be applied to the
+    /// siblings by the first move after going back Online. The toggle in
+    /// `app.rs` only stores the flag, as here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_drift_is_not_pushed_to_ganged_siblings() {
+        let (f1, f2) = (
+            input(1, ParameterPath::Fader),
+            input(2, ParameterPath::Fader),
+        );
+        let desk = FakeDesk::start(true, &[(f1.clone(), -20.0), (f2.clone(), -20.0)]).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, Some(false), false).await;
+        dump_lands(&desk, &daemon).await;
+        let settle = || time::sleep(Duration::from_millis(400));
+
+        // Control: online, a 0.5 dB move takes the sibling 0.5 dB along.
+        desk.operator_moves(&f1, -19.5).await;
+        settle().await;
+        assert_eq!(desk.value(&f2), -19.5, "control");
+
+        daemon.offline_mode.store(true, Ordering::Relaxed);
+        desk.operator_moves(&f1, 0.0).await;
+        settle().await;
+        assert_eq!(desk.value(&f2), -19.5, "control: nothing sent offline");
+        let resends = desk.requests("/console/resend");
+        daemon.offline_mode.store(false, Ordering::Relaxed);
+        // The app notices within a second and reads the desk again.
+        time::sleep(Duration::from_millis(1_200)).await;
+        dump_lands(&desk, &daemon).await;
+        let mirror_after_online = mirrored(&daemon, &f1).await;
+        let new_resends = desk.requests("/console/resend") - resends;
+
+        desk.operator_moves(&f1, 0.5).await;
+        settle().await;
+        cancel.cancel();
+        let in2 = desk.value(&f2);
+        assert!(
+            (in2 - -19.0).abs() < 0.11,
+            "In1 was nudged 0.5 dB, so In2 should go from -19.5 to -19.0; the desk has {in2} \
+             (In1 mirror after going online {mirror_after_online:?}, desk had 0.0; \
+             resends since: {new_resends})"
+        );
+    }
+
+    /// What the app knows some time after the dot has turned green again.
+    async fn state_after_desk_returns(desk: &FakeDesk, daemon: &DaemonState) -> (usize, usize) {
+        // Once in doubt it isn't called live again: that unlocked the monitors
+        // of a dead desk for a few seconds.
+        let (started, mut stale) = (Instant::now(), false);
+        loop {
+            let health = daemon.state.read().await.health;
+            if health == ConnectionHealth::Lost {
+                break;
+            }
+            stale |= health == ConnectionHealth::Stale;
+            assert!(!stale || !health.is_live(), "{health:?} after Stale");
+            assert!(started.elapsed() < Duration::from_secs(30), "never Lost");
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        let before = (
+            desk.requests("/console/channel/counts"),
+            desk.requests("/console/resend"),
+        );
+        desk.inner.lock().unwrap().powered = true;
+        wait_health(daemon, ConnectionHealth::Connected, 10).await;
+        time::sleep(Duration::from_secs(6)).await;
+        (
+            desk.requests("/console/channel/counts") - before.0,
+            desk.requests("/console/resend") - before.1,
+        )
+    }
+
+    /// Audit console-link-2 (a): the desk is powered on after the app.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desk_powered_on_late_is_synced() {
+        let f1 = input(1, ParameterPath::Fader);
+        let group1 = ParameterAddress {
+            channel: ChannelId::Group(1),
+            parameter: ParameterPath::Fader,
+        };
+        let group1_path = |tx: &OscSender| {
+            let layout = tx.bus_layout().get();
+            crate::osc::encode::encode_parameter_with_config(
+                &group1,
+                &ParameterValue::Float(0.0),
+                layout.as_deref(),
+            )
+            .unwrap()
+            .0
+        };
+
+        // Control: this desk, on from the start, is mirrored.
+        let desk = FakeDesk::start(true, &[(f1.clone(), -7.0)]).await;
+        let (daemon, tx, cancel) = connect_to(&desk, None, false).await;
+        dump_lands(&desk, &daemon).await;
+        assert_eq!(mirrored(&daemon, &f1).await, Some(-7.0), "control");
+        assert_eq!(daemon.state.read().await.config.aux_output_count, 10);
+        let right_path = group1_path(&tx);
+        cancel.cancel();
+
+        let desk = FakeDesk::start(false, &[(f1.clone(), -7.0)]).await;
+        let (daemon, tx, cancel) = connect_to(&desk, None, false).await;
+        let (counts, resends) = state_after_desk_returns(&desk, &daemon).await;
+        cancel.cancel();
+        let auxes = daemon.state.read().await.config.aux_output_count;
+        assert_eq!(
+            (mirrored(&daemon, &f1).await, auxes, group1_path(&tx)),
+            (Some(-7.0), 10, right_path),
+            "(In1 mirror, aux count, Group 1 write path) with the link Connected for 6 s; \
+             pings answered {}, counts queries {counts}, resends {resends} since power-on",
+            desk.requests("/console/ping")
+        );
+    }
+
+    /// Audit console-link-2 (b): the desk drops off mid-show and comes back
+    /// with other values.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebooted_desk_is_resynced() {
+        let f1 = input(1, ParameterPath::Fader);
+        let desk = FakeDesk::start(true, &[(f1.clone(), -7.0)]).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, None, false).await;
+        dump_lands(&desk, &daemon).await;
+        assert_eq!(mirrored(&daemon, &f1).await, Some(-7.0), "control");
+
+        {
+            let mut inner = desk.inner.lock().unwrap();
+            inner.powered = false;
+            inner.values.insert(path_of(&f1), 0.0);
+        }
+        let (counts, resends) = state_after_desk_returns(&desk, &daemon).await;
+        cancel.cancel();
+        assert_eq!(
+            mirrored(&daemon, &f1).await,
+            Some(0.0),
+            "In1 mirror with the link Connected for 6 s; \
+             counts queries {counts}, resends {resends} since the desk came back"
+        );
+    }
+
+    /// The first move after going back Online, before the app has read the
+    /// desk again: the old values say nothing about how far it moved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_during_the_resync_does_not_reach_the_siblings() {
+        let (f1, f2) = (
+            input(1, ParameterPath::Fader),
+            input(2, ParameterPath::Fader),
+        );
+        let desk = FakeDesk::start(true, &[(f1.clone(), -20.0), (f2.clone(), -20.0)]).await;
+        let (daemon, _tx, cancel) = connect_to(&desk, Some(false), false).await;
+        dump_lands(&desk, &daemon).await;
+
+        daemon.offline_mode.store(true, Ordering::Relaxed);
+        desk.operator_moves(&f1, 0.0).await;
+        time::sleep(Duration::from_millis(200)).await;
+        daemon.offline_mode.store(false, Ordering::Relaxed);
+        desk.operator_moves(&f1, 0.5).await;
+        time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(desk.writes(), vec![]);
+
+        // Once it has, the gang works again.
+        dump_lands(&desk, &daemon).await;
+        desk.operator_moves(&f1, 1.5).await;
+        time::sleep(Duration::from_millis(400)).await;
+        cancel.cancel();
+        assert_eq!(desk.value(&f2), -19.0);
+    }
+
+    /// The dump's progress ends, and the gangs come back, although the
+    /// operator never stops riding a fader.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn riding_a_fader_does_not_hold_the_gangs() {
+        let (f1, f2) = (
+            input(1, ParameterPath::Fader),
+            input(2, ParameterPath::Fader),
+        );
+        let desk = FakeDesk::start(true, &[(f1.clone(), -20.0), (f2.clone(), -20.0)]).await;
+        let (_daemon, _tx, cancel) = connect_to(&desk, Some(false), false).await;
+        let started = Instant::now();
+        while desk.requests("/console/resend") == 0 {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut level = -20.0;
+        while desk.writes().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "the gang never came back"
+            );
+            level += 0.05;
+            desk.operator_moves(&f1, level).await;
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        assert!(
+            desk.value(&f2) < -19.5,
+            "only the moves since: {}",
+            desk.value(&f2)
+        );
+    }
+
+    /// A desk that answers but sends no values yet is asked again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_dump_is_asked_for_again() {
+        let desk = FakeDesk::start(true, &[]).await;
+        let held = std::mem::take(&mut desk.inner.lock().unwrap().values);
+        let (daemon, _tx, cancel) = connect_to(&desk, None, false).await;
+        time::sleep(Duration::from_secs(4)).await;
+        desk.inner.lock().unwrap().values = held;
+        let f3 = input(3, ParameterPath::Fader);
+        let started = Instant::now();
+        while mirrored(&daemon, &f3).await.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never asked");
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        cancel.cancel();
     }
 }

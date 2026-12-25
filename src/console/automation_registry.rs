@@ -20,6 +20,9 @@
 //! - Lock discipline: a `std::sync::Mutex` LEAF lock, held only for an O(1) map
 //!   op and never across an `.await` — so the inbound hot path can never
 //!   reintroduce the reader-starvation that froze App→Console.
+//! - The registry also keeps the [`RecallPlan`]: the end values the current
+//!   recall still owes the desk. It is here because the same two events shrink
+//!   both: a value landing, and the operator taking a control.
 //! - Per-recall `generation` stamping: a slow task from a previous cue that
 //!   calls `note_sent`/`is_active` after a fresh `begin_recall` is a no-op, so
 //!   overrides never leak across cues.
@@ -31,6 +34,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::time::Duration;
+
+use uuid::Uuid;
 
 use crate::model::parameter::{ParameterAddress, ParameterValue};
 
@@ -76,6 +81,65 @@ pub enum Override {
 pub struct AutomationRegistry {
     generation: AtomicU64,
     inner: Mutex<HashMap<ParameterAddress, AutoEntry>>,
+    plan: Mutex<RecallPlan>,
+}
+
+/// End values the current recall, and any it superseded, still owe the desk.
+///
+/// A recall that supersedes an unfinished one sends what is left of it at
+/// once, so the desk ends up as if the cues had been played in order. The plan
+/// used to keep every value until its recall was over. So a cue fired during a
+/// long fade put back faders the operator had moved since (audit 2026-12-25,
+/// recall-2).
+#[derive(Default)]
+struct RecallPlan {
+    /// Generation of the recall that owns it; 0 for one that never started.
+    owner: u64,
+    /// The snapshot of the last recall that added to it.
+    snapshot: Option<Uuid>,
+    next: usize,
+    /// Where the owner's own values start; the ones before are inherited.
+    own_from: usize,
+    /// With the order they are to be sent in.
+    owed: HashMap<ParameterAddress, (usize, ParameterValue)>,
+    /// A console memory not fired yet, and its place in that order: it goes
+    /// over the values before it, and under those after.
+    memory: Option<(i32, usize)>,
+}
+
+impl RecallPlan {
+    fn add(&mut self, values: &[(ParameterAddress, ParameterValue)]) {
+        for (addr, value) in values {
+            self.owed.insert(addr.clone(), (self.next, value.clone()));
+            self.next += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.owed.clear();
+        self.memory = None;
+        self.snapshot = None;
+    }
+
+    /// The values owed before place `end`.
+    fn in_order(&self, end: usize) -> Vec<(ParameterAddress, ParameterValue)> {
+        let mut list: Vec<_> = self.owed.iter().filter(|(_, (n, _))| *n < end).collect();
+        list.sort_by_key(|(_, (n, _))| *n);
+        list.into_iter()
+            .map(|(a, (_, v))| (a.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// What a recall takes over from the unfinished one it supersedes.
+#[derive(Default)]
+pub struct Inherited {
+    /// Values it doesn't cover itself, to be sent before its own.
+    pub rest: Vec<(ParameterAddress, ParameterValue)>,
+    /// Values it does cover: where those controls were on their way to.
+    pub replaced: HashMap<ParameterAddress, ParameterValue>,
+    /// The snapshot the desk was on its way to, if anything was still owed.
+    pub snapshot: Option<Uuid>,
 }
 
 impl Default for AutomationRegistry {
@@ -89,7 +153,125 @@ impl AutomationRegistry {
         Self {
             generation: AtomicU64::new(0),
             inner: Mutex::new(HashMap::new()),
+            plan: Mutex::new(RecallPlan::default()),
         }
+    }
+
+    /// Make `own` the plan of recall `gen_id`, on top of what an unfinished
+    /// predecessor still owes. A third recall inherits both.
+    pub fn plan_recall(
+        &self,
+        gen_id: u64,
+        snapshot: Option<Uuid>,
+        own: &[(ParameterAddress, ParameterValue)],
+    ) -> Inherited {
+        let mut plan = self.plan.lock().unwrap();
+        let on_the_way = plan.snapshot.filter(|_| !plan.owed.is_empty());
+        let replaced = own
+            .iter()
+            .filter_map(|(addr, _)| {
+                plan.owed
+                    .remove(addr)
+                    .map(|(_, value)| (addr.clone(), value))
+            })
+            .collect();
+        let rest = plan.in_order(usize::MAX);
+        plan.own_from = plan.next;
+        plan.add(own);
+        plan.owner = gen_id;
+        plan.snapshot = snapshot;
+        Inherited {
+            rest,
+            replaced,
+            snapshot: on_the_way,
+        }
+    }
+
+    /// Add a recall that was superseded before it sent anything: its console
+    /// memory, then its values.
+    pub fn plan_unsent(
+        &self,
+        memory: Option<i32>,
+        snapshot: Option<Uuid>,
+        own: &[(ParameterAddress, ParameterValue)],
+    ) {
+        let mut plan = self.plan.lock().unwrap();
+        if let Some(row) = memory {
+            plan.memory = Some((row, plan.next));
+        }
+        plan.add(own);
+        plan.owner = 0;
+        plan.snapshot = snapshot;
+    }
+
+    /// The console memory recall `gen_id` has to fire, and the values to send
+    /// before it. `own` is its own, which goes over everything still owed;
+    /// without one, it fires the memory of a cue that never got to it.
+    ///
+    /// It stays in the plan until [`Self::memory_fired`], so if this recall is
+    /// superseded in between, the next one finds all as it was.
+    pub fn plan_memory(
+        &self,
+        gen_id: u64,
+        own: Option<i32>,
+    ) -> Option<(i32, Vec<(ParameterAddress, ParameterValue)>)> {
+        let mut plan = self.plan.lock().unwrap();
+        if let Some(row) = own {
+            plan.memory = Some((row, plan.next));
+        }
+        let (row, place) = plan.memory?;
+        plan.owner = gen_id;
+        Some((row, plan.in_order(place)))
+    }
+
+    /// The memory from [`Self::plan_memory`] is on its way, and what was owed
+    /// before it is over.
+    pub fn memory_fired(&self) {
+        let mut plan = self.plan.lock().unwrap();
+        if let Some((_, place)) = plan.memory.take() {
+            plan.owed.retain(|_, (n, _)| *n >= place);
+        }
+    }
+
+    /// End the plan for an undo. Returns what the undone recall had taken over
+    /// from its predecessor and not sent yet: that cue is not undone.
+    pub fn undo_plan(&self) -> Vec<(ParameterAddress, ParameterValue)> {
+        let mut plan = self.plan.lock().unwrap();
+        let inherited = if plan.owner == 0 {
+            Vec::new()
+        } else {
+            plan.in_order(plan.own_from)
+        };
+        plan.clear();
+        inherited
+    }
+
+    /// The end value for `addr` has reached the desk.
+    pub fn landed(&self, addr: &ParameterAddress, gen_id: u64) {
+        let mut plan = self.plan.lock().unwrap();
+        if plan.owner == gen_id {
+            plan.owed.remove(addr);
+        }
+    }
+
+    /// Recall `gen_id` ran to its end; whatever it didn't send is not owed.
+    pub fn finish_plan(&self, gen_id: u64) {
+        let mut plan = self.plan.lock().unwrap();
+        if plan.owner == gen_id {
+            plan.clear();
+        }
+    }
+
+    /// Nothing is owed any more.
+    pub fn discard_plan(&self) {
+        self.plan.lock().unwrap().clear();
+    }
+
+    /// The operator, or something acting for them, has set this control: stop
+    /// automating it, now and in any recall that would complete this one.
+    pub fn release(&self, addr: &ParameterAddress) {
+        self.inner.lock().unwrap().remove(addr);
+        self.plan.lock().unwrap().owed.remove(addr);
     }
 
     /// Begin a fresh recall: clear all prior entries and bump the generation.
@@ -157,8 +339,13 @@ impl AutomationRegistry {
 
     /// Remove an address (a group/fade finished normally). Keeps the registry
     /// from shadowing the operator after automation ends.
-    pub fn deregister(&self, addr: &ParameterAddress) {
-        self.inner.lock().unwrap().remove(addr);
+    /// A no-op for a stale `gen_id`: a fade ending just as the next recall
+    /// registers the same address must not remove the new entry.
+    pub fn deregister(&self, addr: &ParameterAddress, gen_id: u64) {
+        let mut map = self.inner.lock().unwrap();
+        if map.get(addr).is_some_and(|e| e.generation == gen_id) {
+            map.remove(addr);
+        }
     }
 
     /// Largest remaining time across all active entries — the countdown's live
@@ -179,6 +366,9 @@ impl AutomationRegistry {
     pub fn maybe_override(&self, addr: &ParameterAddress, incoming: &ParameterValue) -> Override {
         let mut map = self.inner.lock().unwrap();
         let Some(e) = map.get(addr) else {
+            // Not automated now, but a recall may have set it earlier or be
+            // about to complete one that would.
+            self.plan.lock().unwrap().owed.remove(addr);
             return Override::NotUnderAutomation;
         };
         // Pre-wait phase: nothing sent yet, so any inbound change is the operator.
@@ -192,6 +382,7 @@ impl AutomationRegistry {
         // Operator move (or pre-wait change): drop the entry so the fade/pre-wait
         // stops sending this address and its later echoes are no longer matched.
         map.remove(addr);
+        self.plan.lock().unwrap().owed.remove(addr);
         Override::Operator
     }
 }

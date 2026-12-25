@@ -4,6 +4,7 @@ use std::sync::mpsc;
 
 use tokio::sync::RwLock;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::macro_manager::MacroManager;
@@ -56,10 +57,27 @@ pub struct MacroEngine {
     /// doesn't flood the console any more than a snapshot recall does.
     /// 0 = no pacing.
     pace_us: Arc<AtomicU64>,
+    /// See [`Self::set_automation_override`].
+    automation: Option<crate::console::automation_registry::AutomationOverride>,
     /// Optional shared progress handle. When set, macro execution drives the
     /// thin progress line under the tab bar. `None` for engines built without
     /// a UI (tests, trigger dispatch).
     recall_progress: Option<Arc<RecallProgress>>,
+    /// See [`SnapshotEngine::slots_taken`](crate::console::snapshot_engine::SnapshotEngine::slots_taken).
+    slots_taken: Option<crate::console::snapshot_engine::SlotsTaken>,
+    /// See [`Self::set_connection_token`].
+    connection: CancellationToken,
+    /// See [`Self::set_fixed_connection`].
+    fixed_connection: bool,
+}
+
+/// What a macro and the macros it runs share while they run.
+struct Run {
+    /// Mark what is changed as modified.
+    mark_dirty: bool,
+    /// A Disconnect step has run. The connection may take a moment to go, but
+    /// from here on only a Connect step is still carried out.
+    disconnected: bool,
 }
 
 impl MacroEngine {
@@ -89,10 +107,39 @@ impl MacroEngine {
             ui_tx,
             pace_us,
             recall_progress: None,
+            automation: None,
+            slots_taken: None,
+            connection: CancellationToken::new(),
+            fixed_connection: false,
         }
     }
 
-    /// Attach a dirty tracker so macros can optionally suppress it.
+    /// Attach the running recall's registry, so that a macro step takes its
+    /// control over from a fade instead of being overwritten by it.
+    pub fn set_automation_override(
+        &mut self,
+        automation: crate::console::automation_registry::AutomationOverride,
+    ) {
+        self.automation = Some(automation);
+    }
+
+    /// Tell the snapshot engine which palette slots macros write to.
+    pub fn set_slots_taken(&mut self, slots: crate::console::snapshot_engine::SlotsTaken) {
+        self.slots_taken = Some(slots);
+    }
+
+    /// Tie macros to the connection, so that Disconnect ends a running one.
+    pub fn set_connection_token(&mut self, token: CancellationToken) {
+        self.connection = token;
+    }
+
+    /// Headless: the connection lasts as long as the program, so Connect and
+    /// Disconnect steps are skipped.
+    pub fn set_fixed_connection(&mut self) {
+        self.fixed_connection = true;
+    }
+
+    /// Attach the dirty tracker, for the macros that mark what they change.
     pub fn set_dirty_tracker(&mut self, tracker: Arc<RwLock<DirtyTracker>>) {
         self.dirty_tracker = Some(tracker);
     }
@@ -122,51 +169,69 @@ impl MacroEngine {
     /// Send one resolved parameter to the console: GP OSC first, then the
     /// iPad protocol as a fallback for iPad-only parameters (mirrors
     /// `GangEngine::send_to_console`). Returns true on a successful send.
-    async fn send_parameter(&self, addr: &ParameterAddress, value: &ParameterValue) -> bool {
+    /// A change is marked as modified if `mark_dirty` is set.
+    async fn send_parameter(
+        &self,
+        addr: &ParameterAddress,
+        value: &ParameterValue,
+        mark_dirty: bool,
+    ) -> bool {
+        if let Some(automation) = &self.automation {
+            automation.release(addr);
+        }
         let sent = self.tx.send_parameter_logged("Macro", addr, value).await;
         // Optimistically reflect our own send into the mirror — the desk doesn't
         // echo OSC-set values back (mirrors the gang engine's mirror update).
         if sent {
-            self.state.write().await.update(addr.clone(), value.clone());
+            // Held while marking: whoever reads the state then knows whose the
+            // value is.
+            let mut state = self.state.write().await;
+            let old = state.update(addr.clone(), value.clone());
+            if old.as_ref() != Some(value) {
+                if let Some(dirty) = &self.dirty_tracker {
+                    let mut dirty = dirty.write().await;
+                    if mark_dirty {
+                        dirty.mark(addr);
+                    } else if let Some(old) = old {
+                        dirty.keep_value(addr, old);
+                    }
+                }
+                if let (Some(slots), Some(kind)) =
+                    (&self.slots_taken, addr.parameter.section().palette_kind())
+                {
+                    let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+                    slots.insert((addr.channel.clone(), kind));
+                }
+            }
         }
         sent
     }
 
-    /// Execute all steps of a macro in sequence, respecting per-step delays.
-    /// When `macro_def.mark_dirty` is false, dirty tracking is suppressed
-    /// for the duration of execution and the dirty set is cleared afterward.
-    pub async fn execute(&self, macro_def: &MacroDef) -> MacroExecutionResult {
-        let dirty = self
-            .dirty_tracker
-            .as_ref()
-            .filter(|_| !macro_def.mark_dirty);
-        // Held until the macro finishes; dropping it (even on a panic or a
-        // cancelled future) ends suppression.
-        let guard = match dirty {
-            Some(d) => Some(d.write().await.suppress()),
-            None => None,
-        };
-
-        let result = self.execute_inner(macro_def).await;
-
-        if let Some(d) = dirty {
-            let mut t = d.write().await;
-            drop(guard);
-            t.clear();
+    /// Hand an app-internal step to the app, and count it: skipped if nothing
+    /// there takes it.
+    fn emit(&self, event: UiEvent, executed: &mut usize, skipped: &mut usize) {
+        if self.ui_tx.send(event).is_ok() {
+            *executed += 1;
+        } else {
+            warn!("Macro step skipped: nothing in the app carries it out");
+            *skipped += 1;
         }
-
-        result
     }
 
-    /// Inner execution logic, called by `execute` with or without dirty suppression.
-    async fn execute_inner(&self, macro_def: &MacroDef) -> MacroExecutionResult {
+    /// Execute all steps of a macro in sequence, respecting per-step delays.
+    /// Disconnect ends it (see [`Self::set_connection_token`]).
+    pub async fn execute(&self, macro_def: &MacroDef) -> MacroExecutionResult {
         // Drive the shared progress line for the top-level macro: one op over
         // its top-level steps. Nested FireMacro steps count as a single step of
         // the parent (they don't re-begin), so the bar tracks top-level progress.
         if let Some(p) = &self.recall_progress {
             p.begin(RecallKind::Recall, macro_def.steps.len());
         }
-        let result = self.execute_with_depth(macro_def, 0).await;
+        let mut run = Run {
+            mark_dirty: true,
+            disconnected: false,
+        };
+        let result = self.execute_with_depth(macro_def, 0, &mut run).await;
         if let Some(p) = &self.recall_progress {
             p.finish();
         }
@@ -176,7 +241,12 @@ impl MacroEngine {
     /// Recursive executor — `depth` increments for nested `FireMacro`
     /// invocations, capped at `MAX_MACRO_DEPTH`. Async recursion needs
     /// `Box::pin` at the recursive call site.
-    async fn execute_with_depth(&self, macro_def: &MacroDef, depth: u32) -> MacroExecutionResult {
+    async fn execute_with_depth(
+        &self,
+        macro_def: &MacroDef,
+        depth: u32,
+        run: &mut Run,
+    ) -> MacroExecutionResult {
         if depth >= MAX_MACRO_DEPTH {
             warn!(
                 name = %macro_def.name,
@@ -201,11 +271,35 @@ impl MacroEngine {
 
         let mut executed = 0usize;
         let mut skipped = 0usize;
+        let mark_dirty = run.mark_dirty && macro_def.mark_dirty;
 
         for (i, step) in macro_def.steps.iter().enumerate() {
             // Wait for the step's delay
             if step.delay_ms > 0 {
-                time::sleep(time::Duration::from_millis(step.delay_ms as u64)).await;
+                let delay = time::sleep(time::Duration::from_millis(step.delay_ms as u64));
+                if run.disconnected {
+                    delay.await;
+                } else {
+                    tokio::select! {
+                        () = self.connection.cancelled() => {}
+                        () = delay => {}
+                    }
+                }
+            }
+
+            if run.disconnected {
+                if !matches!(
+                    step.kind,
+                    MacroStepKind::Connect | MacroStepKind::FireMacro { .. }
+                ) {
+                    debug!(step_index = i, "Macro step skipped: after a Disconnect");
+                    skipped += 1;
+                    continue;
+                }
+            } else if self.connection.is_cancelled() {
+                info!(name = %macro_def.name, step_index = i, "Macro stopped: disconnected");
+                skipped += macro_def.steps.len() - i;
+                break;
             }
 
             match &step.kind {
@@ -214,7 +308,7 @@ impl MacroEngine {
                     match resolved {
                         Some(value) => {
                             // GP OSC first, iPad fallback for iPad-only params.
-                            if self.send_parameter(address, &value).await {
+                            if self.send_parameter(address, &value, mark_dirty).await {
                                 debug!(
                                     step_index = i,
                                     addr = %address,
@@ -247,32 +341,37 @@ impl MacroEngine {
                     }
                 }
                 MacroStepKind::GoNextCue => {
-                    let _ = self.ui_tx.send(UiEvent::MacroFireGo);
-                    executed += 1;
+                    self.emit(UiEvent::MacroFireGo, &mut executed, &mut skipped);
                 }
                 MacroStepKind::GoPreviousCue => {
-                    let _ = self.ui_tx.send(UiEvent::MacroFirePrev);
-                    executed += 1;
+                    self.emit(UiEvent::MacroFirePrev, &mut executed, &mut skipped);
+                }
+                MacroStepKind::Connect | MacroStepKind::Disconnect if self.fixed_connection => {
+                    warn!(
+                        step_index = i,
+                        "Macro step skipped: headless stays connected"
+                    );
+                    skipped += 1;
                 }
                 MacroStepKind::Connect => {
-                    let _ = self.ui_tx.send(UiEvent::MacroConnect);
-                    executed += 1;
+                    self.emit(UiEvent::MacroConnect, &mut executed, &mut skipped);
                 }
                 MacroStepKind::Disconnect => {
-                    // Tears down the connection running this macro;
-                    // the engine will lose its sender, so any
-                    // subsequent Parameter steps quietly fail to
-                    // send. This is documented in the model's
+                    // Tears down the connection running this macro,
+                    // so only a Connect step is carried out after it.
+                    // This is documented in the model's
                     // `MacroStepKind::Disconnect` doc comment.
-                    let _ = self.ui_tx.send(UiEvent::MacroDisconnect);
-                    executed += 1;
+                    run.disconnected = true;
+                    self.emit(UiEvent::MacroDisconnect, &mut executed, &mut skipped);
                 }
                 MacroStepKind::FireMacro { id } => {
                     let inner = self.macro_manager.read().await.get_macro(id).cloned();
                     match inner {
                         Some(inner_def) => {
+                            let outer_mark = std::mem::replace(&mut run.mark_dirty, mark_dirty);
                             let result =
-                                Box::pin(self.execute_with_depth(&inner_def, depth + 1)).await;
+                                Box::pin(self.execute_with_depth(&inner_def, depth + 1, run)).await;
+                            run.mark_dirty = outer_mark;
                             executed += result.steps_executed;
                             skipped += result.steps_skipped;
                         }
@@ -287,69 +386,91 @@ impl MacroEngine {
                     }
                 }
                 MacroStepKind::RecallSnapshot { id } => {
-                    let _ = self
-                        .ui_tx
-                        .send(UiEvent::MacroRecallSnapshot { snapshot_id: *id });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroRecallSnapshot { snapshot_id: *id },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::RecallPalette { id, channel } => {
-                    let _ = self.ui_tx.send(UiEvent::MacroRecallPalette {
-                        palette_id: *id,
-                        channel: channel.clone(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroRecallPalette {
+                            palette_id: *id,
+                            channel: channel.clone(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabGo => {
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/go".into(),
-                        string_arg: None,
-                        label: "QLab Go".into(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/go".into(),
+                            string_arg: None,
+                            label: "QLab Go".into(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabGoCue { cue_number } => {
                     // Argument-form `/go {cue_number}` (per QLab 5 OSC
                     // dictionary) — safer than `/go/{cue_number}` when
                     // cue numbers contain characters that aren't valid
                     // in an OSC address (slashes, spaces, etc.).
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/go".into(),
-                        string_arg: Some(cue_number.clone()),
-                        label: format!("QLab Go Cue #{cue_number}"),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/go".into(),
+                            string_arg: Some(cue_number.clone()),
+                            label: format!("QLab Go Cue #{cue_number}"),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabPanic => {
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/panic".into(),
-                        string_arg: None,
-                        label: "QLab Panic".into(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/panic".into(),
+                            string_arg: None,
+                            label: "QLab Panic".into(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabStop => {
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/stop".into(),
-                        string_arg: None,
-                        label: "QLab Stop".into(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/stop".into(),
+                            string_arg: None,
+                            label: "QLab Stop".into(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabPause => {
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/pause".into(),
-                        string_arg: None,
-                        label: "QLab Pause".into(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/pause".into(),
+                            string_arg: None,
+                            label: "QLab Pause".into(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
                 MacroStepKind::QLabResume => {
-                    let _ = self.ui_tx.send(UiEvent::MacroQLabSend {
-                        addr: "/resume".into(),
-                        string_arg: None,
-                        label: "QLab Resume".into(),
-                    });
-                    executed += 1;
+                    self.emit(
+                        UiEvent::MacroQLabSend {
+                            addr: "/resume".into(),
+                            string_arg: None,
+                            label: "QLab Resume".into(),
+                        },
+                        &mut executed,
+                        &mut skipped,
+                    );
                 }
             }
 
@@ -386,7 +507,9 @@ impl MacroEngine {
         mode: &MacroStepMode,
     ) -> Option<ParameterValue> {
         match mode {
-            MacroStepMode::Fixed(value) => Some(value.clone()),
+            MacroStepMode::Fixed(value) => {
+                crate::model::value_text::coerce_kind(&address.parameter, value)
+            }
 
             MacroStepMode::Toggle => {
                 let state = self.state.read().await;
@@ -921,6 +1044,218 @@ mod tests {
         let result = engine.execute(&outer).await;
         assert_eq!(result.steps_executed, 0);
         assert_eq!(result.steps_skipped, 1);
+    }
+
+    fn fader(n: u16) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Fader,
+        }
+    }
+
+    fn set_fader(n: u16, delay_ms: u32) -> MacroStep {
+        let mode = MacroStepMode::Fixed(ParameterValue::Float(-10.0));
+        MacroStep::parameter(fader(n), mode, delay_ms)
+    }
+
+    fn app_step(kind: MacroStepKind) -> MacroStep {
+        MacroStep { kind, delay_ms: 0 }
+    }
+
+    /// A tracked macro marks what it changes; an untracked one doesn't. Neither
+    /// touches the operator's own marks, or holds back new ones while it runs.
+    #[tokio::test]
+    async fn only_a_tracked_macro_marks_its_changes() {
+        for tracked in [true, false] {
+            let (mut engine, state, mgr, rx) = setup_test().await;
+            let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+            engine.set_dirty_tracker(dirty.clone());
+            // Input 2 is already where the macro puts it.
+            state
+                .write()
+                .await
+                .update(fader(2), ParameterValue::Float(-10.0));
+            dirty.write().await.mark(&fader(9));
+
+            // What a macro run by an untracked one changes isn't marked either.
+            let inner = MacroDef::new("Inner".into(), vec![set_fader(3, 0)]);
+            let run_inner = app_step(MacroStepKind::FireMacro { id: inner.id });
+            mgr.write().await.add_macro(inner);
+            let mut def = MacroDef::new(
+                "M".into(),
+                vec![
+                    set_fader(1, 0),
+                    set_fader(2, 0),
+                    run_inner,
+                    app_step(MacroStepKind::GoNextCue),
+                    set_fader(4, 10_000),
+                ],
+            );
+            def.mark_dirty = tracked;
+
+            let running = tokio::spawn(async move { engine.execute(&def).await });
+            while rx.try_recv().is_err() {
+                time::sleep(time::Duration::from_millis(5)).await;
+            }
+            let mut dirty = dirty.write().await;
+            for (n, marked) in [(1, tracked), (2, false), (3, tracked), (9, true)] {
+                assert_eq!(
+                    dirty.is_dirty(&ChannelId::Input(n), &ParameterPath::Fader),
+                    marked,
+                    "input {n}, tracked: {tracked}"
+                );
+            }
+            dirty.mark(&fader(8));
+            assert!(dirty.is_dirty(&ChannelId::Input(8), &ParameterPath::Fader));
+            running.abort();
+        }
+    }
+
+    /// An untracked macro writes to what the operator has changed: theirs is
+    /// the value to save. A cue must send its palette again over the macro's.
+    #[tokio::test]
+    async fn an_untracked_macro_leaves_the_operators_value_to_save() {
+        let (mut engine, state, _mgr, _rx) = setup_test().await;
+        let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+        engine.set_dirty_tracker(dirty.clone());
+        let slots = crate::console::snapshot_engine::SlotsTaken::default();
+        engine.set_slots_taken(slots.clone());
+        let gain = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::EqBandGain(1),
+        };
+        for (addr, value) in [(&fader(1), -5.0), (&gain, 3.0)] {
+            let value = ParameterValue::Float(value);
+            state.write().await.update(addr.clone(), value);
+            dirty.write().await.mark(addr);
+        }
+        let flat = MacroStep {
+            kind: MacroStepKind::Parameter {
+                address: gain.clone(),
+                mode: MacroStepMode::Fixed(ParameterValue::Float(0.0)),
+            },
+            delay_ms: 0,
+        };
+        let mut def = MacroDef::new("M".into(), vec![set_fader(1, 0), flat]);
+        def.mark_dirty = false;
+        engine.execute(&def).await;
+        engine.execute(&def).await;
+        let mut dirty = dirty.write().await;
+        assert_eq!(
+            dirty.kept_values().get(&fader(1)),
+            Some(&ParameterValue::Float(-5.0))
+        );
+        assert_eq!(
+            dirty.kept_values().get(&gain),
+            Some(&ParameterValue::Float(3.0))
+        );
+        let slot = (
+            ChannelId::Input(1),
+            crate::model::parameter::PaletteKind::Eq,
+        );
+        assert!(slots.lock().unwrap().contains(&slot));
+
+        // The operator moves it again: now the live value counts.
+        dirty.mark(&fader(1));
+        assert_eq!(dirty.kept_values().get(&fader(1)), None);
+    }
+
+    /// Disconnect ends a running macro, also in the middle of a delay and with
+    /// a Connect step still to come.
+    #[tokio::test]
+    async fn disconnecting_stops_a_running_macro() {
+        let (mut engine, state, mgr, rx) = setup_test().await;
+        let connection = CancellationToken::new();
+        engine.set_connection_token(connection.clone());
+        let inner = MacroDef::new(
+            "Inner".into(),
+            vec![app_step(MacroStepKind::GoNextCue), set_fader(1, 60_000)],
+        );
+        let run_inner = app_step(MacroStepKind::FireMacro { id: inner.id });
+        mgr.write().await.add_macro(inner);
+        let def = MacroDef::new(
+            "M".into(),
+            vec![run_inner, set_fader(2, 0), app_step(MacroStepKind::Connect)],
+        );
+
+        let running = tokio::spawn(async move { engine.execute(&def).await });
+        while rx.try_recv().is_err() {
+            time::sleep(time::Duration::from_millis(5)).await;
+        }
+        connection.cancel();
+        let result = time::timeout(time::Duration::from_secs(5), running)
+            .await
+            .expect("the macro is still waiting")
+            .unwrap();
+        assert_eq!((result.steps_executed, result.steps_skipped), (1, 3));
+        assert!(rx.try_recv().is_err(), "it must not reconnect");
+        assert_eq!(state.read().await.get(&fader(2)), None);
+    }
+
+    /// Nothing but a Connect is carried out after a Disconnect step, whether or
+    /// not the app has got round to disconnecting.
+    #[tokio::test]
+    async fn after_a_disconnect_step_only_connect_runs() {
+        let (mut engine, state, _mgr, rx) = setup_test().await;
+        let connection = CancellationToken::new();
+        engine.set_connection_token(connection.clone());
+        let def = MacroDef::new(
+            "Reconnect".into(),
+            vec![
+                app_step(MacroStepKind::Disconnect),
+                set_fader(1, 0),
+                app_step(MacroStepKind::GoNextCue),
+                MacroStep {
+                    kind: MacroStepKind::Connect,
+                    delay_ms: 50,
+                },
+                set_fader(1, 0),
+            ],
+        );
+        let run = async {
+            let result = engine.execute(&def).await;
+            (result.steps_executed, result.steps_skipped)
+        };
+        let disconnect = async {
+            time::sleep(time::Duration::from_millis(10)).await;
+            connection.cancel();
+        };
+        let (counts, ()) = tokio::join!(run, disconnect);
+        assert_eq!(counts, (2, 3));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::MacroDisconnect)));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::MacroConnect)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.read().await.get(&fader(1)), None);
+    }
+
+    /// Headless can't connect or disconnect: those steps are skipped, and the
+    /// rest of the macro runs.
+    #[tokio::test]
+    async fn a_fixed_connection_skips_connect_and_disconnect() {
+        let (mut engine, state, _mgr, rx) = setup_test().await;
+        engine.set_fixed_connection();
+        let def = MacroDef::new(
+            "M".into(),
+            vec![
+                app_step(MacroStepKind::Disconnect),
+                app_step(MacroStepKind::Connect),
+                set_fader(1, 0),
+            ],
+        );
+        let result = engine.execute(&def).await;
+        assert_eq!((result.steps_executed, result.steps_skipped), (1, 2));
+        assert!(rx.try_recv().is_err());
+        assert!(state.read().await.get(&fader(1)).is_some());
+    }
+
+    /// A step nothing can carry out isn't counted as executed.
+    #[tokio::test]
+    async fn an_app_step_nobody_takes_is_skipped() {
+        let (engine, _state, _mgr, rx) = setup_test().await;
+        drop(rx);
+        let def = MacroDef::new("M".into(), vec![app_step(MacroStepKind::GoNextCue)]);
+        let result = engine.execute(&def).await;
+        assert_eq!((result.steps_executed, result.steps_skipped), (0, 1));
     }
 
     #[tokio::test]

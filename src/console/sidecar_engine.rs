@@ -215,6 +215,8 @@ struct PortSlot {
     /// fragments; the last status byte fills them in. Per port: two
     /// devices' streams must not complete each other's messages.
     last_status: Option<u8>,
+    /// Why the output couldn't be opened, as last logged.
+    output_error: Option<String>,
 }
 
 fn run_sidecar_thread(
@@ -248,6 +250,7 @@ fn run_sidecar_thread(
                 match open_connections(port, &input, output.as_deref(), &cb_tx) {
                     Ok(c) => {
                         info!(port = port + 1, input = %c.input_name, output = ?c.output_name, "Sidecar MIDI connected");
+                        slot.output_error = None;
                         set_connected(&state, port, Some(&c));
                         let _ = ui_tx.send(UiEvent::SidecarMidiConnected {
                             port,
@@ -284,16 +287,11 @@ fn run_sidecar_thread(
                 mode,
                 value14,
             })) => {
-                if let Some(bytes) = encode_motor(&control, &mode, value14) {
-                    send_to_port(&mut slots, &state, port, &bytes);
-                }
+                let messages = encode_motor(&control, &mode, value14);
+                send_all_to_port(&mut slots, &state, port, &messages);
             }
             Ok(ThreadMsg::Cmd(SidecarCmd::Send { port, messages })) => {
-                for bytes in &messages {
-                    if !send_to_port(&mut slots, &state, port, bytes) {
-                        break;
-                    }
-                }
+                send_all_to_port(&mut slots, &state, port, &messages);
             }
             Ok(ThreadMsg::Raw(port, bytes, len)) => {
                 if let Some(slot) = slots.get_mut(usize::from(port))
@@ -340,7 +338,34 @@ fn run_sidecar_thread(
                         output: c.output_name.clone(),
                     });
                     slot.last_status = None;
+                    slot.output_error = None;
                     slot.conns = Some(c);
+                }
+
+                // The output was busy or missing when the input connected:
+                // the motors and displays get it as soon as it can be had.
+                if let Some(c) = slot.conns.as_mut()
+                    && c.output.is_none()
+                    && let Some((_, configured)) = &slot.desired
+                    && let Some(name) =
+                        output_to_open(&c.input_name, configured.as_deref(), &outputs)
+                {
+                    match open_output(&name) {
+                        Ok(out) => {
+                            info!(port = port + 1, output = %name, "Sidecar MIDI output connected");
+                            c.output = Some(out);
+                            c.output_name = Some(name);
+                            slot.output_error = None;
+                            set_connected(&state, port, Some(c));
+                            let _ = ui_tx.send(UiEvent::SidecarOutputConnected { port });
+                        }
+                        Err(e) => {
+                            if slot.output_error.as_ref() != Some(&e) {
+                                warn!(port = port + 1, output = %name, "Sidecar MIDI output unavailable, still trying: {e}");
+                                slot.output_error = Some(e);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -348,6 +373,20 @@ fn run_sidecar_thread(
                 s.available_inputs = inputs;
                 s.available_outputs = outputs;
             }
+        }
+    }
+}
+
+/// Send messages one at a time, up to the first that fails.
+fn send_all_to_port(
+    slots: &mut [PortSlot],
+    state: &Arc<RwLock<SidecarMidiState>>,
+    port: u8,
+    messages: &[Vec<u8>],
+) {
+    for bytes in messages {
+        if !send_to_port(slots, state, port, bytes) {
+            break;
         }
     }
 }
@@ -437,9 +476,18 @@ pub fn auto_output_name(input: &str, outputs: &[String]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The output to open for `input`: the configured one, or the one that goes
+/// with it. `None` while it isn't there.
+fn output_to_open(input: &str, configured: Option<&str>, outputs: &[String]) -> Option<String> {
+    match configured {
+        Some(name) => outputs.iter().find(|o| *o == name).cloned(),
+        None => auto_output_name(input, outputs),
+    }
+}
+
 /// Open the input connection (callback → channel) and, best-effort, the
 /// paired output. A missing output is not an error — feedback is simply
-/// unavailable.
+/// unavailable until the port scan finds it.
 fn open_connections(
     port_slot: u8,
     input_name: &str,
@@ -470,11 +518,7 @@ fn open_connections(
         )
         .map_err(|e| format!("input connect failed: {e}"))?;
 
-    // Output: explicit name, or auto-matched to the input's name.
-    let wanted_out = match output_name {
-        Some(name) => Some(name.to_string()),
-        None => auto_output_name(input_name, &enumerate_outputs()),
-    };
+    let wanted_out = output_to_open(input_name, output_name, &enumerate_outputs());
     let (output, resolved_out) = match wanted_out {
         Some(name) => match open_output(&name) {
             Ok(c) => (Some(c), Some(name)),
@@ -550,32 +594,30 @@ fn parse_midi(bytes: &[u8], last_status: &mut Option<u8>) -> Option<HwEvent> {
     }
 }
 
-/// Re-encode a 14-bit position for the wire per the control's mode.
+/// Re-encode a 14-bit position for the wire per the control's mode, as the
+/// messages to send. One list entry per MIDI message: midir takes one per
+/// send (Windows refuses two together, Linux sends only the first).
 /// Relative encoders and note selectors have no position to drive.
-fn encode_motor(control: &ControlSelector, mode: &ControlMode, value14: u16) -> Option<Vec<u8>> {
+fn encode_motor(control: &ControlSelector, mode: &ControlMode, value14: u16) -> Vec<Vec<u8>> {
     let v = value14.min(16383);
     match (control, mode) {
         (ControlSelector::PitchBend { channel }, ControlMode::PitchBend14) => {
             let status = 0xE0 | (channel.saturating_sub(1) & 0x0F);
-            Some(vec![status, (v & 0x7F) as u8, (v >> 7) as u8])
+            vec![vec![status, (v & 0x7F) as u8, (v >> 7) as u8]]
         }
         (ControlSelector::Cc { channel, cc }, ControlMode::Absolute14 { lsb_cc }) => {
             let status = 0xB0 | (channel.saturating_sub(1) & 0x0F);
             // MSB first, then LSB — the standard 14-bit CC order.
-            Some(vec![
-                status,
-                *cc & 0x7F,
-                (v >> 7) as u8,
-                status,
-                *lsb_cc & 0x7F,
-                (v & 0x7F) as u8,
-            ])
+            vec![
+                vec![status, *cc & 0x7F, (v >> 7) as u8],
+                vec![status, *lsb_cc & 0x7F, (v & 0x7F) as u8],
+            ]
         }
         (ControlSelector::Cc { channel, cc }, ControlMode::Absolute7) => {
             let status = 0xB0 | (channel.saturating_sub(1) & 0x0F);
-            Some(vec![status, *cc & 0x7F, (v >> 7) as u8])
+            vec![vec![status, *cc & 0x7F, (v >> 7) as u8]]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -677,26 +719,44 @@ mod tests {
         assert_eq!(auto_output_name("Nothing", &outputs), None);
     }
 
+    /// Audit surfaces-sessions-11: what the port scan tries for an input that
+    /// has no output yet.
+    #[test]
+    fn an_output_is_opened_once_it_is_listed() {
+        let none: [String; 0] = [];
+        let listed = ["D 700".to_string(), "X-Touch".to_string()];
+        assert_eq!(output_to_open("D 700", None, &none), None);
+        assert_eq!(output_to_open("D 700", Some("X-Touch"), &none), None);
+        assert_eq!(
+            output_to_open("D 700", None, &listed).as_deref(),
+            Some("D 700")
+        );
+        assert_eq!(
+            output_to_open("D 700", Some("X-Touch"), &listed).as_deref(),
+            Some("X-Touch")
+        );
+        // Not another one than the one picked.
+        assert_eq!(output_to_open("D 700", Some("Other"), &listed), None);
+    }
+
     #[test]
     fn encode_motor_pitch_bend() {
         let bytes = encode_motor(
             &ControlSelector::PitchBend { channel: 3 },
             &ControlMode::PitchBend14,
             0x1234,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xE2, 0x34, 0x24]);
+        );
+        assert_eq!(bytes, vec![vec![0xE2, 0x34, 0x24]]);
     }
 
     #[test]
-    fn encode_motor_14bit_cc_msb_then_lsb() {
+    fn encode_motor_14bit_cc_is_two_messages_msb_then_lsb() {
         let bytes = encode_motor(
             &ControlSelector::Cc { channel: 1, cc: 16 },
             &ControlMode::Absolute14 { lsb_cc: 48 },
-            16383,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xB0, 16, 0x7F, 0xB0, 48, 0x7F]);
+            0x1234,
+        );
+        assert_eq!(bytes, vec![vec![0xB0, 16, 0x24], vec![0xB0, 48, 0x34]]);
     }
 
     #[test]
@@ -705,9 +765,8 @@ mod tests {
             &ControlSelector::Cc { channel: 2, cc: 7 },
             &ControlMode::Absolute7,
             8192,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xB1, 7, 64]);
+        );
+        assert_eq!(bytes, vec![vec![0xB1, 7, 64]]);
     }
 
     #[test]
@@ -719,7 +778,7 @@ mod tests {
                 &ControlMode::Relative(RelativeMode::TwosComplement),
                 100,
             )
-            .is_none()
+            .is_empty()
         );
         assert!(
             encode_motor(
@@ -730,7 +789,7 @@ mod tests {
                 &ControlMode::Absolute7,
                 100,
             )
-            .is_none()
+            .is_empty()
         );
     }
 }

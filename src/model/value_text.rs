@@ -258,8 +258,10 @@ pub fn edit_text(path: &ParameterPath, value: &ParameterValue) -> String {
 ///
 /// Accepts what the app shows (`-3.5 dB`, `-inf`, `80Hz`, `2.5k`, `C`,
 /// `L30`, `R100`, `0.5 ms`) and plain numbers. A plain number is in the
-/// parameter's own unit: dB, Hz, seconds, or −1…1 for pan (a plain pan
-/// number beyond ±1 is taken as a percentage, so `-30` is L30).
+/// parameter's own unit: dB, Hz, ms, or −1…1 for pan (a plain pan
+/// number beyond ±1 is taken as a percentage, so `-30` is L30). A plain time
+/// is in ms, as the entry shows it and its hint says; one outside the range is
+/// refused rather than brought into it, as seconds may have been meant.
 pub fn parse_value_text(
     path: &ParameterPath,
     text: &str,
@@ -287,12 +289,36 @@ pub fn parse_value_text(
         }
         ValueKind::Float => {
             let v = parse_float_text(path, trimmed)?;
+            if let Some((lo, hi)) = range
+                && path.float_family() == FloatFamily::Time
+                && !trimmed.ends_with(['s', 'S'])
+                && !(lo..=hi).contains(&v)
+            {
+                let text = |secs| edit_text(path, &ParameterValue::Float(secs));
+                return Err(format!("Type {} to {}, with the unit", text(lo), text(hi)));
+            }
             Ok(ParameterValue::Float(match range {
                 Some((lo, hi)) => v.clamp(lo, hi),
                 None => v,
             }))
         }
     }
+}
+
+/// `value` in the kind `path` holds, for one stored in another: macro steps
+/// typed as whole numbers used to be stored as `Int` on a fader. `None` for
+/// text where the parameter holds a number or a switch.
+pub fn coerce_kind(path: &ParameterPath, value: &ParameterValue) -> Option<ParameterValue> {
+    use ParameterValue as V;
+    Some(match (path.value_kind(), value) {
+        (ValueKind::Text, V::String(_)) => value.clone(),
+        (_, V::String(_)) => return None,
+        (ValueKind::Float, V::Int(i)) => V::Float(*i as f32),
+        (ValueKind::Int, V::Float(f)) if f.fract() == 0.0 => V::Int(*f as i32),
+        (ValueKind::Bool, V::Int(i)) => V::Bool(*i != 0),
+        (ValueKind::Bool, V::Float(f)) => V::Bool(*f != 0.0),
+        _ => value.clone(),
+    })
 }
 
 /// The float behind `text` for `path`, before any range is applied.
@@ -350,7 +376,10 @@ fn parse_float_text(path: &ParameterPath, text: &str) -> Result<f32, String> {
             if let Some(rest) = t.strip_suffix("ms") {
                 return Ok(num(rest, hint)? / 1000.0);
             }
-            num(t.strip_suffix('s').unwrap_or(&t), hint)
+            if let Some(rest) = t.strip_suffix('s') {
+                return num(rest, hint);
+            }
+            Ok(num(&t, hint)? / 1000.0)
         }
         FloatFamily::Plain => num(&t, "Type a number"),
     }
@@ -414,7 +443,18 @@ mod tests {
         assert_eq!(float(&P::EqBandFrequency(2), "440"), 440.0);
         assert_eq!(float(&P::Dyn1Attack(1), "5 ms"), 0.005);
         assert_eq!(float(&P::Dyn2Release, "1.5 s"), 1.5);
-        assert_eq!(float(&P::Dyn2Release, "0.25"), 0.25);
+        assert_eq!(float(&P::Dyn2Release, "250"), 0.25);
+        assert_eq!(float(&P::Dyn2Release, "0.25 s"), 0.25);
+        // 2 ms is too short for a release: 2 s was meant, perhaps.
+        assert!(
+            parse_value_text(
+                &P::Dyn2Release,
+                "2",
+                ValueKind::Float,
+                P::Dyn2Release.value_range()
+            )
+            .is_err()
+        );
         assert_eq!(float(&P::EqBandQ(1), "0.7"), 0.7);
         // "-inf" is a fader level, not a gain.
         assert!(parse_value_text(&P::EqBandGain(1), "-inf", ValueKind::Float, None).is_err());
@@ -522,5 +562,16 @@ mod tests {
         assert_eq!(P::Fader.value_kind(), ValueKind::Float);
         assert_eq!(P::SendLevel(3).value_kind(), ValueKind::Float);
         assert_eq!(ValueKind::of(&ParameterValue::Float(1.0)), ValueKind::Float);
+    }
+
+    #[test]
+    fn a_stored_value_of_another_kind_is_repaired() {
+        use ParameterValue as V;
+        assert_eq!(coerce_kind(&P::Fader, &V::Int(-10)), Some(V::Float(-10.0)));
+        assert_eq!(coerce_kind(&P::Mute, &V::Int(1)), Some(V::Bool(true)));
+        assert_eq!(coerce_kind(&P::Mute, &V::Float(0.0)), Some(V::Bool(false)));
+        assert_eq!(coerce_kind(&P::Fader, &V::String("".into())), None);
+        let name = V::String("1".into());
+        assert_eq!(coerce_kind(&P::Name, &name), Some(name));
     }
 }

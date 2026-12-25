@@ -52,6 +52,11 @@ pub struct ChannelPickerState {
     /// channel; the operator confirms or cancels the ripple before the
     /// range is appended to `selected_inputs`.
     pub ripple: RippleState,
+
+    /// The name the edited profile has now; empty for a new one.
+    saved_name: String,
+    /// The other profiles' names, kept up to date by the Monitor tab.
+    pub other_names: Vec<String>,
 }
 
 /// State machine for the Ripple range-select flow on the Inputs grid.
@@ -120,6 +125,8 @@ impl ChannelPickerState {
             aux_names,
             stereo_auxes,
             ripple: RippleState::Off,
+            saved_name: String::new(),
+            other_names: Vec::new(),
         }
     }
 
@@ -154,6 +161,8 @@ impl ChannelPickerState {
             aux_names: collect_aux_names(state, aux_count),
             stereo_auxes: collect_stereo_auxes(cfg, aux_count),
             ripple: RippleState::Off,
+            saved_name: client.name.clone(),
+            other_names: Vec::new(),
         }
     }
 
@@ -229,7 +238,32 @@ impl ChannelPickerState {
     }
 
     fn save_enabled(&self) -> bool {
-        !self.name.trim().is_empty() && !self.selected_auxes.is_empty()
+        self.save_blocker().is_none()
+    }
+
+    /// What is still missing before the profile can be saved. No inputs is
+    /// refused: the profile stores an empty list as "all inputs".
+    fn save_blocker(&self) -> Option<&'static str> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            Some("Enter a profile name.")
+        } else if name.contains('/') && name != self.saved_name.trim() {
+            // The app's OSC paths hold the name, split at each '/'. A name
+            // that already has one still works in a browser, so it may stay.
+            Some("A profile name can't contain '/'.")
+        } else if self
+            .other_names
+            .iter()
+            .any(|n| n.trim().eq_ignore_ascii_case(name))
+        {
+            Some("Another profile already has this name.")
+        } else if self.selected_auxes.is_empty() {
+            Some("Select at least one aux.")
+        } else if self.selected_inputs.is_empty() {
+            Some("Select at least one input.")
+        } else {
+            None
+        }
     }
 }
 
@@ -468,7 +502,9 @@ pub fn draw_channel_picker(
                         ui.colored_label(theme::ACCENT_ORANGE, msg);
                     }
                     RippleState::Off => {
-                        if state.save_enabled() {
+                        if let Some(reason) = state.save_blocker() {
+                            ui.colored_label(theme::TEXT_WARNING, reason);
+                        } else {
                             ui.colored_label(
                                 theme::label_weak(),
                                 format!(
@@ -477,13 +513,6 @@ pub fn draw_channel_picker(
                                     state.selected_auxes.len(),
                                 ),
                             );
-                        } else {
-                            let reason = if state.name.trim().is_empty() {
-                                "Enter a profile name."
-                            } else {
-                                "Select at least one aux."
-                            };
-                            ui.colored_label(theme::TEXT_WARNING, reason);
                         }
                     }
                 },
@@ -1016,6 +1045,47 @@ mod tests {
 
         picker.name = "   ".into();
         assert!(!picker.save_enabled(), "whitespace-only name doesn't count");
+    }
+
+    /// The login finds a profile by its name, ignoring case, and the app's OSC
+    /// paths split at '/'.
+    #[test]
+    fn save_disabled_for_names_that_break_the_login() {
+        let state = ConsoleState::new(config_with_inputs_and_auxes(48, 8));
+        let mut picker = ChannelPickerState::for_new_client(&state);
+        picker.toggle_aux(1);
+        picker.other_names = vec!["Keys".into()];
+        for (name, ok) in [
+            (" keys ", false),
+            ("Keys/Vox", false),
+            ("Keys 2", true),
+            ("Drums", true),
+        ] {
+            picker.name = name.into();
+            assert_eq!(picker.save_enabled(), ok, "{name}");
+        }
+
+        // Other changes to a profile saved with a '/' are still possible.
+        let old = MonitorClient::new("Keys/Vox".into(), vec![1], vec![]);
+        let mut picker = ChannelPickerState::for_edit(&old, &state);
+        assert!(picker.save_enabled());
+        picker.name = "Vox/Keys".into();
+        assert!(!picker.save_enabled());
+    }
+
+    /// With every input deselected, Save stored the empty list that means
+    /// "all inputs".
+    #[test]
+    fn save_disabled_with_no_inputs_selected() {
+        let state = ConsoleState::new(config_with_inputs_and_auxes(48, 8));
+        let mut picker = ChannelPickerState::for_new_client(&state);
+        picker.name = "Keys".into();
+        picker.toggle_aux(1);
+        picker.selected_inputs.clear();
+        assert_eq!(picker.save_blocker(), Some("Select at least one input."));
+
+        picker.toggle_input(3);
+        assert!(picker.save_enabled());
     }
 
     #[test]

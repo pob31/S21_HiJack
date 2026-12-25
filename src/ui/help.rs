@@ -430,6 +430,7 @@ pub enum HelpKey {
     // ── Setup: validation & connection warnings ──
     SetupWarnInvalidConsolePort,
     SetupWarnInvalidLocalPort,
+    SetupWarnDuplicatePort,
     SetupWarnInvalidTriggerPort,
     SetupWarnInvalidIpadConsolePort,
     SetupWarnInvalidIpadLocalPort,
@@ -442,6 +443,8 @@ pub enum HelpKey {
     SetupWarnShowFileError,
     SetupWarnShowCorrupt,
     SetupWarnIpadConnFailed,
+    SetupWarnIpadSilent,
+    SetupWarnShowConnection,
     SetupWarnMonitorServerFailed,
     SetupWarnWebServerFailed,
     SetupWarnTriggerListenerFailed,
@@ -527,9 +530,10 @@ fn meta(key: HelpKey) -> HelpMeta {
         OfflineToggle => (
             "app.offline_toggle",
             "Offline mode: drops every inbound and outbound OSC message. \
-             Lets you edit show data without affecting the desk. \
-             Toggle back to Online to resume — the state mirror will be \
-             stale until you click Refresh on the Setup tab.",
+             Cues fire no triggers (OSC, MIDI, Go.dot) and incoming triggers \
+             are ignored. Lets you edit show data without affecting the desk. \
+             Toggle back to Online to resume: the app then reads every value \
+             from the desk again, and gangs and pan links wait until it has.",
         ),
         SnapshotReRecall => (
             "snapshot.re_recall",
@@ -606,7 +610,7 @@ fn meta(key: HelpKey) -> HelpMeta {
         MacroClearSelection => ("macro.clear_selection", "Clear the multi-selection"),
         MacroDedupSelected => (
             "macro.dedup_selected",
-            "For every selected step, drop other steps with \
+            "For every selected step, drop the unselected steps with \
              the same (channel, parameter)",
         ),
         MacroDeleteSelected => ("macro.delete_selected", "Remove every selected step"),
@@ -1252,8 +1256,9 @@ fn meta(key: HelpKey) -> HelpMeta {
         ),
         SnapshotQlabCreateTrigger => (
             "snapshot.qlab_create_trigger",
-            "Create a single network cue in QLab whose customString fires \
-             /snapshot/recall <name>. Sent to {target}.",
+            "Create a group in QLab whose GO recalls this snapshot: its first cue \
+             fires /snapshot/recall <name>. A second cue in it recalls without \
+             the scope. Sent to {target}.",
         ),
         SnapshotQlabExportFull => (
             "snapshot.qlab_export_full",
@@ -1778,8 +1783,8 @@ fn meta(key: HelpKey) -> HelpMeta {
         // ── Bottom banners (app.rs) ──
         BannerOffline => (
             "app.banner_offline",
-            "Offline mode is on: no OSC is sent or received and the state mirror \
-             is frozen. Your edits won't reach the console until you go back online.",
+            "Offline mode is on: no OSC is sent or received, cues fire no triggers, \
+             incoming triggers are ignored, and the state mirror is frozen. Your edits won't reach the console until you go back online.",
         ),
         BannerGangsDisconnected => (
             "app.banner_gangs_disconnected",
@@ -1887,6 +1892,11 @@ fn meta(key: HelpKey) -> HelpMeta {
             "setup.warn_invalid_local_port",
             "The local port must be a whole number between 1 and 65535.",
         ),
+        SetupWarnDuplicatePort => (
+            "setup.warn_duplicate_port",
+            "Two of the ports this computer listens on are the same, so one would \
+             take the other's messages. Give each its own.",
+        ),
         SetupWarnInvalidTriggerPort => (
             "setup.warn_invalid_trigger_port",
             "The trigger port must be a whole number between 1 and 65535.",
@@ -1940,6 +1950,19 @@ fn meta(key: HelpKey) -> HelpMeta {
         SetupWarnIpadConnFailed => (
             "setup.warn_ipad_conn_failed",
             "The iPad-protocol connection failed. Check the iPad IP and ports.",
+        ),
+        SetupWarnIpadSilent => (
+            "setup.warn_ipad_silent",
+            "Nothing comes back from the console's iPad port. Check that port and \
+             that iPad remote is on at the desk. GP OSC goes on working; what only \
+             the iPad protocol carries (analog gain, phantom, graphic EQ) may not \
+             reach the desk. The app keeps trying.",
+        ),
+        SetupWarnShowConnection => (
+            "setup.warn_show_connection",
+            "Opening a show does not touch a live connection or the console family \
+             chosen here. To use the connection settings the show came with, \
+             disconnect and connect again.",
         ),
         SetupWarnMonitorServerFailed => (
             "setup.warn_monitor_server_failed",
@@ -2422,6 +2445,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupInfoChooseMode,
     HelpKey::SetupWarnInvalidConsolePort,
     HelpKey::SetupWarnInvalidLocalPort,
+    HelpKey::SetupWarnDuplicatePort,
     HelpKey::SetupWarnInvalidTriggerPort,
     HelpKey::SetupWarnInvalidIpadConsolePort,
     HelpKey::SetupWarnInvalidIpadLocalPort,
@@ -2434,6 +2458,8 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupWarnShowFileError,
     HelpKey::SetupWarnShowCorrupt,
     HelpKey::SetupWarnIpadConnFailed,
+    HelpKey::SetupWarnIpadSilent,
+    HelpKey::SetupWarnShowConnection,
     HelpKey::SetupWarnMonitorServerFailed,
     HelpKey::SetupWarnWebServerFailed,
     HelpKey::SetupWarnTriggerListenerFailed,
@@ -2583,8 +2609,9 @@ fn active_locale() -> Option<Arc<Locale>> {
 /// priority — a language present in a later directory overrides the same code
 /// from an earlier one:
 ///
-/// 1. `locales/` beside the executable — translations shipped with a build
-///    (the distribution location).
+/// 1. The translations shipped with a build: `../share/s21_hijack/locales/`
+///    from the executable, where `install-linux.sh` puts them, then `locales/`
+///    beside it (every other package).
 /// 2. `assets/locales/` under the working directory — the project tree when
 ///    running from source (`cargo run`).
 /// 3. `<config>/s21_hijack/locales/` beside `preferences.json` — per-machine
@@ -2593,13 +2620,23 @@ fn locale_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("locales"));
+            dirs.extend(shipped_locale_dirs(parent));
         }
     }
     dirs.push(PathBuf::from("assets").join("locales"));
     if let Some(cfg) = dirs::config_dir() {
         dirs.push(cfg.join("s21_hijack").join("locales"));
     }
+    dirs
+}
+
+/// Where a build's own translations are, for an executable in `bin_dir`.
+fn shipped_locale_dirs(bin_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = bin_dir.parent() {
+        dirs.push(prefix.join("share").join("s21_hijack").join("locales"));
+    }
+    dirs.push(bin_dir.join("locales"));
     dirs
 }
 
@@ -2869,6 +2906,20 @@ mod tests {
         assert_eq!(
             on_disk, generated,
             "template.json is stale — regenerate with `--dump-help-template`"
+        );
+    }
+
+    /// Audit surfaces-sessions-6: an installed Linux copy looked nowhere for
+    /// the translations. `install-linux.sh` puts the binary in `$PREFIX/bin`.
+    #[test]
+    fn an_installed_copy_finds_its_translations() {
+        let dirs = shipped_locale_dirs(Path::new("/usr/local/bin"));
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/usr/local/share/s21_hijack/locales"),
+                PathBuf::from("/usr/local/bin/locales"),
+            ]
         );
     }
 
