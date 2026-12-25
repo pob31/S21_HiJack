@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::console::sidecar_engine::{SidecarMidiEngine, SidecarMidiState};
 use crate::console::sidecar_learn::{LearnPhase, LearnShared};
 use crate::console::sidecar_service::SvcCmd;
-use crate::model::parameter::{ParameterAddress, ParameterValue};
+use crate::model::parameter::ParameterValue;
 use crate::model::sidecar::{
     BindingTarget, ControlMode, ControlSelector, RelativeMode, SIDECAR_PORTS, SidecarBinding,
     SidecarConfig, SurfaceDisplay, TAPER_LIMIT, Taper, default_taper_for, has_default_taper,
@@ -36,10 +36,9 @@ use crate::ui::theme;
 pub struct SidecarTabState {
     /// Learn wizard phase.
     pub learn: LearnPhase,
-    /// `last_received` snapshot taken when arming the console capture, with
-    /// its value, so we react only to a *new* move, not the last stale one.
-    /// The value is `None` until it could be read.
-    learn_baseline: Option<(ParameterAddress, Option<ParameterValue>)>,
+    /// How many moves the operator had made when the console capture was armed:
+    /// only a later one counts. `None` until it could be read.
+    learn_baseline: Option<u64>,
     /// When re-learning hardware for an existing binding, its id — the
     /// confirm updates that binding instead of creating a new one.
     relearn_id: Option<Uuid>,
@@ -76,7 +75,7 @@ pub fn draw_sidecar_tab(
     config: &Arc<RwLock<SidecarConfig>>,
     midi: &Arc<SidecarMidiEngine>,
     state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     learn_shared: &Arc<std::sync::Mutex<LearnShared>>,
     svc_tx: &tokio::sync::mpsc::UnboundedSender<SvcCmd>,
     connected: bool,
@@ -378,13 +377,13 @@ fn draw_learn_card(
     tab: &mut SidecarTabState,
     cfg: &SidecarConfig,
     state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     learn_shared: &Arc<std::sync::Mutex<LearnShared>>,
     connected: bool,
     actions: &mut Vec<Action>,
 ) {
     // Phase transitions polled from the shared slots each frame.
-    poll_learn_progress(tab, state, last_received, learn_shared);
+    poll_learn_progress(tab, last_received, learn_shared);
 
     theme::card_frame().show(ui, |ui| {
         theme::section_heading_with(ui, "Learn", |ui| {
@@ -415,7 +414,7 @@ fn draw_learn_card(
                     .on_hover_text(help(key))
                     .clicked()
                 {
-                    arm_console_learn(tab, state, last_received);
+                    arm_console_learn(tab, last_received);
                 }
             }
             LearnPhase::ArmedConsole => {
@@ -538,60 +537,40 @@ fn draw_learn_card(
 /// Start step ①: wait for a control to be moved on the console.
 fn arm_console_learn(
     tab: &mut SidecarTabState,
-    state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
 ) {
-    let last = last_received.try_read().ok().and_then(|g| g.clone());
-    tab.learn_baseline = last.map(|addr| {
-        let value = live_value(state, &addr);
-        (addr, value)
-    });
+    tab.learn_baseline = last_received.try_read().ok().map(|last| last.moves);
     tab.relearn_id = None;
     tab.learn = LearnPhase::ArmedConsole;
-}
-
-fn live_value(
-    state: &Arc<RwLock<ConsoleState>>,
-    addr: &ParameterAddress,
-) -> Option<ParameterValue> {
-    state.try_read().ok()?.get(addr).cloned()
 }
 
 /// Advance the learn phase from the shared capture slots.
 fn poll_learn_progress(
     tab: &mut SidecarTabState,
-    state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     learn_shared: &Arc<std::sync::Mutex<LearnShared>>,
 ) {
     match &tab.learn {
         LearnPhase::ArmedConsole => {
-            let Some(addr) = last_received.try_read().ok().and_then(|g| g.clone()) else {
+            let Ok(last) = last_received.try_read() else {
                 return;
             };
-            let value = live_value(state, &addr);
-            let moved = match &mut tab.learn_baseline {
-                // The control moved last before Learn: only a new value says
-                // it moved again.
-                Some((last, old)) if *last == addr => {
-                    if old.is_none() {
-                        *old = value.clone();
-                    }
-                    value.is_some() && *old != value
-                }
-                _ => true,
-            };
-            if moved {
-                // TotalGain never reaches last_received (dropped in
-                // process_message), but keep the gate anyway: only
-                // continuous, writable parameters are bindable.
+            // Only what the operator moves, and since Learn: neither the last
+            // control's standing value nor a fade on it.
+            let armed_at = *tab.learn_baseline.get_or_insert(last.moves);
+            if last.moves != armed_at
+                && let Some(addr) = last.moved.clone()
+            {
+                // TotalGain is no `Move` (dropped in process_message), but keep
+                // the gate anyway: only continuous, writable parameters are
+                // bindable.
                 if is_valid_console_target(&addr) {
                     tab.learn = LearnPhase::GotTarget {
                         target: BindingTarget::ConsoleParameter { address: addr },
                     };
                     tab.status_message = None;
                 } else {
-                    tab.learn_baseline = Some((addr.clone(), value));
+                    tab.learn_baseline = Some(last.moves);
                     tab.status_message = Some(format!(
                         "{} isn't a continuous parameter — move a fader, send, pan or gain",
                         addr.parameter.label()
@@ -1166,37 +1145,32 @@ mod tests {
     }
 
     /// Audit ui-editors-17: moving the control that was moved last before
-    /// Learn is a move too, but its standing value is not.
+    /// Learn is a move too, but nothing else about it is.
     #[test]
     fn learn_takes_the_control_that_was_moved_last() {
-        let addr = ParameterAddress {
+        let addr = crate::model::parameter::ParameterAddress {
             channel: crate::model::channel::ChannelId::Input(1),
             parameter: crate::model::parameter::ParameterPath::Fader,
         };
-        let state = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
-        let set = |v: f32| {
-            state
-                .blocking_write()
-                .update(addr.clone(), ParameterValue::Float(v))
-        };
-        set(-10.0);
-        let last = Arc::new(RwLock::new(Some(addr.clone())));
+        let last = Arc::new(RwLock::new(crate::console::inbound::LastReceived {
+            address: Some(addr.clone()),
+            moved: Some(addr.clone()),
+            moves: 7,
+        }));
         let shared = Arc::default();
         let mut tab = SidecarTabState::default();
 
-        // Armed while the mirror was busy: the first value seen is the old one.
-        let busy = state.blocking_write();
-        arm_console_learn(&mut tab, &state, &last);
-        poll_learn_progress(&mut tab, &state, &last, &shared);
-        assert_eq!(tab.learn, LearnPhase::ArmedConsole);
+        // Armed while the slot was busy: the first count seen is the old one.
+        let busy = last.blocking_write();
+        arm_console_learn(&mut tab, &last);
+        poll_learn_progress(&mut tab, &last, &shared);
         drop(busy);
-
         for _ in 0..2 {
-            poll_learn_progress(&mut tab, &state, &last, &shared);
+            poll_learn_progress(&mut tab, &last, &shared);
             assert_eq!(tab.learn, LearnPhase::ArmedConsole);
         }
-        set(-9.0);
-        poll_learn_progress(&mut tab, &state, &last, &shared);
+        last.blocking_write().moves += 1;
+        poll_learn_progress(&mut tab, &last, &shared);
         assert_eq!(
             tab.learn,
             LearnPhase::GotTarget {

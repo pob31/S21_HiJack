@@ -259,7 +259,7 @@ fn main() {
     // panic hook. The returned guard flushes the async file writer on exit, so
     // it must stay alive for the whole program — hold it across both the
     // headless and UI branches below.
-    let _log_guard = logging::init();
+    let _log_guards = logging::init();
     info!(
         "S21 HiJack v{} on {}/{} — logs at {}",
         env!("CARGO_PKG_VERSION"),
@@ -595,7 +595,7 @@ async fn run_headless(args: Args) {
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let offline_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let last_received = Arc::new(tokio::sync::RwLock::new(None));
+    let last_received = Arc::default();
     let recall_progress = Arc::new(model::recall_progress::RecallProgress::new());
     let console_load_suppression: console::snapshot_engine::ConsoleLoadSuppression =
         Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -861,8 +861,9 @@ async fn run_headless(args: Args) {
     let run_monitor_engine = args.monitor_port > 0 || args.web_port > 0;
     let (monitor_cmd_tx, monitor_cmd_rx) =
         tokio::sync::mpsc::channel::<osc::monitor_server::MonitorCommand>(256);
-    let (monitor_events_tx, _) =
-        tokio::sync::broadcast::channel::<console::monitor_event::MonitorStateEvent>(1024);
+    let (monitor_events_tx, _) = tokio::sync::broadcast::channel::<
+        console::monitor_event::MonitorStateEvent,
+    >(crate::console::monitor_event::EVENT_QUEUE);
 
     // Native UDP monitor server (if enabled): reply socket + UDP fan-out task.
     if args.monitor_port > 0 {

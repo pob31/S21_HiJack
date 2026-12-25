@@ -174,7 +174,7 @@ impl MonitorEngine {
                             || *sent_inputs != inputs
                     });
                 if !was_connected || resync_due {
-                    self.publish_client_state(&client).await;
+                    self.publish_client_state(&client, endpoint).await;
                 }
             }
             MonitorCommand::RequestState {
@@ -184,7 +184,7 @@ impl MonitorEngine {
                 manager.update_last_seen(&client_name, endpoint);
                 if let Some(client) = manager.find_by_name(&client_name) {
                     let client = client.clone();
-                    self.publish_client_state(&client).await;
+                    self.publish_client_state(&client, endpoint).await;
                 } else {
                     warn_throttled!(name = %client_name, "Monitor state: unknown client");
                 }
@@ -203,6 +203,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::Level,
                     ParameterValue::Float(value),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -221,6 +222,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::Pan,
                     ParameterValue::Float(value),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -239,6 +241,7 @@ impl MonitorEngine {
                     aux_ch,
                     SendParam::On,
                     ParameterValue::Bool(on),
+                    endpoint,
                     manager,
                 )
                 .await;
@@ -382,7 +385,8 @@ impl MonitorEngine {
             && ChannelId::Aux(aux).is_within_bounds(config)
     }
 
-    /// Process a send parameter change: validate, forward, echo.
+    /// Process a send parameter change from `source`: validate, forward, echo.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_send_change(
         &self,
         client_name: &str,
@@ -390,6 +394,7 @@ impl MonitorEngine {
         aux_ch: u16,
         param: SendParam,
         value: ParameterValue,
+        source: ClientEndpoint,
         manager: &MonitorManager,
     ) {
         // NaN or ±inf from a phone (OSC) or a browser (JSON `1e39` parses as
@@ -403,10 +408,7 @@ impl MonitorEngine {
             warn_throttled!(name = %client_name, input_ch, aux_ch, "Monitor send change: no such input or aux on the desk");
             return;
         }
-        // Validate, and capture the originating endpoint so the echo can skip
-        // the source. `update_last_seen` ran just before this, so a connected
-        // client has its endpoint set.
-        let source = match manager.find_by_name(client_name) {
+        match manager.find_by_name(client_name) {
             Some(c) => {
                 if !c.is_permitted(input_ch, aux_ch) {
                     warn_throttled!(
@@ -415,13 +417,12 @@ impl MonitorEngine {
                     );
                     return;
                 }
-                c.endpoint
             }
             None => {
                 warn_throttled!(name = %client_name, "Monitor send change: unknown client");
                 return;
             }
-        };
+        }
 
         // Forward to console.
         let forwarded = self
@@ -437,37 +438,32 @@ impl MonitorEngine {
             // Echo to other connected clients with overlapping aux permissions.
             // The fan-out/WS subscribers apply the per-client permission filter
             // and skip the source endpoint.
-            if let Some(source) = source {
-                self.own_changes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        (input_ch, aux_ch),
-                        OwnChange {
-                            source,
-                            param,
-                            value: value.clone(),
-                            at: std::time::Instant::now(),
-                        },
-                    );
-                self.publish(MonitorStateEvent::SendEcho {
-                    source,
-                    input: input_ch,
-                    aux: aux_ch,
-                    param,
-                    value,
-                });
-            }
+            self.own_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (input_ch, aux_ch),
+                    OwnChange {
+                        source,
+                        param,
+                        value: value.clone(),
+                        at: std::time::Instant::now(),
+                    },
+                );
+            self.publish(MonitorStateEvent::SendEcho {
+                source,
+                input: input_ch,
+                aux: aux_ch,
+                param,
+                value,
+            });
         }
     }
 
     /// Build and publish the full permitted-state snapshot for a client
-    /// (reply to `Connect`/`RequestState`). The transport delivers it to the
-    /// client identified by `client.endpoint`.
-    async fn publish_client_state(&self, client: &MonitorClient) {
-        let Some(endpoint) = client.endpoint else {
-            return;
-        };
+    /// (reply to `Connect`/`RequestState`), for the one that asked: a phone and
+    /// a web page may share a profile, and `client.endpoint` is only one of them.
+    async fn publish_client_state(&self, client: &MonitorClient, endpoint: ClientEndpoint) {
         let state = self.state.read().await;
         let inputs = visible_inputs(client, &state);
         self.snapshots
@@ -1185,6 +1181,59 @@ mod tests {
         assert_eq!(state.read().await.parameter_count(), 1);
     }
 
+    /// A phone and a web page on one profile: each gets the state it asks for,
+    /// and a move on one is news to the other. Without its state, the page
+    /// shows every send off, and drags start from there.
+    #[tokio::test]
+    async fn a_phone_and_a_page_on_one_profile_are_told_apart() {
+        let local_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = OscSender::new(local_sock, "127.0.0.1:1".parse().unwrap());
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let (events, mut rx) = broadcast::channel(16);
+        let engine = MonitorEngine::new(state, sender, events);
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(MonitorClient::new("A".into(), vec![1], vec![5]));
+        let phone = ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap());
+        let page = ClientEndpoint::Ws(1);
+
+        for (cmd, to) in [
+            (
+                MonitorCommand::Connect {
+                    client_name: "A".into(),
+                    endpoint: phone,
+                },
+                phone,
+            ),
+            (
+                MonitorCommand::RequestState {
+                    client_name: "A".into(),
+                    endpoint: page,
+                },
+                page,
+            ),
+        ] {
+            engine.handle_command(cmd, &mut mgr).await;
+            match rx.try_recv() {
+                Ok(MonitorStateEvent::ClientState { endpoint, .. }) => assert_eq!(endpoint, to),
+                other => panic!("{other:?}"),
+            }
+        }
+        for from in [page, phone] {
+            let cmd = MonitorCommand::SetSendLevel {
+                client_name: "A".into(),
+                input_ch: 5,
+                aux_ch: 1,
+                value: -6.0,
+                endpoint: from,
+            };
+            engine.handle_command(cmd, &mut mgr).await;
+            match rx.try_recv() {
+                Ok(MonitorStateEvent::SendEcho { source, .. }) => assert_eq!(source, from),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// Audit M15: a send or aux the desk doesn't have is refused before it
     /// reaches the mirror, even for a profile that may see every input.
     #[tokio::test]
@@ -1749,7 +1798,8 @@ mod tests {
         client.last_seen = Some(Instant::now());
 
         // Snapshot: nothing mirrored at all.
-        engine.publish_client_state(&client).await;
+        let endpoint = client.endpoint.unwrap();
+        engine.publish_client_state(&client, endpoint).await;
         let mut snapshot = None;
         while let Ok(event) = rx.try_recv() {
             if let MonitorStateEvent::ClientState { snapshot: s, .. } = event {

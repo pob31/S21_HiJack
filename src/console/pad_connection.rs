@@ -1673,7 +1673,7 @@ mod tests {
             dirty_tracker,
             offline_mode: Arc::new(AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,

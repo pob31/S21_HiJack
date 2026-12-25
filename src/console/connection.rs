@@ -67,7 +67,7 @@ pub struct DaemonState {
     /// mirror the operator's currently-touched parameter into the Add
     /// Step form. Updated unconditionally on every inbound parameter
     /// (one address clone per message — negligible).
-    pub last_received: Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    pub last_received: Arc<RwLock<crate::console::inbound::LastReceived>>,
     /// Forwards the desk's current snapshot row (from inbound GP OSC) to the
     /// follow-mode dispatcher so Console→App follow works in every mode.
     /// `None` when there is no dispatcher to feed (e.g. headless).
@@ -951,7 +951,7 @@ pub(crate) mod test_support {
             dirty_tracker,
             offline_mode: Arc::new(AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,

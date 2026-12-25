@@ -434,7 +434,7 @@ pub fn draw_macros_tab(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     streamdeck_engine: &Arc<crate::console::streamdeck_engine::StreamDeckEngine>,
     streamdeck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     runtime: &tokio::runtime::Handle,
@@ -962,7 +962,7 @@ fn draw_step_editor(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     streamdeck_engine: &Arc<crate::console::streamdeck_engine::StreamDeckEngine>,
     streamdeck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     runtime: &tokio::runtime::Handle,
@@ -1771,7 +1771,7 @@ fn draw_add_step(
     state: &Arc<RwLock<ConsoleState>>,
     cue_manager: &Arc<RwLock<CueManager>>,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     runtime: &tokio::runtime::Handle,
 ) {
     // ── Row 1: title + Kind + Track-latest-OSC + Add Step button ──
@@ -1972,14 +1972,14 @@ fn draw_parameter_wizard(
     ui: &mut egui::Ui,
     macros_state: &mut MacrosTabState,
     state: &Arc<RwLock<ConsoleState>>,
-    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
 ) {
     // Live-OSC sync — runs before rendering so the dropdowns reflect
     // the latest address in this same frame. Only resyncs when the
     // address changes.
     if macros_state.track_latest_osc {
         if let Ok(latest) = last_received.try_read() {
-            if let Some(addr) = latest.as_ref()
+            if let Some(addr) = latest.address.as_ref()
                 && let Ok(console) = state.try_read()
             {
                 let new_address = macros_state.last_synced.as_ref() != Some(addr);
@@ -4188,7 +4188,7 @@ mod tests {
         let console = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
         let cues = Arc::new(RwLock::new(CueManager::new(Default::default())));
         let palettes = Arc::new(RwLock::new(PaletteManager::new()));
-        let last = Arc::new(RwLock::new(None));
+        let last = Arc::new(RwLock::new(crate::console::inbound::LastReceived::default()));
         let mut st = MacrosTabState::default();
         st.selected_macro_id = Some(id);
         let ctx = egui::Context::default();

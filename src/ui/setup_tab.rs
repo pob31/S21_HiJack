@@ -988,7 +988,7 @@ pub fn draw_setup_tab(
     console_recall: &ConsoleRecallConfig,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     midi_engine: &Arc<crate::console::midi_engine::MidiEngine>,
@@ -2443,7 +2443,7 @@ pub(crate) fn start_connection(
     sync_direction: &SharedSyncDirection,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     connected: &Arc<AtomicBool>,
@@ -3261,7 +3261,7 @@ pub(crate) fn start_connection(
             tokio::sync::mpsc::channel::<crate::osc::monitor_server::MonitorCommand>(256);
         let (events_tx, _) = tokio::sync::broadcast::channel::<
             crate::console::monitor_event::MonitorStateEvent,
-        >(1024);
+        >(crate::console::monitor_event::EVENT_QUEUE);
 
         // Native UDP monitor server (if enabled) — unchanged OSC path + fan-out.
         if monitor_port > 0 {
@@ -3446,7 +3446,7 @@ pub(crate) fn start_pad_connection(
     sync_direction: &SharedSyncDirection,
     parameter_safe: &SharedParameterSafe,
     dirty_tracker: &Arc<RwLock<DirtyTracker>>,
-    last_received: &Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    last_received: &Arc<RwLock<crate::console::inbound::LastReceived>>,
     pending_engines: &Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
     trigger_dispatcher: &Arc<crate::console::trigger_dispatcher::TriggerDispatcher>,
     connected: &Arc<AtomicBool>,
@@ -5174,7 +5174,7 @@ mod tests {
                 &SharedSyncDirection::new(SnapshotSyncDirection::ConsoleToApp),
                 &SharedParameterSafe::default(),
                 &Arc::new(RwLock::new(DirtyTracker::new())),
-                &Arc::new(RwLock::new(None)),
+                &Arc::default(),
                 &pending,
                 &dispatcher,
                 &Arc::new(AtomicBool::new(false)),
@@ -5551,7 +5551,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &Arc::new(RwLock::new(DirtyTracker::new())),
-            &Arc::new(RwLock::new(None)),
+            &Arc::default(),
             &pending,
             &TriggerDispatcher::new(MidiEngine::new(), cues.clone(), None),
             &Arc::new(AtomicBool::new(false)),

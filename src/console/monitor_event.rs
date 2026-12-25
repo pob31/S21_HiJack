@@ -32,6 +32,11 @@ use crate::osc::monitor_server::MonitorSender;
 use super::monitor_engine::SendParam;
 use super::monitor_manager::MonitorManager;
 
+/// Events waiting for the slowest transport. A phone returning on a profile with
+/// every input and aux is sent a value for each send, 60 x 24 and more, and
+/// what overflows is lost to UDP clients.
+pub const EVENT_QUEUE: usize = 8192;
+
 /// Full per-client state snapshot — the reply to a `Connect`/`RequestState`.
 /// Field order matches the legacy send order in `send_client_state`: sends,
 /// then input names, then aux names, then aux strips.

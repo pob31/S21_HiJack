@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 use crate::model::osc_log::OscLog;
 use crate::osc::client::{ReceivedOscMessage, format_osc_args};
 use crate::osc::ipad_client::{IpadClient, IpadSender};
-use crate::osc::ipad_parse::{self, ParsedIpadMessage};
+use crate::osc::ipad_parse::{self, IpadConfigMessage, ParsedIpadMessage};
 
 use super::connection::{DaemonState, doubt_mirrored};
 use super::inbound::{self, InboundSource};
@@ -24,6 +24,10 @@ const LINK_IDLE: Duration = Duration::from_secs(5);
 const LINK_QUERY_INTERVAL: Duration = Duration::from_secs(2);
 /// Unanswered queries before the link counts as silent.
 const LINK_MAX_UNANSWERED: u8 = 3;
+/// How long an answer to the configuration queries may take. Asked again then,
+/// a few times: without the bus types, faders are numbered by guess.
+const CONFIG_ANSWER: Duration = Duration::from_secs(3);
+const CONFIG_TRIES: u8 = 5;
 /// How often the link checks itself.
 const LINK_TICK: Duration = Duration::from_secs(1);
 
@@ -83,11 +87,8 @@ pub async fn connect_mode2(
     sender.set_log(osc_log.clone());
     sender.set_offline_flag(daemon.offline_mode.clone());
 
-    let link = IpadLink::new(sender.clone(), report);
-    link.ask(LINK_BACK_QUERIES).await;
-    link.ask(OPENING_QUERIES).await;
-    // As the real iPad does.
-    link.ask(&["/Meters/clear"]).await;
+    let mut link = IpadLink::new(sender.clone(), report);
+    link.open().await;
     tokio::spawn(ipad_state_mirror_loop(rx, daemon, osc_log, cancel, link));
 
     Ok(sender)
@@ -104,6 +105,13 @@ struct IpadLink {
     last_query: Option<Instant>,
     unanswered: u8,
     offline: OfflineWatch,
+    /// Whether the bus types and aux modes came since they were last asked for.
+    has_types: bool,
+    has_modes: bool,
+    config_asked: Instant,
+    config_tries: u8,
+    /// When the desk was asked which snapshot it is on, until it answers.
+    row_asked: Option<Instant>,
 }
 
 impl IpadLink {
@@ -116,7 +124,50 @@ impl IpadLink {
             last_query: None,
             unanswered: 0,
             offline: OfflineWatch::default(),
+            has_types: false,
+            has_modes: false,
+            config_asked: Instant::now(),
+            config_tries: 0,
+            row_asked: None,
         }
+    }
+
+    /// The questions on connecting.
+    async fn open(&mut self) {
+        self.ask_config().await;
+        if !self.sender.is_offline() {
+            self.row_asked = Some(Instant::now());
+        }
+        self.ask(OPENING_QUERIES).await;
+        // As the real iPad does.
+        self.ask(&["/Meters/clear"]).await;
+    }
+
+    async fn ask_config(&mut self) {
+        (self.has_types, self.has_modes) = (false, false);
+        self.config_tries = 0;
+        self.config_asked = Instant::now();
+        self.ask(LINK_BACK_QUERIES).await;
+    }
+
+    fn note_config(&mut self, msg: &IpadConfigMessage) {
+        match msg {
+            IpadConfigMessage::OutputTypes { .. } => self.has_types = true,
+            IpadConfigMessage::OutputModes { channel_type, .. }
+                if channel_type == "Aux_Outputs" =>
+            {
+                self.has_modes = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a snapshot report is the answer to [`Self::open`] rather than a
+    /// change. Late or without a question, it is a change.
+    fn is_row_answer(&mut self) -> bool {
+        self.row_asked
+            .take()
+            .is_some_and(|at| at.elapsed() < CONFIG_ANSWER)
     }
 
     fn set_state(&mut self, state: IpadLinkState) {
@@ -140,7 +191,7 @@ impl IpadLink {
         self.set_state(IpadLinkState::Answering);
         // The first answer is to the queries sent on connecting.
         if matches!(before, Some(IpadLinkState::NoReply | IpadLinkState::Lost)) {
-            self.ask(LINK_BACK_QUERIES).await;
+            self.ask_config().await;
         }
     }
 
@@ -152,9 +203,17 @@ impl IpadLink {
             self.unanswered = 0;
             // The bus modes may have changed, or never been read.
             if back_online {
-                self.ask(LINK_BACK_QUERIES).await;
+                self.ask_config().await;
             }
             return;
+        }
+        if !(self.has_types && self.has_modes)
+            && self.config_tries < CONFIG_TRIES
+            && self.config_asked.elapsed() >= CONFIG_ANSWER
+        {
+            self.config_tries += 1;
+            self.config_asked = Instant::now();
+            self.ask(LINK_BACK_QUERIES).await;
         }
         if self.last_heard.elapsed() < LINK_IDLE
             || self
@@ -370,9 +429,7 @@ async fn ipad_state_mirror_loop(
     mut link: IpadLink,
 ) {
     info!("iPad state mirror loop started");
-    // The answer to the query sent on connecting tells where the desk is. It
-    // is not a change to follow, and what GP OSC has reported since is newer.
-    let mut opening_row = Some(daemon.state.read().await.current_console_snapshot);
+    let row_before = daemon.state.read().await.current_console_snapshot;
     let mut tick = tokio::time::interval(LINK_TICK);
     loop {
         // `biased`: once cancelled, stop even if messages are still queued.
@@ -422,8 +479,10 @@ async fn ipad_state_mirror_loop(
                 let prev = {
                     let mut s = daemon.state.write().await;
                     let p = s.current_console_snapshot;
-                    if let Some(before) = opening_row.take() {
-                        if p == before {
+                    if link.is_row_answer() {
+                        // Where the desk is, not a change to follow. What
+                        // GP OSC has reported since is newer.
+                        if p == row_before {
                             s.current_console_snapshot = Some(current);
                         }
                         continue;
@@ -447,6 +506,7 @@ async fn ipad_state_mirror_loop(
                 // `/Console/Aux_Outputs/modes` and the Pan Link tab's
                 // aux-mode read needs to follow.
                 debug!(?cfg_msg, "iPad mirror: config update");
+                link.note_config(&cfg_msg);
                 let mut s = daemon.state.write().await;
                 ipad_handshake::apply_mode2_config(&mut s.config, &cfg_msg);
             }
@@ -507,11 +567,12 @@ async fn proxy_direction(
 
                         // Forward FIRST so state-mirror contention can't delay
                         // the byte path — capture happens off the hot path.
-                        match send_socket.send_to(&buf[..size], dest).await {
-                            Ok(sent) => {
+                        let sent = send_socket.send_to(&buf[..size], dest);
+                        match crate::osc::client::bounded_send(sent).await {
+                            Ok(()) => {
                                 forwarded += 1;
                                 if forwarded <= 5 {
-                                    debug!(direction, forwarded, sent, %dest, "Proxy forwarded {sent} bytes to {dest}");
+                                    debug!(direction, forwarded, size, %dest, "Proxy forwarded {size} bytes to {dest}");
                                 }
                             }
                             Err(e) => {
@@ -928,6 +989,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the move was missed");
+    }
+
+    /// A desk that comes up seconds after Connect answers a name query first.
+    /// The bus modes are asked for again, and the first snapshot it reports is
+    /// a change to follow.
+    #[tokio::test]
+    async fn a_desk_that_comes_up_after_connect_is_read() {
+        let mut desk = Desk::connect(false, false).await;
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        desk.on.store(true, Ordering::Relaxed);
+        assert_eq!(desk.report().await, IpadLinkState::Answering);
+        for _ in 0..80 {
+            if desk.daemon.state.read().await.config.mix_output_modes.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        desk.modes_known().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_prompt_answer_is_the_opening_snapshot() {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sender = IpadSender::from_socket(socket, "127.0.0.1:9".parse().unwrap());
+        let offline = Arc::new(AtomicBool::new(true));
+        sender.set_offline_flag(offline.clone());
+        let mut link = IpadLink::new(sender, Box::new(|_| {}));
+        link.open().await;
+        assert!(!link.is_row_answer(), "never asked");
+        offline.store(false, Ordering::Relaxed);
+        link.open().await;
+        assert!(link.is_row_answer());
+        assert!(!link.is_row_answer(), "one answer");
+        link.row_asked = Some(Instant::now() - CONFIG_ANSWER);
+        assert!(!link.is_row_answer(), "too late");
     }
 
     /// Audit console-link-4: a silent iPad port was reported as connected.

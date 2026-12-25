@@ -60,27 +60,30 @@ fn env_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER))
 }
 
-/// Initialize logging. Returns a [`WorkerGuard`] that **must be kept alive**
-/// for the program's lifetime so the non-blocking file writer is flushed on
-/// exit; `None` means we fell back to stdout-only logging.
+/// Initialize logging. Returns the [`WorkerGuard`]s that **must be kept alive**
+/// for the program's lifetime so the non-blocking writers are flushed on exit.
+///
+/// Neither writer may hold up the program. A click in a Windows console stops
+/// all output to it until a key is pressed, and with it the next GO that logs.
 ///
 /// Installs the panic hook regardless of whether file logging succeeded.
-pub fn init() -> Option<WorkerGuard> {
+pub fn init() -> Vec<WorkerGuard> {
+    let (stdout, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
     let dir = match log_dir() {
         Some(d) => d,
         None => {
-            init_stdout_only();
+            init_stdout_only(stdout);
             install_panic_hook(None);
             tracing::warn!("Could not resolve config dir — logging to stdout only");
-            return None;
+            return vec![stdout_guard];
         }
     };
 
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        init_stdout_only();
+        init_stdout_only(stdout);
         install_panic_hook(None);
         tracing::warn!(error = %e, dir = %dir.display(), "Could not create log dir — stdout only");
-        return None;
+        return vec![stdout_guard];
     }
     prune_logs(&dir, LOG_DIR_BUDGET, CRASH_LOG_MAX);
 
@@ -93,10 +96,10 @@ pub fn init() -> Option<WorkerGuard> {
     {
         Ok(a) => a,
         Err(e) => {
-            init_stdout_only();
+            init_stdout_only(stdout);
             install_panic_hook(None);
             tracing::warn!(error = %e, "Could not build file appender — stdout only");
-            return None;
+            return vec![stdout_guard];
         }
     };
 
@@ -105,7 +108,7 @@ pub fn init() -> Option<WorkerGuard> {
 
     tracing_subscriber::registry()
         .with(env_filter())
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(stdout))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -114,7 +117,7 @@ pub fn init() -> Option<WorkerGuard> {
         .init();
 
     install_panic_hook(Some(dir));
-    Some(guard)
+    vec![guard, stdout_guard]
 }
 
 /// The daily file appender with a cap on what one day writes (the file's size
@@ -180,9 +183,10 @@ impl<W: Write> Write for DailyCap<W> {
 
 /// Fallback: the original stdout-only subscriber, used when the log dir is
 /// unavailable. Logging must never block app startup.
-fn init_stdout_only() {
+fn init_stdout_only(stdout: tracing_appender::non_blocking::NonBlocking) {
     tracing_subscriber::fmt()
         .with_env_filter(env_filter())
+        .with_writer(stdout)
         .init();
 }
 

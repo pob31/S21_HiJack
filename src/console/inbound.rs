@@ -20,6 +20,16 @@ use crate::console::connection::DaemonState;
 use crate::console::mirror_sync::{Arrival, Held};
 use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
 
+/// What the desk said last, for the tabs that follow it.
+#[derive(Debug, Default)]
+pub struct LastReceived {
+    /// The last parameter received, whoever changed it.
+    pub address: Option<ParameterAddress>,
+    /// The last one the operator moved, and how many moves there have been.
+    pub moved: Option<ParameterAddress>,
+    pub moves: u64,
+}
+
 /// Which link produced an inbound parameter. Mostly informational (log
 /// wording); only the console-load gate tells them apart, see
 /// [`apply_operator_change`].
@@ -192,7 +202,7 @@ async fn apply_parameter_change(
 
     // Mirror the most recent parameter address for the Macros
     // tab's "track latest OSC" affordance.
-    *daemon.last_received.write().await = Some(addr.clone());
+    daemon.last_received.write().await.address = Some(addr.clone());
 
     // While a console snapshot is loading, treat the desk's echo flood
     // as the desk applying a coherent snapshot — not operator input.
@@ -239,6 +249,12 @@ async fn apply_parameter_change(
             Override::Echo => is_own_echo = true,
             Override::NotUnderAutomation => {}
         }
+    }
+
+    if moved && !in_console_load && !is_own_echo {
+        let mut last = daemon.last_received.write().await;
+        last.moved = Some(addr.clone());
+        last.moves += 1;
     }
 
     // Mark this cell dirty IF the value actually changed. The dirty
@@ -532,7 +548,7 @@ mod tests {
             dirty_tracker,
             offline_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recall_progress: Arc::new(crate::model::recall_progress::RecallProgress::new()),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             console_snapshot_tx: None,
             console_load_suppression: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             automation_override: None,

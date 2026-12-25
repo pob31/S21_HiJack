@@ -282,7 +282,7 @@ pub struct HiJackApp {
     /// Most recent inbound parameter address from the connection
     /// daemon. Drives the Macros tab "track latest OSC" affordance — UI
     /// reads this each frame and mirrors it into the Add Step form.
-    pub last_received: Arc<RwLock<Option<crate::model::parameter::ParameterAddress>>>,
+    pub last_received: Arc<RwLock<crate::console::inbound::LastReceived>>,
     /// Stream Deck integration: device selection + per-button macro
     /// sequences. Loaded from / saved to the show file. Mutated by the
     /// Macros tab UI (operator edits) and by `drain_events` when a
@@ -579,7 +579,7 @@ impl HiJackApp {
             macro_engine: None,
             pending_engines: Arc::new(std::sync::Mutex::new(None)),
             dirty_tracker: Arc::new(RwLock::new(DirtyTracker::new())),
-            last_received: Arc::new(RwLock::new(None)),
+            last_received: Default::default(),
             stream_deck_config: Arc::new(RwLock::new(
                 crate::model::streamdeck::StreamDeckConfig::default(),
             )),

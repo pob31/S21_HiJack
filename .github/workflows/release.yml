@@ -245,12 +245,13 @@ jobs:
             dist/*-windows-x64-setup.exe.sha256
 
   # ── Attach the packages to the release ────────────────────────────────────
-  # Runs once every package job has ended, and attaches what they built: one
-  # that failed doesn't hold back the others. "Re-run failed jobs" runs the
-  # failed ones and this one again.
+  # The only jobs that can write to the release. The macOS package has one of
+  # its own, so that the others don't wait for its approval and notarization.
+  # A package job that failed doesn't hold back the other. "Re-run failed jobs"
+  # runs the failed ones and the upload after them again.
   publish:
-    name: attach packages to the release
-    needs: [verify-version, linux, macos, windows]
+    name: attach the Linux and Windows packages
+    needs: [verify-version, linux, windows]
     if: ${{ !cancelled() && needs.verify-version.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -260,8 +261,31 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: package-*
+          pattern: package-{linux-*,windows}
           merge-multiple: true
+          path: dist
+      - name: Upload to the release
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no package was built"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish-macos:
+    name: attach the macOS package
+    needs: [verify-version, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: package-macos
           path: dist
       - name: Upload to the release
         run: |

@@ -205,6 +205,9 @@ struct Runtime {
     /// its hardware reported, or the last we commanded. The motor poll
     /// dedups against it.
     fader_pos: HashMap<Uuid, u16>,
+    /// The last position a hand put each binding's fader in. While the surface
+    /// has no output, that is where it still is, whatever was commanded.
+    hand_pos: HashMap<Uuid, u16>,
     /// Long motor moves in progress, advanced one step per tick.
     ramps: HashMap<Uuid, MotorRamp>,
     /// The normalized value each binding last sent to the console, so a
@@ -304,6 +307,11 @@ pub async fn run(mut deps: SidecarDeps) {
                             .map(|b| b.id)
                             .collect();
                         rt.fader_pos.retain(|id, _| !on_port.contains(id));
+                        if matches!(cmd, SvcCmd::SurfaceReconnected { .. }) {
+                            rt.hand_pos.retain(|id, _| !on_port.contains(id));
+                        }
+                        let known = rt.hand_pos.iter().filter(|(id, _)| on_port.contains(id));
+                        rt.fader_pos.extend(known.map(|(id, v14)| (*id, *v14)));
                         rt.ramps.retain(|_, r| r.port != port);
                         rt.motor_echo.retain(|(p, _), _| *p != port);
                         if matches!(cmd, SvcCmd::SurfaceReconnected { .. }) {
@@ -467,6 +475,7 @@ async fn handle_hw_event(deps: &SidecarDeps, rt: &mut Runtime, sev: &SurfaceEven
 /// somewhere else would fight the hand, so it stops (audit M19).
 fn hand_moved(rt: &mut Runtime, b: &SidecarBinding, v14: u16) {
     rt.fader_pos.insert(b.id, v14);
+    rt.hand_pos.insert(b.id, v14);
     rt.ramps.remove(&b.id);
 }
 
@@ -1483,6 +1492,38 @@ mod tests {
             .unwrap();
         let log = await_motor(&h, "the reconnect sync", |log| !log.is_empty()).await;
         assert_eq!(log[0].1, MOTOR_UNKNOWN_POS - MOTOR_MAX_STEP);
+    }
+
+    /// A surface whose output opens late: a fader moved by hand is still where
+    /// the hand left it, whatever was commanded into nowhere since.
+    #[tokio::test]
+    async fn a_late_output_starts_from_where_the_hand_left_the_fader() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        let hand = 16383;
+        h.hw_tx
+            .send(HwEvent::PitchBend {
+                channel: 1,
+                value: hand,
+            })
+            .unwrap();
+        let _ = recv_osc(&h.console_sock).await;
+        // The console goes to the bottom, and so did the motor, had it been
+        // reached.
+        h.state
+            .write()
+            .await
+            .update(fader_addr(12), ParameterValue::Float(FADER_INF_DB));
+        await_motor_at(&h, "commanded to the bottom", 0.0).await;
+
+        h.motor_log.lock().unwrap().clear();
+        h.svc_tx.send(SvcCmd::OutputConnected { port: 0 }).unwrap();
+        let log = await_motor(&h, "the sync", |log| !log.is_empty()).await;
+        assert_eq!(log[0].1, hand - MOTOR_MAX_STEP);
     }
 
     /// A touch release that arrives while the sidecar is off still lets go;
