@@ -525,29 +525,48 @@ fn processing(h: &mut String, doc: &SessionDoc) {
     }
 }
 
+/// One aux send of the routing table; `level`, `point` and `pan` as printed.
+#[derive(Default)]
+struct AuxSend {
+    name: String,
+    off: bool,
+    level: String,
+    point: String,
+    pan: String,
+}
+
 fn routing(h: &mut String, doc: &SessionDoc) {
     h.push_str("<h2 id=\"routing\">Sends and routing</h2>");
     h.push_str(
         "<table><thead><tr><th>Strip</th><th>Aux sends</th><th>Routed to</th></tr></thead><tbody>",
     );
     for (strip, state) in ordered(doc) {
-        let mut sends: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+        // Keyed by the slot number, so aux 2 comes before aux 10.
+        let mut sends: BTreeMap<i64, AuxSend> = BTreeMap::new();
         let mut groups = Vec::new();
         for p in &state.params {
             let mut parts = p.key.split('.');
             match (parts.next(), parts.next(), parts.next()) {
                 (Some("send"), Some(slot), Some(field)) => {
-                    let e = sends.entry(slot.to_string()).or_default();
+                    let Ok(slot) = slot.parse() else { continue };
+                    let e = sends.entry(slot).or_default();
                     match field {
-                        "on" => e.0 = p.label.trim_start_matches("Send ").to_string(),
-                        "level" => e.1 = val(p),
-                        "point" => e.2 = val(p),
-                        "pan" => e.3 = val(p),
+                        "on" => {
+                            e.name = p
+                                .label
+                                .strip_prefix("Send ")
+                                .unwrap_or(&p.label)
+                                .to_string();
+                            e.off = p.value == super::doc::Value::Bool(false);
+                        }
+                        "level" => e.level = val(p),
+                        "point" => e.point = val(p),
+                        "pan" => e.pan = val(p),
                         _ => {}
                     }
                 }
                 (Some("group"), Some(_), None) => {
-                    groups.push(esc(p.label.trim_start_matches("Routed to ")));
+                    groups.push(esc(p.label.strip_prefix("Routed to ").unwrap_or(&p.label)));
                 }
                 _ => {}
             }
@@ -557,13 +576,18 @@ fn routing(h: &mut String, doc: &SessionDoc) {
         }
         let list: Vec<String> = sends
             .values()
-            .map(|(name, level, point, _pan)| {
-                let point = if point.is_empty() {
-                    String::new()
-                } else {
-                    format!(" <i class=\"off\">{point}</i>")
-                };
-                format!("{} {level}{point}", esc(name))
+            .map(|s| {
+                let mut text = format!("{} {}", esc(&s.name), s.level);
+                if !s.pan.is_empty() {
+                    let _ = write!(text, " pan {}", s.pan);
+                }
+                if !s.point.is_empty() {
+                    let _ = write!(text, " <i class=\"off\">{}</i>", s.point);
+                }
+                if s.off {
+                    text = format!("<span class=\"off\">{text} (off)</span>");
+                }
+                text
             })
             .collect();
         let _ = write!(
@@ -755,6 +779,27 @@ mod tests {
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("a &amp; b &lt;c&gt;"));
+    }
+
+    #[test]
+    fn routing_marks_off_sends_and_lists_them_in_slot_order() {
+        let mut doc = doc_with("Kick", "");
+        let mut p = ParamList::default();
+        for (slot, name, on) in [(1, "Aux 2", true), (9, "Aux 10", true), (2, "Aux 3", false)] {
+            p.flag(&format!("send.{slot}.on"), &format!("Send {name}"), on);
+            p.num(&format!("send.{slot}.level"), "Level", -5.0, Unit::Db);
+        }
+        p.num("send.1.pan", "Pan", 0.0, Unit::Pan);
+        doc.live[0].params = p.0;
+        let html = render(&doc, "now");
+        assert!(
+            html.contains(
+                "<td>Aux 2 -5.0 dB pan C<br>\
+                 <span class=\"off\">Aux 3 -5.0 dB (off)</span><br>\
+                 Aux 10 -5.0 dB</td>"
+            ),
+            "{html}"
+        );
     }
 
     #[test]

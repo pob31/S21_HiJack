@@ -49,6 +49,10 @@ pub struct MonitorEngine {
     /// When each client last got a full snapshot, so a heartbeat only brings
     /// one every [`HEARTBEAT_RESYNC`] (audit A5).
     snapshots: std::sync::Mutex<HashMap<ClientEndpoint, std::time::Instant>>,
+    /// Whether the desk was live at the last poll.
+    last_link: std::sync::Mutex<Option<bool>>,
+    /// The input and aux names last pushed.
+    last_names: std::sync::Mutex<HashMap<ChannelId, String>>,
 }
 
 /// A client's own change to one field of a send.
@@ -90,6 +94,8 @@ impl MonitorEngine {
             own_changes: Default::default(),
             refused: Default::default(),
             snapshots: Default::default(),
+            last_link: Default::default(),
+            last_names: Default::default(),
         }
     }
 
@@ -270,11 +276,7 @@ impl MonitorEngine {
             MonitorCommand::QueryConsoleStatus { endpoint } => {
                 // A live link, as the web Welcome reports it. Every caller
                 // used to pass `true` (audit, missed Low).
-                let connected = matches!(
-                    self.state.read().await.health,
-                    crate::model::state::ConnectionHealth::Connected
-                        | crate::model::state::ConnectionHealth::Idle
-                );
+                let connected = self.desk_live(&*self.state.read().await);
                 self.publish(MonitorStateEvent::ConsoleStatus {
                     endpoint,
                     connected,
@@ -347,6 +349,11 @@ impl MonitorEngine {
         self.tx
             .send_parameter_logged("Monitor aux", &addr, &value)
             .await;
+    }
+
+    /// Whether moves reach the desk: the link is live and not in offline mode.
+    fn desk_live(&self, state: &ConsoleState) -> bool {
+        state.health.is_live() && !self.tx.is_offline()
     }
 
     /// Whether the desk has this input (if given) and aux. A profile with an
@@ -643,6 +650,17 @@ impl MonitorEngine {
     ) {
         let state = self.state.read().await;
 
+        // Neither the health nor offline mode moves the generation.
+        let live = self.desk_live(&state);
+        let was_live = self
+            .last_link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(live);
+        if was_live != Some(live) {
+            self.publish(MonitorStateEvent::ConsoleLink { connected: live });
+        }
+
         // Controls a client moved without effect count as changed.
         let mut corrections = false;
         self.refused
@@ -771,6 +789,31 @@ impl MonitorEngine {
                     on,
                     skip,
                 });
+            }
+        }
+
+        // Names. They used to reach clients only in a full snapshot.
+        {
+            let mut last_names = self.last_names.lock().unwrap_or_else(|e| e.into_inner());
+            let channels = inputs
+                .iter()
+                .map(|&n| ChannelId::Input(n))
+                .chain(auxes_of_interest.iter().map(|&n| ChannelId::Aux(n)));
+            for channel in channels {
+                let addr = ParameterAddress {
+                    channel,
+                    parameter: ParameterPath::Name,
+                };
+                let Some(ParameterValue::String(name)) = state.get(&addr) else {
+                    continue;
+                };
+                if last_names.get(&addr.channel) != Some(name) {
+                    last_names.insert(addr.channel.clone(), name.clone());
+                    self.publish(MonitorStateEvent::NameState {
+                        channel: addr.channel,
+                        name: name.clone(),
+                    });
+                }
             }
         }
 
@@ -1257,6 +1300,120 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         assert_eq!(poll!(), vec![-70.0]);
         assert!(poll!().is_empty());
+    }
+
+    /// Polls `engine` once with fresh bookkeeping and returns the desk-link
+    /// and name events.
+    async fn poll_link_and_names(
+        engine: &MonitorEngine,
+        rx: &mut broadcast::Receiver<MonitorStateEvent>,
+        generation: &mut u64,
+        mgr: &MonitorManager,
+    ) -> (Vec<bool>, Vec<(ChannelId, String)>) {
+        engine
+            .poll_and_push_state_changes(
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                generation,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                mgr,
+            )
+            .await;
+        let (mut links, mut names) = (Vec::new(), Vec::new());
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                MonitorStateEvent::ConsoleLink { connected } => links.push(connected),
+                MonitorStateEvent::NameState { channel, name } => names.push((channel, name)),
+                _ => {}
+            }
+        }
+        (links, names)
+    }
+
+    /// Losing the desk and entering offline mode are published once each,
+    /// although neither changes a parameter; a status query says the same.
+    #[tokio::test]
+    async fn losing_the_desk_or_going_offline_is_published() {
+        use crate::model::state::ConnectionHealth;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sender = OscSender::new(socket, "127.0.0.1:1".parse().unwrap());
+        let offline = Arc::new(AtomicBool::new(false));
+        sender.set_offline_flag(offline.clone());
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let (events, mut rx) = broadcast::channel(64);
+        let engine = MonitorEngine::new(state.clone(), sender, events);
+        let mut mgr = MonitorManager::new();
+        let mut generation = 0;
+        macro_rules! links {
+            () => {
+                poll_link_and_names(&engine, &mut rx, &mut generation, &mgr)
+                    .await
+                    .0
+            };
+        }
+
+        assert_eq!(links!(), vec![false], "no desk yet");
+        state.write().await.health = ConnectionHealth::Connected;
+        assert_eq!(links!(), vec![true]);
+        state.write().await.health = ConnectionHealth::Idle;
+        assert!(links!().is_empty(), "a quiet desk is still there");
+        state.write().await.health = ConnectionHealth::Lost;
+        assert_eq!(links!(), vec![false]);
+        state.write().await.health = ConnectionHealth::Connected;
+        assert_eq!(links!(), vec![true]);
+        offline.store(true, Ordering::Relaxed);
+        assert_eq!(links!(), vec![false]);
+
+        let endpoint = ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap());
+        engine
+            .handle_command(MonitorCommand::QueryConsoleStatus { endpoint }, &mut mgr)
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MonitorStateEvent::ConsoleStatus {
+                connected: false,
+                ..
+            })
+        ));
+    }
+
+    /// A name received or changed after the client's snapshot is pushed, once.
+    #[tokio::test]
+    async fn name_changes_are_pushed() {
+        let (engine, state, mut rx, mut mgr, _console) = engine_with_two_clients().await;
+        // Both clients see inputs 5 and 6 only.
+        for client in mgr.clients.values_mut() {
+            client.visible_inputs = vec![5, 6];
+        }
+        let mut generation = 0;
+        macro_rules! names {
+            () => {
+                poll_link_and_names(&engine, &mut rx, &mut generation, &mgr)
+                    .await
+                    .1
+            };
+        }
+        let rename = async |channel: ChannelId, name: &str| {
+            state.write().await.update(
+                ParameterAddress {
+                    channel,
+                    parameter: ParameterPath::Name,
+                },
+                ParameterValue::String(name.into()),
+            );
+        };
+
+        rename(ChannelId::Input(5), "Kick").await;
+        rename(ChannelId::Input(9), "Not theirs").await;
+        assert_eq!(names!(), vec![(ChannelId::Input(5), "Kick".to_string())]);
+        rename(ChannelId::Aux(1), "Drums").await;
+        assert_eq!(names!(), vec![(ChannelId::Aux(1), "Drums".to_string())]);
+        rename(ChannelId::Input(5), "Snare").await;
+        assert_eq!(names!(), vec![(ChannelId::Input(5), "Snare".to_string())]);
+        assert!(names!().is_empty());
     }
 
     /// An engine whose console link reaches a real socket (so forwards

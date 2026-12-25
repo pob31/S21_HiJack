@@ -75,6 +75,21 @@ class LinkTrackerTest {
     }
 
     @Test
+    fun aDaemonWithoutTheDeskIsNotUp() {
+        val t = tracker()
+        t.received(Reply.PROFILE, 100)
+        t.received(Reply.PONG, 200)
+        t.deskReported(false)
+        assertEquals(LinkStatus(false, LinkProblem.NO_DESK), t.status(300))
+        // Silence still counts as lost.
+        assertEquals(LinkStatus(false, LinkProblem.LOST), t.status(6_200))
+
+        t.received(Reply.PONG, 7_000)
+        t.deskReported(true)
+        assertEquals(up, t.status(7_100))
+    }
+
+    @Test
     fun repliesFromAnotherAddressAreReportedAsSuch() {
         val t = tracker()
         t.strayReplyReceived()

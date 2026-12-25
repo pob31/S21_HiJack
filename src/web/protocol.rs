@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::console::monitor_engine::SendParam;
 use crate::console::monitor_event::{ClientStateSnapshot, MonitorStateEvent};
+use crate::model::channel::ChannelId;
 use crate::model::monitor::{ClientEndpoint, MonitorClient};
 use crate::model::parameter::ParameterValue;
 use crate::osc::monitor_server::MonitorCommand;
@@ -34,8 +35,13 @@ pub enum ClientMsg {
         name: String,
         #[serde(default)]
         pin: Option<String>,
+        /// Random id of the open page. A newer connection with the same one
+        /// replaces this connection.
+        #[serde(default)]
+        page: Option<String>,
     },
-    /// Keep-alive; refreshes the connection's last-seen timestamp.
+    /// Keep-alive; refreshes the connection's last-seen timestamp. Answered
+    /// with [`ServerMsg::Pong`].
     Heartbeat,
     /// Ask for a fresh full-state snapshot (e.g. after a reconnect).
     RequestState,
@@ -121,7 +127,11 @@ pub enum ServerMsg {
         value: f32,
     },
     /// Incremental: a send's on/off changed (peer echo).
-    SendOn { input: u16, aux: u16, on: bool },
+    SendOn {
+        input: u16,
+        aux: u16,
+        on: bool,
+    },
     /// Incremental: a send's full `(level, pan, on)` (poll push).
     Send {
         input: u16,
@@ -131,11 +141,25 @@ pub enum ServerMsg {
         on: bool,
     },
     /// Incremental: an aux master's `(fader, mute)`.
-    Aux { aux: u16, fader: f32, mute: bool },
-    /// Console connection status changed / queried.
-    ConsoleStatus { connected: bool },
+    Aux {
+        aux: u16,
+        fader: f32,
+        mute: bool,
+    },
+    /// Whether moves reach the desk: its link is up and the daemon isn't in
+    /// offline mode. Sent when that changes.
+    ConsoleStatus {
+        connected: bool,
+    },
+    /// Incremental: an input's or aux's name changed.
+    InputName(NameEntry),
+    AuxName(NameEntry),
+    /// Answer to a `Heartbeat`.
+    Pong,
     /// `Hello` was rejected.
-    AuthError { reason: AuthErrorReason },
+    AuthError {
+        reason: AuthErrorReason,
+    },
 }
 
 /// A connection's resolved identity + permissions, cached at `Hello` so the
@@ -346,6 +370,22 @@ pub fn event_to_server_msg(
         } => (*endpoint == me).then_some(ServerMsg::ConsoleStatus {
             connected: *connected,
         }),
+        MonitorStateEvent::ConsoleLink { connected } => Some(ServerMsg::ConsoleStatus {
+            connected: *connected,
+        }),
+        MonitorStateEvent::NameState { channel, name } => {
+            let entry = |n: u16| NameEntry {
+                channel: n,
+                name: name.clone(),
+            };
+            match *channel {
+                ChannelId::Input(n) if perms.input_visible(n) => {
+                    Some(ServerMsg::InputName(entry(n)))
+                }
+                ChannelId::Aux(n) if perms.permits_aux(n) => Some(ServerMsg::AuxName(entry(n))),
+                _ => None,
+            }
+        }
         // UDP-native: browsers don't use discovery or the client-count query,
         // and an unknown name is refused at `Hello`.
         MonitorStateEvent::Discovered { .. }
@@ -388,7 +428,7 @@ mod tests {
         let with: ClientMsg =
             serde_json::from_str(r#"{"type":"hello","name":"Drummer","pin":"1234"}"#).unwrap();
         match with {
-            ClientMsg::Hello { name, pin } => {
+            ClientMsg::Hello { name, pin, .. } => {
                 assert_eq!(name, "Drummer");
                 assert_eq!(pin.as_deref(), Some("1234"));
             }
@@ -428,6 +468,7 @@ mod tests {
         let hello = ClientMsg::Hello {
             name: "X".into(),
             pin: None,
+            page: None,
         };
         assert!(to_command(&hello, "X", ClientEndpoint::Ws(1)).is_none());
     }
@@ -533,6 +574,31 @@ mod tests {
                 ..
             })
         ));
+
+        // Names: only of channels this client sees, in the page's format.
+        let name = |channel| MonitorStateEvent::NameState {
+            channel,
+            name: "Kick".into(),
+        };
+        let json = |ev, p: &ClientPerms| {
+            event_to_server_msg(&ev, me, p).map(|m| serde_json::to_string(&m).unwrap())
+        };
+        assert_eq!(
+            json(name(ChannelId::Input(5)), &p).as_deref(),
+            Some(r#"{"type":"input_name","channel":5,"name":"Kick"}"#)
+        );
+        assert_eq!(
+            json(name(ChannelId::Aux(1)), &p).as_deref(),
+            Some(r#"{"type":"aux_name","channel":1,"name":"Kick"}"#)
+        );
+        assert!(json(name(ChannelId::Aux(2)), &p).is_none());
+        assert!(json(name(ChannelId::Input(5)), &perms("A", vec![1], vec![3])).is_none());
+
+        // The desk link concerns everyone.
+        assert_eq!(
+            json(MonitorStateEvent::ConsoleLink { connected: false }, &p).as_deref(),
+            Some(r#"{"type":"console_status","connected":false}"#)
+        );
 
         // Echo of an input this client can't see: dropped (audit A1).
         let narrow = perms("A", vec![1], vec![3, 4]);

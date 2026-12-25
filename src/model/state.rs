@@ -24,6 +24,13 @@ pub enum ConnectionHealth {
     Lost,
 }
 
+impl ConnectionHealth {
+    /// Whether the desk is answering.
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Connected | Self::Idle)
+    }
+}
+
 /// Live mirror of the full console state.
 pub struct ConsoleState {
     pub config: ConsoleConfig,

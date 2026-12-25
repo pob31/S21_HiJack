@@ -30,6 +30,8 @@ class LinkTracker(
     private var lastReplyMs: Long? = null
     private var knowsProfile = false
     private var unknownName = false
+    /** Whether the daemon reaches the desk, by its last ping reply. */
+    private var desk = true
     /** When the link was last up (a reply while the profile is known). */
     private var lastUpMs: Long? = null
     /** A monitor reply came from an address other than the daemon's. */
@@ -50,6 +52,12 @@ class LinkTracker(
             }
         }
         if (knowsProfile) lastUpMs = nowMs
+    }
+
+    /** What a ping reply says about the desk. */
+    @Synchronized
+    fun deskReported(reachable: Boolean) {
+        desk = reachable
     }
 
     /** A monitor reply arrived from another address than the daemon's: a
@@ -85,6 +93,7 @@ class LinkTracker(
             )
             nowMs - last >= timeoutMs -> LinkStatus(false, LinkProblem.LOST)
             unknownName -> LinkStatus(false, LinkProblem.UNKNOWN_NAME)
+            knowsProfile && !desk -> LinkStatus(false, LinkProblem.NO_DESK)
             // Reachable, but no word about this profile yet: still connecting.
             else -> LinkStatus(knowsProfile, null)
         }

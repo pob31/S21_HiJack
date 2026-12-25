@@ -34,6 +34,8 @@ enum class LinkProblem {
     UNKNOWN_NAME,
     /** The daemon was answering, and has stopped. */
     LOST,
+    /** The daemon answers but doesn't reach the desk, or is in offline mode. */
+    NO_DESK,
     /** Nothing from the daemon's address, but monitor replies came from
      *  another one ([MonitorUiState.replyFrom]): the daemon has several
      *  addresses and answers from a different one. */
@@ -45,7 +47,8 @@ enum class LinkProblem {
 /** Immutable snapshot the UI renders. Replaced wholesale on each change so
  *  Compose recomposes from a single StateFlow. */
 data class MonitorUiState(
-    /** The daemon is answering and knows this profile; controls are live. */
+    /** The daemon is answering, knows this profile and reaches the desk;
+     *  controls are live. */
     val connected: Boolean = false,
     val problem: LinkProblem? = null,
     /** Where stray monitor replies came from, for [LinkProblem.OTHER_ADDRESS]. */

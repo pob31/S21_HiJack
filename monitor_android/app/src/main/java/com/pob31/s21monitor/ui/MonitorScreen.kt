@@ -170,6 +170,8 @@ private fun LinkBanner(
                     "network, and that monitoring is running on the daemon."
             LinkProblem.LOST ->
                 "Lost contact with the daemon. Controls are locked until it's back."
+            LinkProblem.NO_DESK ->
+                "The desk can't be reached right now. Controls are locked until it's back."
             LinkProblem.OTHER_ADDRESS ->
                 "The daemon answers from ${replyFrom ?: "another address"}, not $daemon. " +
                     "Disconnect, then connect to ${replyFrom ?: "that address"} instead."
