@@ -3,6 +3,7 @@ name = "s21_hijack"
 version = "0.3.16"
 edition = "2024"
 rust-version = "1.89"
+default-run = "s21_hijack"
 description = "DiGiCo S21/S31 snapshot manager daemon"
 license = "MIT OR Apache-2.0"
 
@@ -112,6 +113,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    # Console output of the command-line modes (win_console).
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     # Network-interface picker (ui::net_interfaces): GetAdaptersAddresses.
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

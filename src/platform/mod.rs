@@ -41,8 +41,27 @@ pub struct MonitorMetrics {
 
 /// Enumerate all monitors with their physical metrics. Best-effort: returns an
 /// empty list on an unsupported platform or total failure, and silently skips
-/// any individual monitor whose physical size can't be determined.
+/// any individual monitor whose physical size can't be determined. A monitor
+/// whose reported size can't be real is listed with `ppi` 0 (unknown).
 pub fn enumerate() -> Vec<MonitorMetrics> {
+    let mut monitors = enumerate_raw();
+    for m in &mut monitors {
+        if !plausible_size(m) {
+            m.ppi = 0.0;
+        }
+    }
+    monitors
+}
+
+/// False for the sizes some EDIDs carry instead of the real one: the aspect
+/// ratio (16:9 or 16:10, as mm or cm), or anything giving an absurd density.
+/// 40–600 PPI spans a wall-mounted TV to a phone-class panel.
+fn plausible_size(m: &MonitorMetrics) -> bool {
+    const ASPECT_ONLY: [(f32, f32); 4] = [(160.0, 90.0), (160.0, 100.0), (16.0, 9.0), (16.0, 10.0)];
+    (40.0..=600.0).contains(&m.ppi) && !ASPECT_ONLY.contains(&(m.mm_w, m.mm_h))
+}
+
+fn enumerate_raw() -> Vec<MonitorMetrics> {
     #[cfg(target_os = "windows")]
     {
         windows::enumerate()
@@ -69,5 +88,32 @@ pub(crate) fn ppi_from(px_w: u32, mm_w: f32) -> f32 {
         0.0
     } else {
         px_w as f32 / (mm_w / 25.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit model-persistence-6: an EDID giving 160×90 mm at 1080p blew the
+    /// UI up about 3.5 times.
+    #[test]
+    fn made_up_sizes_are_not_taken_for_real() {
+        let plausible = |px_w, px_h, mm_w, mm_h| {
+            plausible_size(&MonitorMetrics {
+                px_w,
+                px_h,
+                mm_w,
+                mm_h,
+                ppi: ppi_from(px_w, mm_w),
+            })
+        };
+        assert!(!plausible(1920, 1080, 160.0, 90.0));
+        assert!(!plausible(1920, 1200, 160.0, 100.0));
+        assert!(!plausible(1920, 1080, 16.0, 9.0));
+        assert!(!plausible(1920, 1080, 50.0, 30.0));
+        assert!(plausible(1920, 1080, 531.0, 299.0), "24 inch");
+        assert!(plausible(800, 480, 154.0, 86.0), "Pi touchscreen");
+        assert!(plausible(3840, 2400, 288.0, 180.0), "13 inch 4K laptop");
     }
 }

@@ -7,7 +7,8 @@
 #   s21_hijack-v<version>-linux-<arch>.tar.gz.sha256   checksum
 #
 # The tarball bundles the (stripped) release binary, install-linux.sh /
-# uninstall-linux.sh, and the desktop / MIME / icon / udev assets — everything
+# uninstall-linux.sh, the help-bubble translations (locales/, which the app
+# finds beside its binary) and the desktop / MIME / icon / udev assets — everything
 # an operator needs to run or system-install the app with no Rust toolchain.
 # The version in the artifact name comes from Cargo.toml, so it matches the
 # `tag_name` the in-app update check compares against on GitHub.
@@ -48,7 +49,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         echo "error: cargo not found — install the Rust toolchain (https://rustup.rs)" >&2
         exit 1
     fi
-    cargo build --release
+    cargo build --release --locked
 fi
 
 if [ ! -f "$BIN" ]; then
@@ -97,6 +98,7 @@ install -Dm644 assets/icon.png                        "$STAGE/assets/icon.png"
 install -Dm644 assets/s21_hijack.desktop              "$STAGE/assets/s21_hijack.desktop"
 install -Dm644 assets/s21_hijack-mime.xml             "$STAGE/assets/s21_hijack-mime.xml"
 install -Dm644 assets/udev/40-elgato-streamdeck.rules "$STAGE/assets/udev/40-elgato-streamdeck.rules"
+install -Dm644 -t "$STAGE/locales"                    assets/locales/*.json
 install -Dm644 README.md                              "$STAGE/README.md"
 install -Dm644 LICENSE-MIT                            "$STAGE/LICENSE-MIT"
 install -Dm644 LICENSE-APACHE                         "$STAGE/LICENSE-APACHE"

@@ -14,9 +14,9 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - One-level undo — every recall stashes the prior live values so an accidental fire can be rolled back
 - Inter-message pacing — configurable microsecond delay between sends during large recalls to avoid flooding the console's ARM chip
 - **Auto-save on recall** — optional: when advancing to a new snapshot, dirty parameters within the previous snapshot's scope template are automatically written back into it. Mid-show tweaks ride along without manual re-capture
-- **Console memory link** — each app snapshot can optionally reference a console memory row. On recall, the daemon fires the console's native memory load via the iPad protocol, waits for the console echo flood to settle (~250 ms), then writes the app's captured parameters on top. State-aware dedup means re-recalling the same snapshot does not re-fire the console memory
+- **Console memory link** — each cue can name a console memory row. While the sync direction is App → Console, firing the cue first loads that memory on the desk over GP OSC (so in every operating mode, on an S21/S31), waits for the console's echo flood to settle (~250 ms), then writes the app's captured parameters on top. Firing the cue again loads the memory again; recalling a snapshot directly, without its cue, loads none
 - **Follow mode** — when the operator drives the console's own snapshot list, the daemon mirrors the change by recalling the first matching app snapshot in cue order. Self-fired echoes are suppressed so there is no feedback loop
-- **Renumbering helper** — bulk-shift every snapshot's console memory reference after inserting or deleting a row on the console (rows are positional; inserts shift everything below)
+- **Renumbering helper** — bulk-shift every cue's console memory row after inserting or deleting a row on the console (rows are positional; inserts shift everything below)
 
 ### Offline Mode
 - Top-bar toggle that suspends **all** OSC traffic in both directions: outbound sends are dropped before they hit the socket, inbound packets are dropped before parsing, the state mirror freezes, gangs and pan link stop propagating
@@ -99,7 +99,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### Help-Bubble Localization
 - Every interactive control has a hover help bubble (tooltip). The main UI stays **English**; only the help bubbles localize, with English as the always-present per-key fallback
-- Translations are plain JSON files (one per language) loaded at runtime from `assets/locales/` (shipped), a `locales/` folder beside the executable, or a per-machine `locales/` folder next to `preferences.json` — drop a file in to add or edit a language, **no rebuild**
+- Translations are plain JSON files (one per language) loaded at runtime from the shipped `locales/` folder (beside the executable, or `share/s21_hijack/locales/` after `install-linux.sh`), `assets/locales/` when run from the source tree, or a per-machine `locales/` folder next to `preferences.json` — drop a file in to add or edit a language, **no rebuild**
 - Bundled: **English** (reference) and **French** (proofread), plus machine-translated **German, Spanish, Italian, Portuguese, Chinese, Japanese, Korean** (awaiting native proofreading). Choose one in **Setup → Advanced… → Help bubbles** (also offered to performers in the browser monitor client)
 - `s21_hijack --dump-help-template` prints the full English key list to seed a new translation; see [docs/install.md](docs/install.md) for the workflow
 - Per-language **Noto Sans CJK** subsets (SC / JP / KR) are embedded so Chinese, Japanese and Korean each render with their region's glyph shapes; the app swaps the active subset when you change the help language. Each subset is tiny (~40–90 KB — only the glyphs that locale uses). Regenerate them with `python scripts/subset_cjk.py` (needs `fonttools`) if the zh/ja/ko text changes
@@ -129,7 +129,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### Prerequisites
 
-- **Rust toolchain** 1.88 or newer (the `rust-version` MSRV in [Cargo.toml](Cargo.toml); edition 2024). Install via [rustup](https://rustup.rs/):
+- **Rust toolchain** 1.89 or newer (the `rust-version` MSRV in [Cargo.toml](Cargo.toml); edition 2024). Install via [rustup](https://rustup.rs/):
   ```
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -159,7 +159,7 @@ This opens the native desktop UI with tabs for Setup, Snapshots, Macros, Live, G
 cargo run --release -- --headless --console-ip 192.168.1.1
 ```
 
-Runs without a GUI — useful for Raspberry Pi or server deployments. Give the show file as the last argument: its cues, snapshots, macros, palettes, gangs and pan links work as they do with the GUI, driven by the OSC triggers. The console's address and ports, and the operating mode, come from the command line. Nothing is written back to the show file.
+Runs without a GUI — useful for Raspberry Pi or server deployments. Press Ctrl+C in the terminal to stop it; on Windows, started without a terminal, it opens a console window of its own. Give the show file as the last argument: its cues, snapshots, macros, palettes, gangs and pan links work as they do with the GUI, driven by the OSC triggers. The console's address and ports, and the operating mode, come from the command line. Nothing is written back to the show file.
 
 Not available headless (the log warns at startup when the show uses one of the first five):
 
@@ -205,6 +205,8 @@ cargo run --release -- --console-ip 127.0.0.1 --console-port 8000
 | `--headless` | `false` | Run without the GUI |
 | `--session-report <file>` | — | Write a printable HTML report of a console session file and exit (`--out` sets the path) |
 | `--dump-session <file>` | — | Print a console session file as JSON and exit (`--raw` adds undecoded fields) |
+
+In the GUI, flags given with a show win over that show's settings (see [docs/install.md](docs/install.md#cli-usage)). The three allowlists hold for every show opened in that run and are not saved in it.
 
 ## OSC Trigger Commands
 
