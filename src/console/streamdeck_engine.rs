@@ -188,10 +188,12 @@ fn run_device_thread(
     ui_tx: mpsc::Sender<UiEvent>,
     state: Arc<RwLock<EngineState>>,
 ) {
-    // Tests that build the app run side by side, each with this thread. On
-    // macOS hidapi has one device manager for the whole process, tied to the
-    // thread that used it first, and several at once probably crashed the test
-    // run. Nor should tests take over a Stream Deck that is plugged in.
+    // On macOS this thread can only be started once per process. hidapi has
+    // one device manager, scheduled on the run loop of the thread that first
+    // used it; once that thread has ended, the next scan from another one
+    // crashes (SIGTRAP in CFRunLoopAddSource). The app builds one engine, but
+    // tests build many in turn. Nor should tests take over a Stream Deck that
+    // is plugged in.
     if cfg!(test) {
         return;
     }
