@@ -56,6 +56,8 @@ pub struct MacroEngine {
     /// doesn't flood the console any more than a snapshot recall does.
     /// 0 = no pacing.
     pace_us: Arc<AtomicU64>,
+    /// See [`Self::set_automation_override`].
+    automation: Option<crate::console::automation_registry::AutomationOverride>,
     /// Optional shared progress handle. When set, macro execution drives the
     /// thin progress line under the tab bar. `None` for engines built without
     /// a UI (tests, trigger dispatch).
@@ -89,7 +91,17 @@ impl MacroEngine {
             ui_tx,
             pace_us,
             recall_progress: None,
+            automation: None,
         }
+    }
+
+    /// Attach the running recall's registry, so that a macro step takes its
+    /// control over from a fade instead of being overwritten by it.
+    pub fn set_automation_override(
+        &mut self,
+        automation: crate::console::automation_registry::AutomationOverride,
+    ) {
+        self.automation = Some(automation);
     }
 
     /// Attach a dirty tracker so macros can optionally suppress it.
@@ -123,6 +135,9 @@ impl MacroEngine {
     /// iPad protocol as a fallback for iPad-only parameters (mirrors
     /// `GangEngine::send_to_console`). Returns true on a successful send.
     async fn send_parameter(&self, addr: &ParameterAddress, value: &ParameterValue) -> bool {
+        if let Some(automation) = &self.automation {
+            automation.release(addr);
+        }
         let sent = self.tx.send_parameter_logged("Macro", addr, value).await;
         // Optimistically reflect our own send into the mirror — the desk doesn't
         // echo OSC-set values back (mirrors the gang engine's mirror update).

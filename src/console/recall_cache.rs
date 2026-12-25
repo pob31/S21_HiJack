@@ -57,6 +57,8 @@ pub struct CachedResolution {
     /// (re-capture, scope replace, auto-update-on-recall), invalidating
     /// this entry even within one model generation.
     pub snapshot_modified_at: DateTime<Utc>,
+    /// The scope `scoped` was resolved with.
+    pub scope: ScopeTemplate,
     /// Model generation the inputs were read at.
     pub generation: u64,
     /// `resolve_recall_values(.., ignore_scope = true)` — every stored /
@@ -108,13 +110,21 @@ impl RecallCache {
     /// `None` — caller resolves synchronously — unless the entry was computed
     /// at the current model generation AND against this exact snapshot
     /// revision (`modified_at`).
-    pub fn get_valid(&self, snapshot: &Snapshot, scope_id: Uuid) -> Option<Arc<CachedResolution>> {
+    pub fn get_valid(
+        &self,
+        snapshot: &Snapshot,
+        scope: &ScopeTemplate,
+    ) -> Option<Arc<CachedResolution>> {
         let entries = self.entries.lock().unwrap();
-        let entry = entries.get(&(snapshot.id, scope_id))?;
+        let entry = entries.get(&(snapshot.id, scope.id))?;
         if entry.generation != self.generation() {
             return None;
         }
         if entry.snapshot_modified_at != snapshot.modified_at {
+            return None;
+        }
+        // Two cues can hold different saved versions of one template.
+        if entry.scope != *scope {
             return None;
         }
         Some(entry.clone())
@@ -160,6 +170,7 @@ fn resolve_for_cache(
     CachedResolution {
         snapshot_id: snapshot.id,
         scope_id: scope.id,
+        scope: scope.clone(),
         snapshot_modified_at: snapshot.modified_at,
         generation,
         all: own(resolve_recall_values(snapshot, scope, palettes, true)),
@@ -283,20 +294,38 @@ mod tests {
         Snapshot::new("snap".into(), scope, data, SnapshotKind::ApplyOnSave)
     }
 
+    /// Two cues can override one snapshot's scope with different saved
+    /// versions of one template, which keep its id.
+    #[test]
+    fn another_version_of_the_scope_misses() {
+        let cache = RecallCache::new();
+        let snap = Snapshot::new(
+            "S".into(),
+            ScopeTemplate::new("T".into(), vec![]),
+            crate::model::snapshot::SnapshotData::new(),
+            crate::model::snapshot::SnapshotKind::ApplyOnSave,
+        );
+        let mut edited = snap.scope.clone();
+        edited.name = "T, edited".into();
+        let entry = resolve_for_cache(&snap, &edited, &HashMap::new(), cache.generation());
+        assert!(cache.replace_all(cache.generation(), vec![entry]));
+        assert!(cache.get_valid(&snap, &edited).is_some());
+        assert!(cache.get_valid(&snap, &snap.scope).is_none());
+    }
+
     #[test]
     fn hit_requires_matching_generation() {
         let cache = RecallCache::new();
         let snap = make_snapshot();
-        let scope_id = snap.scope.id;
 
         let generation = cache.generation();
         let entry = resolve_for_cache(&snap, &snap.scope, &HashMap::new(), generation);
         assert!(cache.replace_all(generation, vec![entry]));
-        assert!(cache.get_valid(&snap, scope_id).is_some());
+        assert!(cache.get_valid(&snap, &snap.scope).is_some());
 
         cache.bump();
         assert!(
-            cache.get_valid(&snap, scope_id).is_none(),
+            cache.get_valid(&snap, &snap.scope).is_none(),
             "a model-generation bump must invalidate every entry"
         );
     }
@@ -305,7 +334,6 @@ mod tests {
     fn hit_requires_matching_modified_at() {
         let cache = RecallCache::new();
         let mut snap = make_snapshot();
-        let scope_id = snap.scope.id;
 
         let generation = cache.generation();
         let entry = resolve_for_cache(&snap, &snap.scope, &HashMap::new(), generation);
@@ -313,7 +341,7 @@ mod tests {
 
         snap.modified_at = Utc::now() + chrono::Duration::seconds(1);
         assert!(
-            cache.get_valid(&snap, scope_id).is_none(),
+            cache.get_valid(&snap, &snap.scope).is_none(),
             "a snapshot edit (modified_at) must invalidate its entry"
         );
     }
@@ -327,7 +355,7 @@ mod tests {
         let entry = resolve_for_cache(&snap, &snap.scope, &HashMap::new(), generation);
         cache.bump(); // inputs changed mid-compute
         assert!(!cache.replace_all(generation, vec![entry]));
-        assert!(cache.get_valid(&snap, snap.scope.id).is_none());
+        assert!(cache.get_valid(&snap, &snap.scope).is_none());
     }
 
     #[test]

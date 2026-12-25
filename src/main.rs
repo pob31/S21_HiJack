@@ -552,6 +552,7 @@ async fn run_headless(args: Args) {
     snapshot_engine.set_recall_progress(recall_progress.clone());
     snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
     snapshot_engine.set_automation_override(automation_override.clone());
+    snapshot_engine.set_connection_token(cancel_token.clone());
     snapshot_engine.set_sent_log(sent_log.clone());
     snapshot_engine.set_profile(profile.clone());
     // The recall behaviour the show was saved with, as the UI applies it.
@@ -625,6 +626,7 @@ async fn run_headless(args: Args) {
     macro_engine.set_dirty_tracker(dirty_tracker.clone());
     macro_engine.set_recall_progress(recall_progress.clone());
     macro_engine.set_sent_log(sent_log.clone());
+    macro_engine.set_automation_override(automation_override.clone());
     macro_engine.set_profile(profile.clone());
     // Wrapped in `Arc` after the iPad sender is wired in below (see the
     // `ipad_sender_for_monitor` block), so iPad-only macro steps can fall

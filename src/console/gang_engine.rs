@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::console::console_tx::ConsoleTx;
-use crate::console::mirror_sync::MirrorSync;
+use crate::console::mirror_sync::Held;
 use crate::model::parameter::{
     FADER_GANG_FLOOR_DB, FADER_INF_DB, ParameterAddress, ParameterPath, ParameterSection,
     ParameterValue,
@@ -107,14 +107,14 @@ impl GangEngine {
     ///
     /// `old_value` is `None` when it isn't known for sure. A Relative gang
     /// then has no distance to apply, and it leaves out any sibling whose own
-    /// level `sync` doesn't vouch for.
+    /// level `held.sync` doesn't vouch for.
     pub async fn process_gang_update_with(
         &mut self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
         old_value: Option<&ParameterValue>,
         manager: &GangManager,
-        sync: &MirrorSync,
+        held: Held<'_>,
     ) {
         // 1. Check if this is an echo-back from our own send
         if self.is_suppressed(addr, new_value) {
@@ -127,7 +127,7 @@ impl GangEngine {
         // separately and return so it never double-propagates through the
         // section loop below (Pan's section() is still FaderMutePan).
         if addr.parameter == ParameterPath::Pan {
-            self.process_pan_gang_update(addr, new_value, old_value, manager, sync)
+            self.process_pan_gang_update(addr, new_value, old_value, manager, held)
                 .await;
             return;
         }
@@ -208,7 +208,7 @@ impl GangEngine {
 
                 // Compute target value
                 let target_value = if let Some(d) = delta {
-                    if !sync.is_trusted(&target_addr) {
+                    if !held.sync.is_trusted(&target_addr) {
                         debug!(%target_addr, "Gang: level not known for sure — holding");
                         continue;
                     }
@@ -235,7 +235,7 @@ impl GangEngine {
                     new_value.clone()
                 };
 
-                self.dispatch_target(target_addr, target_value).await;
+                self.dispatch_target(target_addr, target_value, held).await;
             }
         }
     }
@@ -248,8 +248,12 @@ impl GangEngine {
         old_value: Option<&ParameterValue>,
         manager: &GangManager,
     ) {
-        let sync = MirrorSync::default();
-        self.process_gang_update_with(addr, new_value, old_value, manager, &sync)
+        let sync = crate::console::mirror_sync::MirrorSync::default();
+        let held = Held {
+            sync: &sync,
+            automation: None,
+        };
+        self.process_gang_update_with(addr, new_value, old_value, manager, held)
             .await;
     }
 
@@ -261,7 +265,7 @@ impl GangEngine {
         new_value: &ParameterValue,
         old_value: Option<&ParameterValue>,
         manager: &GangManager,
-        sync: &MirrorSync,
+        held: Held<'_>,
     ) {
         for gang in manager.find_gangs_for_channel_pan(&addr.channel) {
             if gang.paused {
@@ -289,7 +293,7 @@ impl GangEngine {
                             parameter: ParameterPath::Pan,
                         };
                         let target_value = if let Some(d) = delta {
-                            if !sync.is_trusted(&target_addr) {
+                            if !held.sync.is_trusted(&target_addr) {
                                 debug!(%target_addr, "Gang: level not known for sure — holding");
                                 continue;
                             }
@@ -309,7 +313,7 @@ impl GangEngine {
                         } else {
                             new_value.clone()
                         };
-                        self.dispatch_target(target_addr, target_value).await;
+                        self.dispatch_target(target_addr, target_value, held).await;
                     }
                 }
                 GangPanMode::Reversed => {
@@ -334,7 +338,8 @@ impl GangEngine {
                             channel: target_channel.clone(),
                             parameter: ParameterPath::Pan,
                         };
-                        self.dispatch_target(target_addr, mirrored.clone()).await;
+                        self.dispatch_target(target_addr, mirrored.clone(), held)
+                            .await;
                     }
                 }
             }
@@ -378,7 +383,13 @@ impl GangEngine {
         clamp_gang_send(&target.parameter, vnew)
     }
 
-    async fn dispatch_target(&mut self, target_addr: ParameterAddress, value: ParameterValue) {
+    async fn dispatch_target(
+        &mut self,
+        target_addr: ParameterAddress,
+        value: ParameterValue,
+        held: Held<'_>,
+    ) {
+        held.release(&target_addr);
         let target_value = target_addr.parameter.clamp_value(value);
         if self.send_to_console(&target_addr, &target_value).await {
             self.suppression_set

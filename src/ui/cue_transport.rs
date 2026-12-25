@@ -38,6 +38,7 @@ pub fn fire_go(
             let snapshot = cue
                 .snapshot_id
                 .and_then(|id| mgr.get_snapshot(&id).cloned());
+            let claim = engine.claim_cue(&cue, snapshot.as_ref());
             drop(mgr);
             // Clone the palettes and DROP the palette-manager read guard BEFORE
             // awaiting the recall. Holding it across the recall (which takes
@@ -46,7 +47,7 @@ pub fn fire_go(
             // palette_tracker.rs.
             let palettes = pmgr_arc.read().await.palettes.clone();
             let result = engine
-                .recall_cue(&cue, snapshot.as_ref(), &palettes, false)
+                .recall_cue_claimed(claim, &cue, snapshot.as_ref(), &palettes, false)
                 .await;
             let _ = tx.send(UiEvent::CueRecalled {
                 cue_number: cue.cue_number,
@@ -128,6 +129,7 @@ pub fn fire_cue_by_id(
             let snapshot = cue
                 .snapshot_id
                 .and_then(|id| mgr.get_snapshot(&id).cloned());
+            let claim = engine.claim_cue(&cue, snapshot.as_ref());
             drop(mgr);
             // Clone the palettes and DROP the palette-manager read guard BEFORE
             // awaiting the recall. Holding it across the recall (which takes
@@ -136,7 +138,7 @@ pub fn fire_cue_by_id(
             // palette_tracker.rs.
             let palettes = pmgr_arc.read().await.palettes.clone();
             let result = engine
-                .recall_cue(&cue, snapshot.as_ref(), &palettes, false)
+                .recall_cue_claimed(claim, &cue, snapshot.as_ref(), &palettes, false)
                 .await;
             let _ = tx.send(UiEvent::CueRecalled {
                 cue_number: cue.cue_number,
@@ -169,6 +171,7 @@ pub fn fire_prev(
             let snapshot = cue
                 .snapshot_id
                 .and_then(|id| mgr.get_snapshot(&id).cloned());
+            let claim = engine.claim_cue(&cue, snapshot.as_ref());
             drop(mgr);
             // Clone the palettes and DROP the palette-manager read guard BEFORE
             // awaiting the recall. Holding it across the recall (which takes
@@ -177,7 +180,7 @@ pub fn fire_prev(
             // palette_tracker.rs.
             let palettes = pmgr_arc.read().await.palettes.clone();
             let result = engine
-                .recall_cue(&cue, snapshot.as_ref(), &palettes, false)
+                .recall_cue_claimed(claim, &cue, snapshot.as_ref(), &palettes, false)
                 .await;
             let _ = tx.send(UiEvent::CueRecalled {
                 cue_number: cue.cue_number,

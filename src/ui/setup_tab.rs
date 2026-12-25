@@ -2652,6 +2652,8 @@ pub(crate) fn start_connection(
         // Share the live-override registry so an operator move on the desk
         // cancels the matching parameter's pre-wait/fade.
         snapshot_engine.set_automation_override(automation_override.clone());
+        // Disconnect ends a running fade.
+        snapshot_engine.set_connection_token(token.clone());
         snapshot_engine.set_sent_log(sent_log.clone());
         snapshot_engine.set_profile(profile.clone());
         // Look-ahead recall cache (created above, next to the absorb loop).
@@ -2779,6 +2781,7 @@ pub(crate) fn start_connection(
         // engines below.
         macro_eng.set_ipad_sender(app_ipad_sender.clone());
         macro_eng.set_sent_log(sent_log.clone());
+        macro_eng.set_automation_override(automation_override.clone());
         macro_eng.set_profile(profile.clone());
         let macro_eng = Arc::new(macro_eng);
 
@@ -2884,8 +2887,9 @@ pub(crate) fn start_connection(
                     // row-only cue with no overlay — so the top-bar label and the
                     // cue-list highlight track the desk. (Read guard above is
                     // already dropped, so this write can't deadlock.)
+                    let mut mgr = follow_cue_mgr.write().await;
                     if let Some(id) = hit.matched_cue_id {
-                        follow_cue_mgr.write().await.set_current_cue_id(id);
+                        mgr.set_current_cue_id(id);
                     }
 
                     let Some(mut cue) = hit.cue else {
@@ -2896,6 +2900,10 @@ pub(crate) fn start_connection(
                     // the row. The cue's external triggers DO fire — a GO on
                     // the desk is a GO, and QLab / MIDI gear must follow it.
                     cue.console_snapshot = None;
+                    // Take the cue's place in the order of GOs with the pointer.
+                    let claim = follow_engine.claim_followed_cue();
+                    drop(mgr);
+                    let engine = follow_engine.clone();
                     let Some(snapshot) = hit.snapshot else {
                         // Row-only cue: nothing to recall, the pointer moved
                         // above; its triggers still go out.
@@ -2910,8 +2918,12 @@ pub(crate) fn start_connection(
                                 triggers = cue.triggers.len(),
                                 "Follow: row-only cue, firing its external triggers"
                             );
-                            follow_dispatcher.fire_for(&cue.triggers, None).await;
                         }
+                        let dispatcher = follow_dispatcher.clone();
+                        tokio::spawn(async move {
+                            engine.desk_took_over(claim).await;
+                            dispatcher.fire_for(&cue.triggers, None).await;
+                        });
                         continue;
                     };
                     info!(row, name = %snapshot.name, "Follow: recalling app snapshot");
@@ -2919,18 +2931,30 @@ pub(crate) fn start_connection(
                     // await (avoids the palette<->state ABBA deadlock; see
                     // palette_tracker.rs).
                     let palettes = follow_palette_mgr.read().await.palettes.clone();
+                    // On a task of its own: a timed cue ends with its last
+                    // fade, and until then the next GO on the desk would go
+                    // unnoticed (audit 2026-12-25, recall-1).
+                    //
                     // Recall through the CUE path so per-category pre-wait /
                     // fade timing (and the cue's scope override) apply — the
                     // plain `recall` is instant, so a desk GO used to jump
                     // every timed fader. It fires the cue's triggers as well.
-                    let result = follow_engine
-                        .recall_cue(&cue, Some(&snapshot), &palettes, false)
-                        .await;
-                    info!(
-                        sent = result.parameters_sent,
-                        skipped = result.parameters_skipped,
-                        "Follow recall complete"
-                    );
+                    tokio::spawn(async move {
+                        let result = engine
+                            .recall_cue_claimed(
+                                Some(claim),
+                                &cue,
+                                Some(&snapshot),
+                                &palettes,
+                                false,
+                            )
+                            .await;
+                        info!(
+                            sent = result.parameters_sent,
+                            skipped = result.parameters_skipped,
+                            "Follow recall complete"
+                        );
+                    });
                 }
             });
         }
@@ -3430,6 +3454,8 @@ pub(crate) fn start_pad_connection(
         snapshot_engine.set_parameter_safe(safe_handle.clone());
         snapshot_engine.set_console_load_suppression(console_load_suppression.clone());
         snapshot_engine.set_automation_override(automation_override.clone());
+        // Disconnect ends a running fade.
+        snapshot_engine.set_connection_token(token.clone());
         // Cue triggers (QLab / LiveProfessor / MIDI) are dialect-independent.
         snapshot_engine.set_trigger_dispatcher(trigger_dispatcher.clone());
         let engine = Arc::new(snapshot_engine);
@@ -3443,6 +3469,7 @@ pub(crate) fn start_pad_connection(
         );
         macro_eng.set_dirty_tracker(dirty.clone());
         macro_eng.set_recall_progress(progress.outbound.clone());
+        macro_eng.set_automation_override(automation_override.clone());
         let macro_eng = Arc::new(macro_eng);
 
         // Checked again under the slot's lock: see start_connection (audit M2).
@@ -4589,5 +4616,402 @@ mod tests {
         let mut p = "/tmp/notes.txt".to_string();
         ensure_show_file_extension(&mut p);
         assert_eq!(p, "/tmp/notes.txt.s21show");
+    }
+
+    // ── Following the desk ──────────────────────────────────────────
+
+    use crate::model::channel::ChannelId;
+    use crate::model::palette::ChannelPalette;
+    use crate::model::parameter::{
+        PaletteKind, ParameterAddress, ParameterPath, ParameterSection, ParameterValue,
+        TimingCategory,
+    };
+    use crate::model::snapshot::{
+        CategoryTiming, ChannelScope, Cue, ScopeTemplate, Snapshot, SnapshotData, SnapshotKind,
+    };
+    use rosc::{OscMessage, OscPacket, OscType};
+    use std::time::{Duration, Instant};
+
+    /// A loopback stand-in for the desk, with the app connected to it through
+    /// the real `start_connection` in Console→App follow.
+    struct FakeDesk {
+        socket: Arc<tokio::net::UdpSocket>,
+        app: SocketAddr,
+        received: Arc<std::sync::Mutex<Vec<(Instant, String, Vec<OscType>)>>>,
+        palettes: Arc<RwLock<PaletteManager>>,
+        cues: Arc<RwLock<CueManager>>,
+        token: Option<CancellationToken>,
+        pending: Arc<std::sync::Mutex<Option<crate::ui::PendingEngines>>>,
+    }
+
+    impl Drop for FakeDesk {
+        fn drop(&mut self) {
+            if let Some(t) = self.token.take() {
+                t.cancel();
+            }
+        }
+    }
+
+    impl FakeDesk {
+        async fn connect(cue_mgr: CueManager, palette_mgr: PaletteManager) -> Self {
+            let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let app = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            {
+                let (socket, received) = (socket.clone(), received.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 65536];
+                    while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+                        if let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n])
+                        {
+                            received
+                                .lock()
+                                .unwrap()
+                                .push((Instant::now(), m.addr, m.args));
+                        }
+                    }
+                });
+            }
+            let mut setup = SetupTabState::new(
+                "127.0.0.1",
+                socket.local_addr().unwrap().port(),
+                app.port(),
+                0,
+                OperatingMode::Mode1,
+                None,
+                0,
+                0,
+                0,
+                &AppPreferences::default(),
+            );
+            setup.web_port = String::new();
+            let state = Arc::new(RwLock::new(ConsoleState::new(
+                crate::model::config::ConsoleConfig::default(),
+            )));
+            let cues = Arc::new(RwLock::new(cue_mgr));
+            let palettes = Arc::new(RwLock::new(palette_mgr));
+            let pending = Arc::new(std::sync::Mutex::new(None));
+            let dispatcher = crate::console::trigger_dispatcher::TriggerDispatcher::new(
+                crate::console::midi_engine::MidiEngine::new(),
+                cues.clone(),
+                None,
+            );
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut token = None;
+            start_connection(
+                &mut setup,
+                &state,
+                &cues,
+                &Arc::new(RwLock::new(MacroManager::new())),
+                &Arc::new(RwLock::new(MonitorManager::new())),
+                &palettes,
+                &Arc::new(RwLock::new(GangManager::new())),
+                &Arc::new(RwLock::new(PanLinkBindings::default())),
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                &SharedSyncDirection::new(SnapshotSyncDirection::ConsoleToApp),
+                &SharedParameterSafe::default(),
+                &Arc::new(RwLock::new(DirtyTracker::new())),
+                &Arc::new(RwLock::new(None)),
+                &pending,
+                &dispatcher,
+                &Arc::new(AtomicBool::new(false)),
+                &mut token,
+                &OscLog::new(),
+                &Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                &ProgressBars::default(),
+                &tokio::runtime::Handle::current(),
+                &tx,
+                &Arc::new(std::sync::OnceLock::new()),
+            );
+            assert!(token.is_some(), "{:?}", setup.show_file_path);
+            let desk = Self {
+                socket,
+                app,
+                received,
+                palettes,
+                cues,
+                token,
+                pending,
+            };
+            desk.wait_for(Duration::from_secs(5), |p, _| {
+                p == "/console/channel/counts"
+            })
+            .await
+            .expect("the app connected");
+            let counts = [48, 16, 8, 10, 8, 1].map(OscType::Int).to_vec();
+            desk.send("/console/channel/counts", counts).await;
+            desk.wait_for(Duration::from_secs(5), |p, _| p == "/console/resend")
+                .await
+                .expect("the app asked for the dump");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            desk
+        }
+
+        async fn send(&self, path: &str, args: Vec<OscType>) {
+            let packet = OscPacket::Message(OscMessage {
+                addr: path.into(),
+                args,
+            });
+            self.socket
+                .send_to(&rosc::encoder::encode(&packet).unwrap(), self.app)
+                .await
+                .unwrap();
+        }
+
+        async fn send_param(&self, addr: &ParameterAddress, db: f32) {
+            let (path, args) =
+                crate::osc::encode::encode_parameter(addr, &ParameterValue::Float(db)).unwrap();
+            self.send(&path, args).await;
+        }
+
+        /// NEXT on the desk: it reports the memory it has loaded.
+        async fn go(&self, row: i32) -> Instant {
+            self.received.lock().unwrap().clear();
+            self.send("/digico/snapshots/fire", vec![OscType::Int(row)])
+                .await;
+            Instant::now()
+        }
+
+        async fn wait_for(
+            &self,
+            limit: Duration,
+            want: impl Fn(&str, &[OscType]) -> bool,
+        ) -> Option<Instant> {
+            let end = Instant::now() + limit;
+            loop {
+                let hit = self
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, p, a)| want(p, a))
+                    .map(|(t, _, _)| *t);
+                if hit.is_some() || Instant::now() > end {
+                    return hit;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// How long after `from` the desk got `addr` = `db`.
+        async fn landed(
+            &self,
+            from: Instant,
+            limit: Duration,
+            addr: &ParameterAddress,
+            db: f32,
+        ) -> Option<Duration> {
+            let (path, _) =
+                crate::osc::encode::encode_parameter(addr, &ParameterValue::Float(db)).unwrap();
+            self.wait_for(limit, |p, a| {
+                p == path && matches!(a, [OscType::Float(v)] if (v - db).abs() < 0.01)
+            })
+            .await
+            .map(|t| t.duration_since(from))
+        }
+    }
+
+    fn input(ch: u16, parameter: ParameterPath) -> ParameterAddress {
+        ParameterAddress {
+            channel: ChannelId::Input(ch),
+            parameter,
+        }
+    }
+
+    /// Snapshot setting one fader, faded over `fade` seconds if non-zero.
+    fn one_fader(name: &str, ch: u16, db: f32, fade: f32) -> Snapshot {
+        let mut scope = ChannelScope::from_sections(
+            ChannelId::Input(ch),
+            std::collections::HashSet::from([ParameterSection::FaderMutePan]),
+        );
+        if fade > 0.0 {
+            scope.category_timings.insert(
+                TimingCategory::Fader,
+                CategoryTiming {
+                    pre_wait_secs: 0.0,
+                    fade_time_secs: fade,
+                },
+            );
+        }
+        Snapshot::new(
+            name.into(),
+            ScopeTemplate::new(name.into(), vec![scope]),
+            SnapshotData {
+                values: std::collections::HashMap::from([(
+                    input(ch, ParameterPath::Fader),
+                    ParameterValue::Float(db),
+                )]),
+            },
+            SnapshotKind::ApplyOnSave,
+        )
+    }
+
+    /// Cue list where cue `n` sits on desk memory `n` and recalls snapshot `n`.
+    fn cues_on_rows(snaps: Vec<Snapshot>) -> CueManager {
+        let mut mgr = CueManager::new(CueList::default());
+        for (i, snap) in snaps.into_iter().enumerate() {
+            let mut cue = Cue::new(i as f32 + 1.0, snap.name.clone()).with_snapshot_id(snap.id);
+            cue.console_snapshot = Some(i as i32 + 1);
+            mgr.add_snapshot(snap);
+            mgr.add_cue(cue);
+        }
+        mgr
+    }
+
+    /// Desk NEXT for cue 1, NEXT again 700 ms later for cue 2. Returns how
+    /// long after the second press cue 2's fader and trigger went out, how many
+    /// cue 1 fade steps followed it, and the current cue 300 ms after it.
+    async fn follow_two_rows(fade: f32) -> (Duration, Duration, usize, Option<f32>) {
+        use crate::model::cue_trigger::{CueTrigger, TriggerAction};
+        let qlab = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut mgr = cues_on_rows(vec![
+            one_fader("One", 1, -30.0, fade),
+            one_fader("Two", 2, -7.0, 0.0),
+        ]);
+        mgr.cue_list.cues[1]
+            .triggers
+            .push(CueTrigger::new(TriggerAction::Osc {
+                target_id: None,
+                host: Some("127.0.0.1".into()),
+                port: Some(qlab.local_addr().unwrap().port()),
+                path: "/go".into(),
+                args: vec![],
+            }));
+        let desk = FakeDesk::connect(mgr, PaletteManager::new()).await;
+        for ch in [1, 2] {
+            desk.send_param(&input(ch, ParameterPath::Fader), 0.0).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        desk.go(1).await;
+        desk.wait_for(Duration::from_secs(1), |p, _| p == "/channel/1/fader")
+            .await
+            .expect("control: cue 1 is recalled");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let pressed = desk.go(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let current = desk.cues.read().await.current_cue().map(|c| c.cue_number);
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(10), qlab.recv(&mut buf))
+            .await
+            .expect("cue 2's trigger goes out")
+            .unwrap();
+        let trigger = pressed.elapsed();
+        let fader = desk
+            .landed(
+                pressed,
+                Duration::from_secs(10),
+                &input(2, ParameterPath::Fader),
+                -7.0,
+            )
+            .await
+            .expect("cue 2 is recalled in the end");
+        let stale = desk
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, p, _)| {
+                p == "/channel/1/fader" && t.duration_since(pressed) > Duration::from_millis(200)
+            })
+            .count();
+        (fader, trigger, stale, current)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn desk_go_during_a_fade_is_followed_at_once() {
+        let control = follow_two_rows(0.0).await;
+        println!("control, cue 1 instant: {control:?}");
+        assert!(
+            control.0 < Duration::from_millis(300),
+            "control {control:?}"
+        );
+        assert_eq!(control.3, Some(2.0));
+
+        let faded = follow_two_rows(4.0).await;
+        assert!(
+            faded.0 < Duration::from_secs(1) && faded.1 < Duration::from_secs(1),
+            "desk GO 0.7 s into a 4 s fade: (cue 2 fader delay, trigger delay, late cue 1 \
+             fade steps, current cue 0.3 s after GO) = {faded:?}; with an instant cue 1: {control:?}"
+        );
+    }
+
+    /// Follows desk memories 1 and 2, whose snapshots link one EQ palette, and
+    /// says how long after memory 2 the palette was sent again, if it was.
+    /// `forget` drops the engine's last-sent record in between.
+    async fn follow_shared_palette(forget: bool) -> Option<Duration> {
+        let eq = input(5, ParameterPath::EqBandGain(1));
+        let mut palette_mgr = PaletteManager::new();
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            ChannelId::Input(5),
+            &[PaletteKind::Eq],
+            std::collections::HashMap::from([(
+                ParameterPath::EqBandGain(1),
+                ParameterValue::Float(3.0),
+            )]),
+        );
+        let (pid, rev) = (palette.id, palette.content_rev());
+        palette_mgr.add_palette(palette);
+        let mut a = one_fader("A", 1, -5.0, 0.0);
+        let mut b = one_fader("B", 2, -7.0, 0.0);
+        for snap in [&mut a, &mut b] {
+            snap.palette_refs
+                .insert((ChannelId::Input(5), PaletteKind::Eq), pid);
+        }
+        let desk = FakeDesk::connect(cues_on_rows(vec![a, b]), palette_mgr).await;
+        let limit = Duration::from_secs(2);
+
+        // Memory 1 loads with an old EQ; following it sends A and the palette.
+        let t = desk.go(1).await;
+        desk.send_param(&eq, -9.0).await;
+        assert!(
+            desk.landed(t, limit, &eq, 3.0).await.is_some(),
+            "control: the first recall sends the palette"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if forget {
+            let slot = desk.pending.lock().unwrap();
+            slot.as_ref()
+                .unwrap()
+                .snapshot_engine
+                .clear_last_sent_palettes();
+        }
+
+        // Memory 2 loads, again with an old EQ of its own.
+        let t = desk.go(2).await;
+        desk.send_param(&eq, -6.0).await;
+        assert!(
+            desk.landed(t, limit, &input(2, ParameterPath::Fader), -7.0)
+                .await
+                .is_some(),
+            "control: B was recalled"
+        );
+        assert_eq!(
+            desk.palettes.read().await.palettes[&pid].content_rev(),
+            rev,
+            "control: the palette itself is unchanged"
+        );
+        desk.landed(t, limit, &eq, 3.0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_resends_a_palette_the_desk_overwrote() {
+        let control = follow_shared_palette(true).await;
+        assert!(
+            control.is_some(),
+            "control: sent once the last-sent record is cleared"
+        );
+        let real = follow_shared_palette(false).await;
+        assert!(
+            real.is_some(),
+            "memory 2 put EQ gain -6 on the desk and B links the +3 palette, but the app \
+             did not send it within 2 s ({real:?}); with the record cleared: {control:?}"
+        );
     }
 }

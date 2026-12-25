@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::console::automation_registry::AutomationRegistry;
 use crate::model::parameter::ParameterAddress;
 
 /// Shared by the links and the inbound chain of one connection.
@@ -164,6 +165,26 @@ impl MirrorSync {
         }
         let v = self.values();
         !v.awaited.contains_key(address) && !v.doubtful.contains(address)
+    }
+}
+
+/// What a gang or pan link has to heed about the controls it is about to set.
+#[derive(Clone, Copy)]
+pub struct Held<'a> {
+    /// Whether their mirrored values can be built on.
+    pub sync: &'a MirrorSync,
+    /// Fades that may be moving them. The operator's move takes a control
+    /// over from its fade, and the controls that follow it with it: a fade
+    /// left running put them back within 50 ms.
+    pub automation: Option<&'a AutomationRegistry>,
+}
+
+impl Held<'_> {
+    /// `address` is about to be set on the operator's behalf.
+    pub fn release(&self, address: &ParameterAddress) {
+        if let Some(automation) = self.automation {
+            automation.release(address);
+        }
     }
 }
 

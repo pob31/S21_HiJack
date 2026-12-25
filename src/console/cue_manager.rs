@@ -21,6 +21,10 @@ pub struct CueManager {
     /// code ([`TriggerTemplate::builtins`]) and are not stored here.
     pub trigger_templates: HashMap<Uuid, TriggerTemplate>,
     current_cue_index: Option<usize>,
+    /// Number of the current cue, if it was deleted. No cue is current then,
+    /// and the playhead stands where that number would be: GO fires the first
+    /// cue from there on, Prev the last one before.
+    deleted_at: Option<f32>,
     /// UUID of the most recently successfully recalled snapshot. Used by
     /// the auto-update-on-recall feature to know which snapshot to merge
     /// the dirty parameters into when the next recall fires.
@@ -45,6 +49,7 @@ impl CueManager {
             osc_targets: HashMap::new(),
             trigger_templates: HashMap::new(),
             current_cue_index: None,
+            deleted_at: None,
             last_recalled_snapshot_id: None,
             recall_seq: 0,
             model_gen: None,
@@ -63,6 +68,7 @@ impl CueManager {
     pub fn replace_cue_list(&mut self, cue_list: CueList) {
         self.cue_list = cue_list;
         self.current_cue_index = None;
+        self.deleted_at = None;
         self.last_recalled_snapshot_id = None;
         self.bump_model_gen();
     }
@@ -108,6 +114,13 @@ impl CueManager {
         self.recall_seq = self.recall_seq.wrapping_add(1);
     }
 
+    /// Put the last-recalled snapshot back to `id`, after an undo or a console
+    /// memory with no snapshot of its own (`None`). Not a recall, so
+    /// [`Self::recall_seq`] stays.
+    pub fn restore_last_recalled(&mut self, id: Option<Uuid>) {
+        self.last_recalled_snapshot_id = id;
+    }
+
     /// Count of successful recalls so far (see [`Self::set_last_recalled`]).
     /// The Snapshots tab's "Select recalled" watches it to select each newly
     /// recalled snapshot, including a repeat recall of the same one.
@@ -127,18 +140,13 @@ impl CueManager {
             return None;
         }
 
-        let next = match self.current_cue_index {
-            None => 0,
-            Some(i) => {
-                if i + 1 >= self.cue_list.cues.len() {
-                    warn!("Already at last cue");
-                    return None;
-                }
-                i + 1
-            }
-        };
+        let next = self.next_index();
+        if next >= self.cue_list.cues.len() {
+            warn!("Already at last cue");
+            return None;
+        }
 
-        self.current_cue_index = Some(next);
+        self.set_playhead(next);
         let cue = &self.cue_list.cues[next];
         info!(
             cue_number = cue.cue_number,
@@ -156,21 +164,24 @@ impl CueManager {
             return None;
         }
 
-        let prev = match self.current_cue_index {
-            None => {
-                warn!("No current cue to go back from");
-                return None;
-            }
-            Some(0) => {
-                warn!("Already at first cue");
-                return None;
-            }
-            // `min` keeps a playhead left past the end of the list on the
-            // last cue instead of indexing out of bounds.
-            Some(i) => i.min(self.cue_list.cues.len()) - 1,
+        let position = match self.deleted_at {
+            Some(_) => self.next_index(),
+            None => match self.current_cue_index {
+                // `min` keeps a playhead left past the end of the list on the
+                // last cue instead of indexing out of bounds.
+                Some(i) => i.min(self.cue_list.cues.len()),
+                None => {
+                    warn!("No current cue to go back from");
+                    return None;
+                }
+            },
+        };
+        let Some(prev) = position.checked_sub(1) else {
+            warn!("Already at first cue");
+            return None;
         };
 
-        self.current_cue_index = Some(prev);
+        self.set_playhead(prev);
         let cue = &self.cue_list.cues[prev];
         info!(
             cue_number = cue.cue_number,
@@ -191,7 +202,7 @@ impl CueManager {
 
         match idx {
             Some(i) => {
-                self.current_cue_index = Some(i);
+                self.set_playhead(i);
                 let cue = &self.cue_list.cues[i];
                 info!(cue_number = cue.cue_number, cue_name = %cue.name, "Fired cue by number");
                 Some(cue)
@@ -208,7 +219,7 @@ impl CueManager {
     /// per-cue Fire buttons, where firing by id is unambiguous.
     pub fn fire_cue_id(&mut self, id: Uuid) -> Option<&Cue> {
         let idx = self.cue_list.cues.iter().position(|c| c.id == id)?;
-        self.current_cue_index = Some(idx);
+        self.set_playhead(idx);
         let cue = &self.cue_list.cues[idx];
         info!(cue_number = cue.cue_number, cue_name = %cue.name, "Fired cue by id");
         Some(cue)
@@ -219,7 +230,7 @@ impl CueManager {
     /// GO fires the following cue. Returns the cue number set, if found.
     pub fn set_current_cue_id(&mut self, id: Uuid) -> Option<f32> {
         let idx = self.cue_list.cues.iter().position(|c| c.id == id)?;
-        self.current_cue_index = Some(idx);
+        self.set_playhead(idx);
         let cue = &self.cue_list.cues[idx];
         info!(cue_number = cue.cue_number, cue_name = %cue.name, "Set current cue (no recall)");
         Some(cue.cue_number)
@@ -230,6 +241,23 @@ impl CueManager {
     /// the end of the list / when empty.
     pub fn skip_next(&mut self) -> Option<&Cue> {
         self.go_next()
+    }
+
+    /// Position of the cue the next GO fires; the length of the list at its end.
+    fn next_index(&self) -> usize {
+        let cues = &self.cue_list.cues;
+        if let Some(number) = self.deleted_at {
+            return cues
+                .iter()
+                .position(|c| c.cue_number >= number)
+                .unwrap_or(cues.len());
+        }
+        self.current_cue_index.map_or(0, |i| i + 1)
+    }
+
+    fn set_playhead(&mut self, index: usize) {
+        self.current_cue_index = Some(index);
+        self.deleted_at = None;
     }
 
     /// Get the current cue (if any).
@@ -271,54 +299,59 @@ impl CueManager {
         self.bump_model_gen();
     }
 
-    /// Add a cue to the cue list.
-    pub fn add_cue(&mut self, cue: Cue) {
-        info!(cue_number = cue.cue_number, name = %cue.name, "Added cue");
-        self.cue_list.cues.push(cue);
+    /// Change the cue list and keep the playhead on its cue. The playhead is
+    /// a position, so inserting, deleting or renumbering a cue above it used
+    /// to leave it on another cue, and the next GO skipped or repeated one
+    /// (audit 2026-12-25, ui-main-1).
+    ///
+    /// If the current cue itself is gone, the playhead stands between its
+    /// neighbours (see [`Self::deleted_at`]).
+    fn edit_cues(&mut self, edit: impl FnOnce(&mut Vec<Cue>)) {
+        let current = self.current_cue().map(|c| (c.id, c.cue_number));
+        edit(&mut self.cue_list.cues);
         // Keep cues sorted by cue number
         self.cue_list
             .cues
             .sort_by(|a, b| a.cue_number.total_cmp(&b.cue_number));
+        if let Some((id, number)) = current {
+            self.current_cue_index = self.cue_list.cues.iter().position(|c| c.id == id);
+            if self.current_cue_index.is_none() {
+                self.deleted_at = Some(number);
+            }
+        }
+        // An emptied list starts over.
+        if self.cue_list.cues.is_empty() {
+            self.current_cue_index = None;
+            self.deleted_at = None;
+        }
         self.bump_model_gen();
+    }
+
+    /// Add a cue to the cue list.
+    pub fn add_cue(&mut self, cue: Cue) {
+        info!(cue_number = cue.cue_number, name = %cue.name, "Added cue");
+        self.edit_cues(|cues| cues.push(cue));
     }
 
     /// Remove a cue by ID.
     pub fn remove_cue(&mut self, cue_id: Uuid) -> bool {
-        let before = self.cue_list.cues.len();
-        self.cue_list.cues.retain(|c| c.id != cue_id);
-        let removed = self.cue_list.cues.len() < before;
-        if removed {
-            self.bump_model_gen();
-            // Reset current index if it's now invalid
-            if let Some(idx) = self.current_cue_index {
-                if idx >= self.cue_list.cues.len() {
-                    self.current_cue_index = if self.cue_list.cues.is_empty() {
-                        None
-                    } else {
-                        Some(self.cue_list.cues.len() - 1)
-                    };
-                }
-            }
+        let exists = self.cue_list.cues.iter().any(|c| c.id == cue_id);
+        if exists {
+            self.edit_cues(|cues| cues.retain(|c| c.id != cue_id));
         }
-        removed
+        exists
     }
 
     /// Peek at the next cue (without advancing).
     pub fn next_cue(&self) -> Option<&Cue> {
-        match self.current_cue_index {
-            None => self.cue_list.cues.first(),
-            Some(i) => self.cue_list.cues.get(i + 1),
-        }
+        self.cue_list.cues.get(self.next_index())
     }
 
     /// Peek at the next `n` cues after the playhead (without advancing).
     /// When no cue is current yet the list starts at the first cue,
     /// matching `next_cue()`. Used by the look-ahead recall precompute.
     pub fn upcoming_cues(&self, n: usize) -> Vec<&Cue> {
-        let start = match self.current_cue_index {
-            None => 0,
-            Some(i) => i + 1,
-        };
+        let start = self.next_index();
         self.cue_list.cues.iter().skip(start).take(n).collect()
     }
 
@@ -516,7 +549,14 @@ impl CueManager {
         triggers: Vec<crate::model::cue_trigger::CueTrigger>,
         notes: String,
     ) -> bool {
-        let updated = if let Some(cue) = self.cue_list.cues.iter_mut().find(|c| c.id == cue_id) {
+        if !self.cue_list.cues.iter().any(|c| c.id == cue_id) {
+            warn!(%cue_id, "Cue not found for update");
+            return false;
+        }
+        self.edit_cues(|cues| {
+            let Some(cue) = cues.iter_mut().find(|c| c.id == cue_id) else {
+                return;
+            };
             if let Some(n) = cue_number {
                 cue.cue_number = n;
             }
@@ -529,20 +569,8 @@ impl CueManager {
             cue.triggers = triggers;
             cue.notes = notes;
             info!(cue_number = cue.cue_number, name = %cue.name, "Updated cue");
-            true
-        } else {
-            warn!(%cue_id, "Cue not found for update");
-            false
-        };
-        if updated && cue_number.is_some() {
-            self.cue_list
-                .cues
-                .sort_by(|a, b| a.cue_number.total_cmp(&b.cue_number));
-        }
-        if updated {
-            self.bump_model_gen();
-        }
-        updated
+        });
+        true
     }
 }
 
@@ -1004,5 +1032,105 @@ mod tests {
             mgr.apply_snapshot_edits(Uuid::new_v4(), &edits, 8, 16, 8)
                 .is_none()
         );
+    }
+
+    /// Repro recall-5: an edit to another cue must not move the playhead.
+    #[test]
+    fn cue_edits_keep_the_playhead_on_its_cue() {
+        // On cue 5 of 1..=8; returns the manager and the cue ids.
+        let on_cue_5 = || {
+            let mut mgr = CueManager::new(CueList::default());
+            let mut ids = Vec::new();
+            for n in 1..=8 {
+                let cue = make_cue(n as f32, &format!("Cue {n}"));
+                ids.push(cue.id);
+                mgr.add_cue(cue);
+            }
+            for _ in 0..5 {
+                mgr.go_next();
+            }
+            assert_eq!(mgr.current_cue().unwrap().cue_number, 5.0);
+            (mgr, ids)
+        };
+        let mut wrong = Vec::new();
+        let mut check = |what: &str, mut mgr: CueManager| {
+            let current = mgr.current_cue().map(|c| c.cue_number);
+            let go = mgr.go_next().map(|c| c.cue_number);
+            if (current, go) != (Some(5.0), Some(6.0)) {
+                wrong.push(format!("{what}: current {current:?}, GO fires {go:?}"));
+            }
+        };
+
+        // Controls: edits after the current cue, and an edit that keeps order.
+        let (mut mgr, ids) = on_cue_5();
+        assert!(mgr.remove_cue(ids[7]));
+        mgr.add_cue(make_cue(7.5, "Late"));
+        check("control: edits below the playhead", mgr);
+        let (mgr, _) = on_cue_5();
+        check("control: no edit", mgr);
+
+        let (mut mgr, ids) = on_cue_5();
+        assert!(mgr.remove_cue(ids[1]));
+        check("delete cue 2", mgr);
+
+        let (mut mgr, _) = on_cue_5();
+        mgr.add_cue(make_cue(2.5, "Inserted"));
+        check("add cue 2.5", mgr);
+
+        let (mut mgr, ids) = on_cue_5();
+        assert!(mgr.update_cue(
+            ids[1],
+            Some(7.5),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            String::new()
+        ));
+        check("renumber cue 2 to 7.5", mgr);
+
+        assert!(wrong.is_empty(), "expected current 5, GO 6; got {wrong:#?}");
+    }
+
+    /// With the current cue deleted, GO and Prev go to its neighbours, and no
+    /// other cue passes for current.
+    #[test]
+    fn deleting_the_current_cue_leaves_the_playhead_between_its_neighbours() {
+        let on_cue = |n: usize| {
+            let mut mgr = CueManager::new(CueList::default());
+            for i in 1..=4 {
+                mgr.add_cue(make_cue(i as f32, "C"));
+            }
+            for _ in 0..n {
+                mgr.go_next();
+            }
+            let id = mgr.current_cue().unwrap().id;
+            mgr.remove_cue(id);
+            assert!(mgr.current_cue().is_none());
+            mgr
+        };
+        let go = |mut mgr: CueManager| mgr.go_next().map(|c| c.cue_number);
+        let prev = |mut mgr: CueManager| mgr.go_previous().map(|c| c.cue_number);
+        assert_eq!((go(on_cue(1)), prev(on_cue(1))), (Some(2.0), None));
+        assert_eq!((go(on_cue(3)), prev(on_cue(3))), (Some(4.0), Some(2.0)));
+        assert_eq!((go(on_cue(4)), prev(on_cue(4))), (None, Some(3.0)));
+
+        // Edits around the gap keep it in place; deleting the next one too.
+        let mut mgr = on_cue(3);
+        mgr.add_cue(make_cue(1.5, "Above"));
+        assert_eq!(mgr.next_cue().unwrap().cue_number, 4.0);
+        let last = mgr.next_cue().unwrap().id;
+        mgr.remove_cue(last);
+        assert_eq!(mgr.next_cue().map(|c| c.cue_number), None);
+        // What is added there, or after the end, is reached.
+        mgr.add_cue(make_cue(3.0, "Again"));
+        assert_eq!((go(mgr), prev(on_cue(3))), (Some(3.0), Some(2.0)));
+        let mut mgr = on_cue(1);
+        while let Some(id) = mgr.cue_list.cues.first().map(|c| c.id) {
+            mgr.remove_cue(id);
+        }
+        mgr.add_cue(make_cue(0.5, "New list"));
+        assert_eq!(go(mgr), Some(0.5));
     }
 }

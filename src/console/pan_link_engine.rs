@@ -37,7 +37,7 @@ use tracing::debug;
 
 use super::gang_manager::GangManager;
 use crate::console::console_tx::ConsoleTx;
-use crate::console::mirror_sync::MirrorSync;
+use crate::console::mirror_sync::Held;
 use crate::model::channel::ChannelId;
 use crate::model::config::ChannelMode;
 use crate::model::dirty_tracker::DirtyTracker;
@@ -109,15 +109,15 @@ impl PanLinkEngine {
     /// Process an inbound parameter update. Only main pan on input
     /// channels is interesting; everything else is a no-op.
     ///
-    /// A gang sibling follows its own main pan, so it is left out while `sync`
+    /// A gang sibling follows its own main pan, so it is left out while `held.sync`
     /// doesn't vouch for that.
     pub async fn process_pan_update(
         &self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
-        sync: &MirrorSync,
+        held: Held<'_>,
     ) {
-        let writes = self.compute_pan_writes_with(addr, new_value, sync).await;
+        let writes = self.compute_pan_writes_with(addr, new_value, held).await;
         if !writes.is_empty() {
             // info-level so it's visible without enabling debug, but
             // doesn't fire on every parameter — only when we actually
@@ -129,6 +129,7 @@ impl PanLinkEngine {
             );
         }
         for (target, value) in writes {
+            held.release(&target);
             self.send_to_console(&target, &value).await;
         }
     }
@@ -147,7 +148,7 @@ impl PanLinkEngine {
         &self,
         addr: &ParameterAddress,
         new_value: &ParameterValue,
-        sync: &MirrorSync,
+        held: Held<'_>,
     ) -> Vec<(ParameterAddress, ParameterValue)> {
         let ChannelId::Input(input_n) = addr.channel else {
             return Vec::new();
@@ -237,7 +238,7 @@ impl PanLinkEngine {
                         channel: ChannelId::Input(*sib_n),
                         parameter: ParameterPath::Pan,
                     };
-                    if !sync.is_trusted(&sib_addr) {
+                    if !held.sync.is_trusted(&sib_addr) {
                         continue;
                     }
                     let sib_pan = state.get(&sib_addr).cloned();
@@ -326,8 +327,12 @@ impl PanLinkEngine {
         addr: &ParameterAddress,
         new_value: &ParameterValue,
     ) -> Vec<(ParameterAddress, ParameterValue)> {
-        self.compute_pan_writes_with(addr, new_value, &MirrorSync::default())
-            .await
+        let sync = crate::console::mirror_sync::MirrorSync::default();
+        let held = Held {
+            sync: &sync,
+            automation: None,
+        };
+        self.compute_pan_writes_with(addr, new_value, held).await
     }
 
     async fn send_to_console(&self, addr: &ParameterAddress, value: &ParameterValue) {

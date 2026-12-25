@@ -15,8 +15,9 @@
 
 use tracing::debug;
 
+use crate::console::automation_registry::Override;
 use crate::console::connection::DaemonState;
-use crate::console::mirror_sync::Arrival;
+use crate::console::mirror_sync::{Arrival, Held};
 use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
 
 /// Which link produced an inbound parameter. Mostly informational (log
@@ -114,7 +115,7 @@ pub async fn apply_inbound_parameter(
     // Echo of our own engine write? (iPad/Pad link only — GP doesn't echo.)
     // Such a value is the desk confirming OUR send, not an operator move, so
     // it must not cancel automation or propagate through gangs / pan link.
-    let is_own_echo = daemon.sent_log.is_echo(addr, value);
+    let is_own_echo = source == InboundSource::Pad && daemon.sent_log.is_echo(addr, value);
     apply_parameter_change(daemon, addr, value, source, is_own_echo).await;
 }
 
@@ -202,6 +203,44 @@ async fn apply_parameter_change(
     let in_console_load = source != InboundSource::Sidecar
         && crate::console::snapshot_engine::console_load_active(&daemon.console_load_suppression);
 
+    // Only a move stops a fade, gangs or pan-links: not an answer, and not the
+    // same value reported again (Mode 2 hears each move on both links). A
+    // sidecar sends only when a hand moves it.
+    let moved =
+        !is_baseline && (source == InboundSource::Sidecar || old_value.as_ref() != Some(value));
+
+    // Operator live-override: if this inbound change is the operator
+    // (hands on the desk) grabbing a parameter that a timed recall is
+    // currently pre-waiting or fading, the registry drops that one so the
+    // running fade/pre-wait stops sending it and the hands-on value wins.
+    // Gated on `!in_console_load`: the desk's own snapshot-load flood
+    // overlaps the first seconds of a memory-backed recall and would
+    // otherwise look like a storm of operator moves, spuriously
+    // cancelling the very recall it belongs to. Gated on `!is_own_echo`:
+    // the desk echoing our own automation write back (iPad link) is not
+    // the operator grabbing the fader.
+    //
+    // The registry also knows a fade's last steps, whose echo may lag behind
+    // the newest one, so its verdict counts for everything below as well.
+    let mut is_own_echo = is_own_echo;
+    if !in_console_load
+        && !is_own_echo
+        && moved
+        && let Some(reg) = &daemon.automation_override
+    {
+        if source == InboundSource::Sidecar {
+            // Typed or moved on our own hardware: never an echo.
+            reg.release(addr);
+        }
+        match reg.maybe_override(addr, value) {
+            Override::Operator => {
+                debug!(%addr, "Operator override — automation cancelled for this parameter");
+            }
+            Override::Echo => is_own_echo = true,
+            Override::NotUnderAutomation => {}
+        }
+    }
+
     // Mark this cell dirty IF the value actually changed. The dirty
     // tracker is suppression-aware, so echoes from snapshot recall
     // (which holds a suppression guard while sending) are ignored. The
@@ -215,45 +254,22 @@ async fn apply_parameter_change(
     // into whichever palette is live (the "palette bleed").
     if !in_console_load
         && !is_baseline
+        && !is_own_echo
         && let Some(prev) = &old_value
         && is_meaningful_change(&addr.parameter, prev, value)
     {
         daemon.dirty_tracker.write().await.mark(addr);
     }
 
-    // Operator live-override: if this inbound change is the operator
-    // (hands on the desk) grabbing a parameter that a timed recall is
-    // currently pre-waiting or fading, the registry drops that one so the
-    // running fade/pre-wait stops sending it and the hands-on value wins.
-    // Gated on `!in_console_load`: the desk's own snapshot-load flood
-    // overlaps the first seconds of a memory-backed recall and would
-    // otherwise look like a storm of operator moves, spuriously
-    // cancelling the very recall it belongs to. Gated on `!is_own_echo`:
-    // the desk echoing our own automation write back (iPad link) is not
-    // the operator grabbing the fader.
-    if !in_console_load
-        && !is_own_echo
-        && !is_baseline
-        && let Some(reg) = &daemon.automation_override
-        && matches!(
-            reg.maybe_override(addr, value),
-            crate::console::automation_registry::Override::Operator
-        )
-    {
-        debug!(%addr, "Operator override — automation cancelled for this parameter");
-    }
-
-    // Gangs and pan link act on moves only: not on an answer, and not on the
-    // same value reported again (Mode 2 hears each move on both links). A
-    // sidecar sends only when a hand moves it.
-    let moved =
-        !is_baseline && (source == InboundSource::Sidecar || old_value.as_ref() != Some(value));
-
     // Gang propagation — before macro recording so the engineer's
     // original change is what gets recorded, not ganged echoes. Works from a
     // copy of the relevant gangs, with the manager's lock already released:
     // holding it across the propagation's state locks and sends deadlocked
     // against autosave plus a queued gang edit (audit H4).
+    let held = Held {
+        sync: daemon.mirror_sync(),
+        automation: daemon.automation_override.as_deref(),
+    };
     if moved && !in_console_load && !is_own_echo {
         let gangs = daemon
             .gang_manager
@@ -266,7 +282,7 @@ async fn apply_parameter_change(
                 .gang_engine
                 .write()
                 .await
-                .process_gang_update_with(addr, value, from, &gangs, daemon.mirror_sync())
+                .process_gang_update_with(addr, value, from, &gangs, held)
                 .await;
         }
     }
@@ -275,9 +291,7 @@ async fn apply_parameter_change(
     // pan change on an input also pushes to its linked aux sends.
     if moved && !in_console_load && !is_own_echo {
         let engine = daemon.pan_link_engine.read().await;
-        engine
-            .process_pan_update(addr, value, daemon.mirror_sync())
-            .await;
+        engine.process_pan_update(addr, value, held).await;
     }
 
     // Feed into macro learn mode if recording. Checked under a read lock so

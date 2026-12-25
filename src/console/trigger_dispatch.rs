@@ -115,10 +115,13 @@ pub async fn handle_trigger_event(
             // Spawn the recall so the trigger event loop never blocks behind a
             // long fade — otherwise a MIDI/OSC GO arriving mid-fade would
             // queue instead of superseding it ("latest cue wins").
+            // The claim is made here, so that a GO right behind it counts as
+            // the later one.
             let engine = snapshot_engine.clone();
+            let claim = engine.claim_recall();
             tokio::spawn(async move {
                 let result = engine
-                    .recall(&snapshot, &scope, &palettes, ignore_scope)
+                    .recall_claimed(claim, &snapshot, &scope, &palettes, ignore_scope)
                     .await;
                 info!(
                     identifier,
@@ -155,18 +158,19 @@ async fn recall_cue_with_label<F>(
     if cue.snapshot_id.is_some() && snapshot.is_none() {
         warn!(snapshot_id = ?cue.snapshot_id, label, "Trigger: snapshot not found for cue");
     }
+    let claim = snapshot_engine.claim_cue(&cue, snapshot.as_ref());
     drop(mgr);
     // Clone palettes and drop the read guard before the recall await (avoids the
     // palette<->state ABBA deadlock; see palette_tracker.rs).
     let palettes = palette_manager.read().await.palettes.clone();
     // Spawn the recall (mirrors cue_transport.rs): cue-pointer moves above
-    // stay strictly ordered under the write lock, but the engine await must
+    // stay strictly ordered under the write lock, and the claims with them, but the engine await must
     // not block this event loop — a rapid second trigger has to be able to
     // supersede an in-flight fade, not queue behind it.
     let engine = snapshot_engine.clone();
     tokio::spawn(async move {
         let result = engine
-            .recall_cue(&cue, snapshot.as_ref(), &palettes, false)
+            .recall_cue_claimed(claim, &cue, snapshot.as_ref(), &palettes, false)
             .await;
         info!(
             label,

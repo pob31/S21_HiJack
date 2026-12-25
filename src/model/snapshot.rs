@@ -12,7 +12,7 @@ use super::parameter::{
 };
 
 /// Reusable scope template — defines which channels and sections to capture/recall.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScopeTemplate {
     pub id: Uuid,
     pub name: String,
@@ -209,7 +209,7 @@ fn timing_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> 
 /// keep working without a load-time migration. New scopes write only to
 /// `paths`; `migrate_sections_to_paths` expands the legacy field into the new
 /// one when the scope editor first touches a legacy template.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChannelScope {
     pub channel: ChannelId,
     /// Per-path scope (new in v8). Maximum granularity — every distinct

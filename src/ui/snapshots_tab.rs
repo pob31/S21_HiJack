@@ -226,6 +226,34 @@ impl Default for SnapshotsTabState {
     }
 }
 
+/// The scope override chosen in the cue editor: `Ok(None)` with the box off,
+/// `Err` with the box ticked but no template to be found for it. Such a cue
+/// used to be stored without an override and recall its snapshot's whole scope.
+fn chosen_scope_override(
+    snap_state: &SnapshotsTabState,
+    mgr: &CueManager,
+) -> Result<Option<crate::model::snapshot::ScopeTemplate>, StatusMessage> {
+    if !snap_state.editing_scope_override_enabled {
+        return Ok(None);
+    }
+    snap_state
+        .editing_scope_template_id
+        .and_then(|id| {
+            // A deleted template lives on in the cue, which holds its own copy.
+            let kept = || {
+                let cue = mgr
+                    .cue_list
+                    .cues
+                    .iter()
+                    .find(|c| Some(c.id) == snap_state.selected_cue_id)?;
+                cue.scope_override.clone().filter(|scope| scope.id == id)
+            };
+            mgr.scope_templates.get(&id).cloned().or_else(kept)
+        })
+        .map(Some)
+        .ok_or_else(|| "Cue not saved: pick a scope template, or untick Scope Override".into())
+}
+
 /// Blank the cue-editor form buffers so the form is ready to compose a new cue.
 /// Called when the cue selection clears and after a cue is added.
 fn clear_cue_editor(snap_state: &mut SnapshotsTabState) {
@@ -1571,7 +1599,10 @@ pub fn draw_snapshots_tab(
 
                         // ── Add: build a new cue from the current form ──
                         if add_clicked {
-                            if let Some(num) = parsed_num {
+                            let scope_override = chosen_scope_override(snap_state, &mgr);
+                            if let Err(message) = scope_override {
+                                snap_state.status_message = Some(message);
+                            } else if let Some(num) = parsed_num {
                                 let name = if snap_state.editing_cue_name.trim().is_empty() {
                                     format!("Cue {num}")
                                 } else {
@@ -1580,13 +1611,7 @@ pub fn draw_snapshots_tab(
                                 let mut cue = Cue::new(num, name);
                                 cue.console_snapshot = parsed_row;
                                 cue.snapshot_id = snap_state.editing_local_snapshot;
-                                cue.scope_override = if snap_state.editing_scope_override_enabled {
-                                    snap_state
-                                        .editing_scope_template_id
-                                        .and_then(|id| mgr.scope_templates.get(&id).cloned())
-                                } else {
-                                    None
-                                };
+                                cue.scope_override = scope_override.unwrap_or_default();
                                 cue.triggers = snap_state
                                     .editing_triggers
                                     .iter()
@@ -1611,11 +1636,9 @@ pub fn draw_snapshots_tab(
                         if save_clicked {
                             if let Some(cue_id) = snap_state.selected_cue_id {
                                 let parsed_num = parse_finite_f32(&snap_state.editing_cue_number);
-                                let parsed_row: Option<i32> = if snap_state.editing_console_snapshot.trim().is_empty() {
-                                    None
-                                } else {
-                                    snap_state.editing_console_snapshot.trim().parse().ok()
-                                };
+                                let row_text = snap_state.editing_console_snapshot.trim();
+                                let parsed_row: Option<i32> = row_text.parse().ok();
+                                let bad_row = !row_text.is_empty() && parsed_row.is_none();
                                 // Keep the existing name when the field is
                                 // blank (None leaves cue.name untouched) so Save
                                 // can't silently un-name a cue — mirroring Add,
@@ -1625,19 +1648,21 @@ pub fn draw_snapshots_tab(
                                     if n.is_empty() { None } else { Some(n.to_string()) }
                                 };
                                 let local = snap_state.editing_local_snapshot;
-                                let scope_override = if snap_state.editing_scope_override_enabled {
-                                    snap_state.editing_scope_template_id
-                                        .and_then(|id| mgr.scope_templates.get(&id).cloned())
-                                } else {
-                                    None
-                                };
+                                let scope_override = chosen_scope_override(snap_state, &mgr);
                                 let notes = snap_state.editing_cue_notes.clone();
                                 let triggers: Vec<CueTrigger> = snap_state
                                     .editing_triggers
                                     .iter()
                                     .map(TriggerEditRow::to_trigger)
                                     .collect();
-                                if local.is_none() && parsed_row.is_none() && triggers.is_empty() {
+                                if bad_row {
+                                    snap_state.status_message = Some(
+                                        "Cue not saved: the console snapshot must be a whole number"
+                                            .into(),
+                                    );
+                                } else if let Err(message) = scope_override {
+                                    snap_state.status_message = Some(message);
+                                } else if local.is_none() && parsed_row.is_none() && triggers.is_empty() {
                                     snap_state.status_message = Some(StatusMessage::with_help(
                                         "Cue needs a Local snapshot, a Console snapshot, an external trigger, or a combination",
                                         HelpKey::CueWarnNeedsSnapshot,
@@ -1651,7 +1676,7 @@ pub fn draw_snapshots_tab(
                                             name,
                                             local,
                                             parsed_row,
-                                            scope_override,
+                                            scope_override.unwrap_or_default(),
                                             triggers,
                                             notes,
                                         );

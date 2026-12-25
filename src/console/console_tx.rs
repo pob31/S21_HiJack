@@ -48,7 +48,10 @@ pub struct SentLog {
 
 #[derive(Default)]
 struct SentLogInner {
-    map: HashMap<ParameterAddress, (ParameterValue, Instant)>,
+    /// Every value sent within the window, not only the last: while a fade
+    /// runs, or right after one control took over from another, the echo of an
+    /// earlier value is still on its way.
+    map: HashMap<ParameterAddress, Vec<(ParameterValue, Instant)>>,
     /// When the map was last swept. Sweeping is rate-limited rather than run
     /// per send — see [`SentLog::note_sent`].
     last_prune: Option<Instant>,
@@ -81,12 +84,17 @@ impl SentLog {
             .last_prune
             .is_none_or(|at| now.duration_since(at) >= SENT_LOG_WINDOW);
         if due {
-            inner
-                .map
-                .retain(|_, (_, at)| now.duration_since(*at) < SENT_LOG_WINDOW);
+            inner.map.retain(|_, sent| {
+                sent.retain(|(_, at)| now.duration_since(*at) < SENT_LOG_WINDOW);
+                !sent.is_empty()
+            });
             inner.last_prune = Some(now);
         }
-        inner.map.insert(addr.clone(), (value.clone(), now));
+        inner
+            .map
+            .entry(addr.clone())
+            .or_default()
+            .push((value.clone(), now));
     }
 
     /// True if `value` matches a recently-sent value for `addr` — i.e. this
@@ -95,13 +103,19 @@ impl SentLog {
     /// observed more than once (e.g. Mode 3 sees both proxy directions).
     pub fn is_echo(&self, addr: &ParameterAddress, value: &ParameterValue) -> bool {
         let now = Instant::now();
-        let inner = self.inner.lock().unwrap();
-        match inner.map.get(addr) {
-            Some((sent, at)) if now.duration_since(*at) < SENT_LOG_WINDOW => {
-                values_match(sent, value)
-            }
-            _ => false,
-        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(sent) = inner.map.get_mut(addr) else {
+            return false;
+        };
+        let Some(k) = sent.iter().rposition(|(sent, at)| {
+            now.duration_since(*at) < SENT_LOG_WINDOW && values_match(sent, value)
+        }) else {
+            return false;
+        };
+        // The desk echoes in order: the echoes of anything older are past, and
+        // the operator may go back to one of those values.
+        sent.drain(..k);
+        true
     }
 
     /// Number of retained entries. Test-only visibility into the sweep.
@@ -405,6 +419,20 @@ mod tests {
             .send_parameter(&gp_addr(), &ParameterValue::Float(-10.0))
             .await;
         assert_eq!(outcome, SendOutcome::SentGp);
+    }
+
+    /// A fade step's echo may arrive after the next value has been sent.
+    #[test]
+    fn the_echo_of_an_earlier_value_is_still_an_echo() {
+        let log = SentLog::new();
+        for v in [-20.0, -12.0] {
+            log.note_sent(&gp_addr(), &ParameterValue::Float(v));
+        }
+        for (v, echo) in [(-20.0, true), (-12.0, true), (-16.0, false)] {
+            assert_eq!(log.is_echo(&gp_addr(), &ParameterValue::Float(v)), echo);
+        }
+        // Both have been heard: -20 again is the operator going back to it.
+        assert!(!log.is_echo(&gp_addr(), &ParameterValue::Float(-20.0)));
     }
 
     /// Engines mirror what was sent, so a send Offline mode dropped must not
