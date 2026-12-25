@@ -35,9 +35,9 @@ use super::parameter::{ParameterAddress, ParameterPath, ParameterSection};
 pub struct DirtyTracker {
     dirty: HashMap<ChannelId, HashSet<ParameterPath>>,
     /// While non-zero, `mark()` is a no-op. Suppression brackets any
-    /// daemon-initiated writes (snapshot recall, cue fire, macro playback, …)
+    /// daemon-initiated writes (snapshot recall, cue fire, palette step, …)
     /// so console echoes don't pollute the dirty set. A depth counter — not a
-    /// bool — so overlapping brackets (e.g. a macro running while a cue
+    /// bool — so overlapping brackets (e.g. a palette applied while a cue
     /// recalls) can nest safely: suppression only lifts when the LAST bracket
     /// closes. Shared with each [`SuppressionGuard`] so the guard can close
     /// its bracket on drop without the tracker's lock.
@@ -113,7 +113,7 @@ impl DirtyTracker {
 
     /// Begin suppression. Every `mark` is a no-op until the returned guard
     /// is dropped. Guards nest, so overlapping suppressors (cue recall +
-    /// macro playback) can't turn marks back on while the other is still
+    /// palette step) can't turn marks back on while the other is still
     /// writing.
     ///
     /// The bracket closes on drop, so a recall that panics or whose future
@@ -130,7 +130,7 @@ impl DirtyTracker {
 
     /// True while the tracker is suppressing marks. The pan link engine
     /// uses this as a "recall in progress" guard so it doesn't fight
-    /// snapshot/cue/macro recalls.
+    /// snapshot/cue recalls.
     pub fn is_suppressed(&self) -> bool {
         self.suppress_depth.load(Ordering::SeqCst) > 0
     }
@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn suppression_nests_and_lifts_only_on_last_end() {
         let mut t = DirtyTracker::new();
-        // Two overlapping brackets (e.g. macro playback + cue recall).
+        // Two overlapping brackets (e.g. palette step + cue recall).
         let first = t.suppress();
         let last = t.suppress();
         drop(first); // first bracket closes — still suppressed

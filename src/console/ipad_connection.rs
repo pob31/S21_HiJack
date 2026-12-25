@@ -291,6 +291,7 @@ pub async fn connect_mode3_proxy(
     // logged as iPad → Console; the proxy's own forwards are logged in
     // `log_and_capture_packet`.
     let mut ipad_sender = IpadSender::for_connection(&console_socket, console_ipad_addr);
+    ipad_sender.set_connection_token(cancel.clone());
     ipad_sender.set_log(osc_log.clone());
 
     // Socket 2: iPad-side (daemon ↔ iPad) — raw UDP, interface-bound.

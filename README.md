@@ -39,6 +39,8 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - Record a sequence of console parameter changes in learn mode
 - Three step modes: **Fixed** (absolute value), **Relative** (delta from current), **Toggle** (flip on/off)
 - Execute macros on demand or via OSC trigger
+- Disconnecting ends a running macro. After a Disconnect step only a Connect step is still carried out, so a macro can reconnect
+- **Track as modified parameters** — what the macro changes counts as modified, like your own moves on the desk, so auto-update can save it into the snapshot; off, it doesn't
 - Quick-trigger slots for frequently used macros
 
 ### Channel Palettes (EQ / Compressor / Gate)
@@ -60,6 +62,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 ### Pan Link
 - Bind an input channel's main pan to selected stereo aux send pans — useful when an effects send needs to follow the channel pan automatically
 - Per-input configuration; any number of stereo auxes can be linked to the same input
+- Members of a gang that links pan take their own linked auxes along, and those linked for the input you move
 - Absolute, unidirectional propagation: moving the input pan snaps every linked aux send pan to the same value; moving an aux send pan manually acts as a temporary override and does not propagate back
 - Adapts to the discovered console shape — only stereo aux buses are linkable, and the UI greys out mono auxes
 - Skipped during snapshot/cue/macro recalls so memory recalls are never altered
@@ -156,7 +159,16 @@ This opens the native desktop UI with tabs for Setup, Snapshots, Macros, Live, G
 cargo run --release -- --headless --console-ip 192.168.1.1
 ```
 
-Runs without a GUI — useful for Raspberry Pi or server deployments. All features are available via the OSC trigger interface and show files.
+Runs without a GUI — useful for Raspberry Pi or server deployments. Give the show file as the last argument: its cues, snapshots, macros, palettes, gangs and pan links work as they do with the GUI, driven by the OSC triggers. The console's address and ports, and the operating mode, come from the command line. Nothing is written back to the show file.
+
+Not available headless (the log warns at startup when the show uses one of the first five):
+
+- following the console's snapshots (sync direction Console → App)
+- MIDI cue triggers
+- Connect and Disconnect steps in macros, which are skipped
+- taking changes made on the desk into the linked palettes (live ripple)
+- the Stream Deck and the fader sidecar
+- SD and Quantum consoles: a show for one is refused
 
 ### Testing without hardware
 

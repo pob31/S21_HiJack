@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::console::cue_manager::CueManager;
 use crate::console::gang_manager::GangManager;
+use crate::console::macro_actions;
 use crate::console::macro_engine::MacroEngine;
 use crate::console::macro_manager::MacroManager;
 use crate::console::monitor_manager::MonitorManager;
@@ -1845,39 +1846,12 @@ impl HiJackApp {
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
                     self.runtime.spawn(async move {
-                        let Some(engine) = engine else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(
-                                "Macro: snapshot recall — engine not available".into(),
-                            ));
-                            return;
-                        };
-                        let mgr = cue_mgr.read().await;
-                        let snapshot = mgr.snapshots.get(&snapshot_id).cloned();
-                        drop(mgr);
-                        let Some(snapshot) = snapshot else {
-                            let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                                "Macro: snapshot recall — id {snapshot_id} not found"
-                            )));
-                            return;
-                        };
-                        // Build a synthetic Cue wrapping this
-                        // snapshot — `recall_cue` is the path that
-                        // already handles fades + dirty tracking +
-                        // recall scope. Cue number `0.0` signals "no
-                        // cue context" since we're bypassing the
-                        // list.
-                        let cue = crate::model::snapshot::Cue::new(
-                            0.0,
-                            format!("(macro) {}", snapshot.name),
-                        )
-                        .with_snapshot_id(snapshot_id);
-                        // Clone palettes and drop the read guard before the
-                        // recall await (avoids the palette<->state ABBA deadlock
-                        // with the absorb loop; see palette_tracker.rs).
-                        let palettes = pmgr.read().await.palettes.clone();
-                        let _ = engine
-                            .recall_cue(&cue, Some(&snapshot), &palettes, false)
-                            .await;
+                        if let Err(e) =
+                            macro_actions::recall_snapshot(engine, &cue_mgr, &pmgr, snapshot_id)
+                                .await
+                        {
+                            let _ = tx.send(UiEvent::MacroExecutionFailed(e));
+                        }
                     });
                 }
                 UiEvent::MacroRecallPalette {
@@ -1888,31 +1862,11 @@ impl HiJackApp {
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
                     self.runtime.spawn(async move {
-                        let palette = pmgr.read().await.palettes.get(&palette_id).cloned();
-                        let problem = match (engine, palette) {
-                            (None, _) => "not connected".to_string(),
-                            (_, None) => "the palette no longer exists".to_string(),
-                            (Some(engine), Some(palette)) => {
-                                let name = &palette.name;
-                                match engine.apply_palette(&palette, &channel).await {
-                                    (0, _) if engine.is_offline() => {
-                                        format!("'{name}' not sent: Offline mode is on")
-                                    }
-                                    (0, _) => format!(
-                                        "'{name}' not sent: {channel} takes none of its values, \
-                                         or the show's safe holds them back"
-                                    ),
-                                    (_, 0) => return,
-                                    (_, skipped) => format!(
-                                        "'{name}' on {channel}: {skipped} value(s) left out (not \
-                                         on this channel, or safed)"
-                                    ),
-                                }
-                            }
-                        };
-                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                            "Recall Palette: {problem}"
-                        )));
+                        if let Err(e) =
+                            macro_actions::recall_palette(engine, &pmgr, palette_id, &channel).await
+                        {
+                            let _ = tx.send(UiEvent::MacroExecutionFailed(e));
+                        }
                     });
                 }
                 UiEvent::MacroQLabSend {
@@ -2018,19 +1972,9 @@ impl HiJackApp {
         let tx = self.ui_tx.clone();
         let label = label.to_string();
         self.runtime.spawn(async move {
-            match crate::osc::godot_client::GoDotClient::new(&godot_ip, godot_port).await {
-                Ok(client) => {
-                    if let Err(e) = client.send_all(&msgs).await {
-                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                            "{label} failed: {e}"
-                        )));
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                        "{label}: connect failed: {e}"
-                    )));
-                }
+            if let Err(e) = macro_actions::send_to_godot(&godot_ip, godot_port, &msgs, &label).await
+            {
+                let _ = tx.send(UiEvent::MacroExecutionFailed(e));
             }
         });
     }
@@ -2048,20 +1992,9 @@ impl HiJackApp {
         let tx = self.ui_tx.clone();
         let label = label.to_string();
         self.runtime.spawn(async move {
-            match crate::osc::qlab_client::QLabClient::new(&qlab_ip, qlab_port).await {
-                Ok(client) => {
-                    let msg = rosc::OscMessage { addr, args };
-                    if let Err(e) = client.send_message(msg).await {
-                        let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                            "{label} failed: {e}"
-                        )));
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::MacroExecutionFailed(format!(
-                        "{label}: connect failed: {e}"
-                    )));
-                }
+            let msg = rosc::OscMessage { addr, args };
+            if let Err(e) = macro_actions::send_to_qlab(&qlab_ip, qlab_port, msg, &label).await {
+                let _ = tx.send(UiEvent::MacroExecutionFailed(e));
             }
         });
     }
@@ -4090,7 +4023,7 @@ impl eframe::App for HiJackApp {
 
         // Gang overlap warning — fires (regardless of active tab)
         // whenever two or more *active* gangs share a channel AND
-        // share at least one linked section. That's a configuration
+        // share at least one linked section or the pan link. That's a configuration
         // bug: a parameter change on the shared channel propagates
         // through both gangs in the same dispatch cycle, and any
         // difference between the two paths becomes a race. Always

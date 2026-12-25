@@ -600,8 +600,8 @@ impl SnapshotEngine {
             return 0;
         };
 
-        // Bail while something else is writing, a macro for instance: the
-        // values in the mirror are its own, not the operator's.
+        // Bail while something else is writing, a palette step for instance:
+        // the values in the mirror are its own, not the operator's.
         if dirty_arc.read().await.is_suppressed() {
             return 0;
         }

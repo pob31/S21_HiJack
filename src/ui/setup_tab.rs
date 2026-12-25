@@ -2949,6 +2949,7 @@ pub(crate) fn start_connection(
         macro_eng.set_ipad_sender(app_ipad_sender.clone());
         macro_eng.set_sent_log(sent_log.clone());
         macro_eng.set_automation_override(automation_override.clone());
+        macro_eng.set_connection_token(token.clone());
         macro_eng.set_profile(profile.clone());
         let macro_eng = Arc::new(macro_eng);
 
@@ -3653,6 +3654,7 @@ pub(crate) fn start_pad_connection(
         macro_eng.set_dirty_tracker(dirty.clone());
         macro_eng.set_recall_progress(progress.outbound.clone());
         macro_eng.set_automation_override(automation_override.clone());
+        macro_eng.set_connection_token(token.clone());
         let macro_eng = Arc::new(macro_eng);
 
         // Checked again under the slot's lock: see start_connection (audit M2).

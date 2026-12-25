@@ -385,7 +385,7 @@ pub enum UiEvent {
     MacroConnect,
     /// Macro step requested a disconnect. **Note:** this tears down
     /// the connection running the macro — subsequent steps in the
-    /// same macro will not execute.
+    /// same macro will not execute, except a Connect.
     MacroDisconnect,
     /// Macro step requested a direct snapshot recall (bypasses cue
     /// list).

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
@@ -260,6 +260,9 @@ impl GangEngine {
 
     /// Propagate the main channel pan across gang members, governed by each
     /// gang's [`GangPanMode`] rather than the Fader/Mute/Pan section.
+    ///
+    /// A channel that shares several pan-linked gangs with the moved one is set
+    /// once, by the first gang by name: twice would move it twice as far.
     async fn process_pan_gang_update(
         &mut self,
         addr: &ParameterAddress,
@@ -268,7 +271,10 @@ impl GangEngine {
         manager: &GangManager,
         held: Held<'_>,
     ) {
-        for gang in manager.find_gangs_for_channel_pan(&addr.channel) {
+        let mut gangs = manager.find_gangs_for_channel_pan(&addr.channel);
+        gangs.sort_by_cached_key(|g| (g.name.to_lowercase(), g.id));
+        let mut set = HashSet::new();
+        for gang in gangs {
             if gang.paused {
                 debug!(gang = %gang.name, "Gang pan: skipped (paused)");
                 continue;
@@ -289,6 +295,9 @@ impl GangEngine {
                         continue;
                     }
                     for target_channel in gang.other_members(&addr.channel) {
+                        if set.contains(target_channel) {
+                            continue;
+                        }
                         let target_addr = ParameterAddress {
                             channel: target_channel.clone(),
                             parameter: ParameterPath::Pan,
@@ -314,6 +323,7 @@ impl GangEngine {
                         } else {
                             new_value.clone()
                         };
+                        set.insert(target_channel);
                         self.dispatch_target(target_addr, target_value, held).await;
                     }
                 }
@@ -335,10 +345,14 @@ impl GangEngine {
                         other => other.clone(),
                     };
                     for target_channel in gang.other_members(&addr.channel) {
+                        if set.contains(target_channel) {
+                            continue;
+                        }
                         let target_addr = ParameterAddress {
                             channel: target_channel.clone(),
                             parameter: ParameterPath::Pan,
                         };
+                        set.insert(target_channel);
                         self.dispatch_target(target_addr, mirrored.clone(), held)
                             .await;
                     }
@@ -497,7 +511,6 @@ fn values_match(a: &ParameterValue, b: &ParameterValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::net::SocketAddr;
 
     use crate::model::channel::ChannelId;
@@ -916,6 +929,47 @@ mod tests {
                     parameter: ParameterPath::Fader,
                 })
                 .is_none()
+        );
+    }
+
+    /// Two gangs that both link pan move a common sibling once, not twice.
+    #[tokio::test]
+    async fn pan_moves_a_sibling_in_two_gangs_once() {
+        let mut engine = make_engine();
+        let mut manager = GangManager::new();
+        for (name, section) in [
+            ("Vox", ParameterSection::FaderMutePan),
+            ("Vox EQ", ParameterSection::Eq),
+        ] {
+            let mut group = GangGroup::new(
+                name.into(),
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([section]),
+            );
+            group.pan_mode = Some(GangPanMode::On);
+            manager.add_group(group);
+        }
+        let pan = |n| ParameterAddress {
+            channel: ChannelId::Input(n),
+            parameter: ParameterPath::Pan,
+        };
+        engine
+            .state
+            .write()
+            .await
+            .update(pan(2), ParameterValue::Float(0.0));
+
+        engine
+            .process_gang_update(
+                &pan(1),
+                &ParameterValue::Float(0.25),
+                Some(&ParameterValue::Float(0.0)),
+                &manager,
+            )
+            .await;
+        assert_eq!(
+            engine.state.read().await.get(&pan(2)),
+            Some(&ParameterValue::Float(0.25))
         );
     }
 

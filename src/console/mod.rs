@@ -11,6 +11,7 @@ pub mod godot_link;
 pub mod inbound;
 pub mod ipad_connection;
 pub mod ipad_handshake;
+pub mod macro_actions;
 pub mod macro_engine;
 pub mod macro_manager;
 pub mod midi_engine;

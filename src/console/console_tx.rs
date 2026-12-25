@@ -460,6 +460,30 @@ mod tests {
         }
     }
 
+    /// Whatever still holds a sender after Disconnect sends nothing more.
+    #[tokio::test]
+    async fn nothing_is_sent_once_disconnected() {
+        let connection = tokio_util::sync::CancellationToken::new();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let desk = "127.0.0.1:1".parse().unwrap();
+        let gp = crate::osc::client::OscClient::new(any, desk, None)
+            .await
+            .unwrap();
+        let (gp, _gp_rx) = gp.into_parts_with_log(None, connection.clone());
+        let pad = IpadClient::new(any, desk, None).await.unwrap();
+        let (pad, _pad_rx) = pad.into_parts_with_cancel(connection.clone());
+        let tx = ConsoleTx::with_pad(gp, Some(pad));
+        for addr in [gp_addr(), pad_only_addr()] {
+            let sent = tx.send_parameter(&addr, &ParameterValue::Float(1.0)).await;
+            assert!(sent.is_sent());
+        }
+        connection.cancel();
+        for addr in [gp_addr(), pad_only_addr()] {
+            let sent = tx.send_parameter(&addr, &ParameterValue::Float(1.0)).await;
+            assert!(!sent.is_sent(), "{addr}");
+        }
+    }
+
     #[tokio::test]
     async fn pad_only_param_without_pad_sender_reports_no_pad() {
         let tx = ConsoleTx::new(gp_sender().await);

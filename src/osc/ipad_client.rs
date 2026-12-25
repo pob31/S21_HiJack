@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use super::client::{ReceivedOscMessage, SendSocket, format_osc_args};
+use super::client::{ReceivedOscMessage, SendSocket, disconnected_error, format_osc_args};
 use crate::model::osc_log::OscLog;
 
 /// Async iPad protocol UDP client (connects to console's iPad remote port).
@@ -62,6 +62,7 @@ impl IpadClient {
             console_addr: self.console_addr,
             offline_mode: None,
             log: None,
+            connection: cancel.clone(),
         };
 
         tokio::spawn(receive_loop(socket, self.console_addr.ip(), tx, cancel));
@@ -79,6 +80,9 @@ pub struct IpadSender {
     offline_mode: Option<Arc<AtomicBool>>,
     /// OSC Log handle — outbound iPad sends are logged as iPad → Console.
     log: Option<OscLog>,
+    /// Cancelled by Disconnect: whatever still holds a clone then sends
+    /// nothing more.
+    connection: CancellationToken,
 }
 
 impl IpadSender {
@@ -99,7 +103,14 @@ impl IpadSender {
             console_addr,
             offline_mode: None,
             log: None,
+            connection: CancellationToken::new(),
         }
+    }
+
+    /// Tie the sender to its connection: once the token is cancelled it sends
+    /// nothing more. [`IpadClient::into_parts_with_cancel`] does so itself.
+    pub fn set_connection_token(&mut self, token: CancellationToken) {
+        self.connection = token;
     }
 
     /// Attach the OSC Log so outbound iPad sends appear in the log table
@@ -124,6 +135,9 @@ impl IpadSender {
 
     /// Send raw bytes to the console (for forwarding non-standard packets as-is).
     pub async fn send_raw(&self, data: &[u8]) -> std::io::Result<()> {
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
+        }
         if self.is_offline() {
             trace!("iPad raw send dropped (offline mode)");
             return Ok(());
@@ -135,6 +149,9 @@ impl IpadSender {
 
     /// Send an OSC message via the iPad protocol.
     pub async fn send(&self, path: &str, args: Vec<OscType>) -> std::io::Result<()> {
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
+        }
         if self.is_offline() {
             trace!(path, "iPad send dropped (offline mode)");
             return Ok(());

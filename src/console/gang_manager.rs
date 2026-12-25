@@ -92,8 +92,15 @@ impl GangManager {
             .collect()
     }
 
+    /// Whether two gangs propagate some of the same parameters: a section both
+    /// link, or the main pan, which has its own switch.
+    fn share_parameters(a: &GangGroup, b: &GangGroup) -> bool {
+        let links_pan = |g: &GangGroup| g.effective_pan_mode() != GangPanMode::Off;
+        !a.linked_sections.is_disjoint(&b.linked_sections) || (links_pan(a) && links_pan(b))
+    }
+
     /// True if any pair of *active* gangs (enabled + not paused) shares a
-    /// channel AND at least one linked section. Configurations like that
+    /// channel AND at least one linked section, or the pan link. Configurations like that
     /// produce duplicate / fighting propagation: a parameter change on
     /// the shared channel triggers writes via both gangs in the same
     /// dispatch cycle, and any difference between the two propagation
@@ -114,11 +121,7 @@ impl GangManager {
                 if !shared_channel {
                     continue;
                 }
-                let shared_section = a
-                    .linked_sections
-                    .iter()
-                    .any(|s| b.linked_sections.contains(s));
-                if shared_section {
+                if Self::share_parameters(a, b) {
                     return true;
                 }
             }
@@ -127,7 +130,8 @@ impl GangManager {
     }
 
     /// Count distinct channels that appear in two or more active gangs
-    /// where those gangs share at least one linked section. Used by the
+    /// where those gangs share at least one linked section or both link
+    /// pan. Used by the
     /// warning banner to summarise the size of the problem ("⚠ N
     /// channels…").
     pub fn count_overlap_conflict_channels(&self) -> usize {
@@ -142,11 +146,7 @@ impl GangManager {
             for j in (i + 1)..active.len() {
                 let a = active[i];
                 let b = active[j];
-                let shared_section = a
-                    .linked_sections
-                    .iter()
-                    .any(|s| b.linked_sections.contains(s));
-                if !shared_section {
+                if !Self::share_parameters(a, b) {
                     continue;
                 }
                 for ch in &a.members {
@@ -349,6 +349,32 @@ mod tests {
         assert!(mgr.has_overlap_conflicts());
         // Only Input(2) is in both gangs.
         assert_eq!(mgr.count_overlap_conflict_channels(), 1);
+    }
+
+    /// Pan has its own switch, so it can be shared without a common section.
+    #[test]
+    fn overlap_when_both_gangs_link_pan() {
+        let mut mgr = GangManager::new();
+        for (name, section) in [
+            ("A", ParameterSection::FaderMutePan),
+            ("B", ParameterSection::Eq),
+        ] {
+            let mut gang = gang_with_sections(
+                name,
+                vec![ChannelId::Input(1), ChannelId::Input(2)],
+                HashSet::from([section]),
+            );
+            gang.pan_mode = Some(GangPanMode::On);
+            mgr.add_group(gang);
+        }
+        assert!(mgr.has_overlap_conflicts());
+        assert_eq!(mgr.count_overlap_conflict_channels(), 2);
+
+        for gang in mgr.groups.values_mut().filter(|g| g.name == "B") {
+            gang.pan_mode = Some(GangPanMode::Off);
+        }
+        assert!(!mgr.has_overlap_conflicts());
+        assert_eq!(mgr.count_overlap_conflict_channels(), 0);
     }
 
     #[test]

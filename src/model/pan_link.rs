@@ -6,10 +6,10 @@
 //! the same absolute value. Manually moving an aux send pan acts as a
 //! temporary override — the next input pan move re-asserts the link.
 //!
-//! Bindings are NOT applied to console memory recalls (snapshot / cue /
-//! macro driven recalls). The pan link engine consults the snapshot
-//! engine's dirty-suppression flag and skips propagation while a recall
-//! is in flight.
+//! Bindings are NOT applied to console memory recalls (snapshot / cue
+//! recalls) nor to what a macro writes. The pan link engine consults the
+//! snapshot engine's dirty-suppression flag and skips propagation while a
+//! recall is in flight.
 //!
 //! Aux numbering is the unified mix-output bus index (1-based), matching
 //! `ParameterPath::SendPan(bus_index)`. Only buses where
