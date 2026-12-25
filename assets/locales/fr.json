@@ -77,7 +77,7 @@
   "macro.add_swatch": "Ajouter la couleur actuelle à vos échantillons enregistrés (par spectacle)",
   "macro.clear_selection": "Effacer la sélection multiple",
   "macro.create": "Créer une nouvelle macro vide avec le nom indiqué à gauche.",
-  "macro.dedup_selected": "Pour chaque étape sélectionnée, supprimer les autres pas ayant la même voie et paramètre",
+  "macro.dedup_selected": "Pour chaque étape sélectionnée, supprimer les étapes non sélectionnées ayant la même voie et paramètre",
   "macro.delete_selected": "Supprimer toutes les pas sélectionnées",
   "macro.delete_step": "Supprimer ce pas",
   "macro.info_empty": "Aucune macro définie pour l'instant. Créez-en une pour enregistrer ou construire une séquence d'étapes.",

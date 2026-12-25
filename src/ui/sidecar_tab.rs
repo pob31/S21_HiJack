@@ -36,9 +36,10 @@ use crate::ui::theme;
 pub struct SidecarTabState {
     /// Learn wizard phase.
     pub learn: LearnPhase,
-    /// `last_received` snapshot taken when arming the console capture,
-    /// so we react only to a *new* touch, not the last stale one.
-    learn_baseline: Option<ParameterAddress>,
+    /// `last_received` snapshot taken when arming the console capture, with
+    /// its value, so we react only to a *new* move, not the last stale one.
+    /// The value is `None` until it could be read.
+    learn_baseline: Option<(ParameterAddress, Option<ParameterValue>)>,
     /// When re-learning hardware for an existing binding, its id — the
     /// confirm updates that binding instead of creating a new one.
     relearn_id: Option<Uuid>,
@@ -383,7 +384,7 @@ fn draw_learn_card(
     actions: &mut Vec<Action>,
 ) {
     // Phase transitions polled from the shared slots each frame.
-    poll_learn_progress(tab, last_received, learn_shared);
+    poll_learn_progress(tab, state, last_received, learn_shared);
 
     theme::card_frame().show(ui, |ui| {
         theme::section_heading_with(ui, "Learn", |ui| {
@@ -414,9 +415,7 @@ fn draw_learn_card(
                     .on_hover_text(help(key))
                     .clicked()
                 {
-                    tab.learn_baseline = last_received.try_read().ok().and_then(|g| g.clone());
-                    tab.relearn_id = None;
-                    tab.learn = LearnPhase::ArmedConsole;
+                    arm_console_learn(tab, state, last_received);
                 }
             }
             LearnPhase::ArmedConsole => {
@@ -536,18 +535,53 @@ fn draw_learn_card(
     });
 }
 
+/// Start step ①: wait for a control to be moved on the console.
+fn arm_console_learn(
+    tab: &mut SidecarTabState,
+    state: &Arc<RwLock<ConsoleState>>,
+    last_received: &Arc<RwLock<Option<ParameterAddress>>>,
+) {
+    let last = last_received.try_read().ok().and_then(|g| g.clone());
+    tab.learn_baseline = last.map(|addr| {
+        let value = live_value(state, &addr);
+        (addr, value)
+    });
+    tab.relearn_id = None;
+    tab.learn = LearnPhase::ArmedConsole;
+}
+
+fn live_value(
+    state: &Arc<RwLock<ConsoleState>>,
+    addr: &ParameterAddress,
+) -> Option<ParameterValue> {
+    state.try_read().ok()?.get(addr).cloned()
+}
+
 /// Advance the learn phase from the shared capture slots.
 fn poll_learn_progress(
     tab: &mut SidecarTabState,
+    state: &Arc<RwLock<ConsoleState>>,
     last_received: &Arc<RwLock<Option<ParameterAddress>>>,
     learn_shared: &Arc<std::sync::Mutex<LearnShared>>,
 ) {
     match &tab.learn {
         LearnPhase::ArmedConsole => {
-            if let Ok(guard) = last_received.try_read()
-                && let Some(addr) = guard.clone()
-                && Some(&addr) != tab.learn_baseline.as_ref()
-            {
+            let Some(addr) = last_received.try_read().ok().and_then(|g| g.clone()) else {
+                return;
+            };
+            let value = live_value(state, &addr);
+            let moved = match &mut tab.learn_baseline {
+                // The control moved last before Learn: only a new value says
+                // it moved again.
+                Some((last, old)) if *last == addr => {
+                    if old.is_none() {
+                        *old = value.clone();
+                    }
+                    value.is_some() && *old != value
+                }
+                _ => true,
+            };
+            if moved {
                 // TotalGain never reaches last_received (dropped in
                 // process_message), but keep the gate anyway: only
                 // continuous, writable parameters are bindable.
@@ -557,7 +591,7 @@ fn poll_learn_progress(
                     };
                     tab.status_message = None;
                 } else {
-                    tab.learn_baseline = Some(addr.clone());
+                    tab.learn_baseline = Some((addr.clone(), value));
                     tab.status_message = Some(format!(
                         "{} isn't a continuous parameter — move a fader, send, pan or gain",
                         addr.parameter.label()
@@ -1129,5 +1163,45 @@ mod tests {
             Some(HelpKey::BannerSidecarDisconnected)
         );
         assert_eq!(key(true, true, true), None);
+    }
+
+    /// Audit ui-editors-17: moving the control that was moved last before
+    /// Learn is a move too, but its standing value is not.
+    #[test]
+    fn learn_takes_the_control_that_was_moved_last() {
+        let addr = ParameterAddress {
+            channel: crate::model::channel::ChannelId::Input(1),
+            parameter: crate::model::parameter::ParameterPath::Fader,
+        };
+        let state = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
+        let set = |v: f32| {
+            state
+                .blocking_write()
+                .update(addr.clone(), ParameterValue::Float(v))
+        };
+        set(-10.0);
+        let last = Arc::new(RwLock::new(Some(addr.clone())));
+        let shared = Arc::default();
+        let mut tab = SidecarTabState::default();
+
+        // Armed while the mirror was busy: the first value seen is the old one.
+        let busy = state.blocking_write();
+        arm_console_learn(&mut tab, &state, &last);
+        poll_learn_progress(&mut tab, &state, &last, &shared);
+        assert_eq!(tab.learn, LearnPhase::ArmedConsole);
+        drop(busy);
+
+        for _ in 0..2 {
+            poll_learn_progress(&mut tab, &state, &last, &shared);
+            assert_eq!(tab.learn, LearnPhase::ArmedConsole);
+        }
+        set(-9.0);
+        poll_learn_progress(&mut tab, &state, &last, &shared);
+        assert_eq!(
+            tab.learn,
+            LearnPhase::GotTarget {
+                target: BindingTarget::ConsoleParameter { address: addr }
+            }
+        );
     }
 }

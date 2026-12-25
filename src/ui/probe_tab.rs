@@ -504,13 +504,15 @@ pub fn draw_probe_tab(
     state: &Arc<RwLock<ConsoleState>>,
     ipad_sender: &Option<IpadSender>,
     osc_log: &OscLog,
+    offline: bool,
     console_ip: &str,
     runtime: &tokio::runtime::Handle,
 ) {
     if tab.sd_host.is_empty() {
         tab.sd_host = console_ip.to_string();
     }
-    poll_run(tab, osc_log);
+    let pad_blocked = pad_blocked(osc_log, offline);
+    poll_run(tab, osc_log, pad_blocked);
     if tab.in_flight.is_some() {
         // Nothing here is input-driven — the countdown and the arriving hits
         // both need frames of their own.
@@ -524,7 +526,7 @@ pub fn draw_probe_tab(
             ui.add_space(6.0);
             draw_surface_card(ui, tab, ipad_sender);
             ui.add_space(6.0);
-            draw_run_card(ui, tab, ipad_sender, runtime);
+            draw_run_card(ui, tab, ipad_sender, pad_blocked, runtime);
             ui.add_space(6.0);
             draw_in_flight_card(ui, tab);
             ui.add_space(6.0);
@@ -688,6 +690,7 @@ fn draw_run_card(
     ui: &mut egui::Ui,
     tab: &mut ProbeTabState,
     ipad_sender: &Option<IpadSender>,
+    pad_blocked: Option<&'static str>,
     runtime: &tokio::runtime::Handle,
 ) {
     let pad_missing = tab.surface != ConsoleSurface::SdOther && ipad_sender.is_none();
@@ -869,7 +872,7 @@ fn draw_run_card(
             });
 
         if let Some((test, path, args)) = launch {
-            start_run(tab, test, path, args, ipad_sender, runtime);
+            start_run(tab, test, path, args, ipad_sender, pad_blocked, runtime);
         }
     });
 }
@@ -1148,12 +1151,25 @@ fn draw_results_table(ui: &mut egui::Ui, tab: &mut ProbeTabState) {
 
 // ─── Running a probe ─────────────────────────────────────────────────
 
+/// Why a Pad probe can't be run now: it goes out over the live connection and
+/// is observed through the OSC log.
+fn pad_blocked(log: &OscLog, offline: bool) -> Option<&'static str> {
+    if offline {
+        Some("Offline mode is on")
+    } else if log.paused() {
+        Some("the OSC log is paused")
+    } else {
+        None
+    }
+}
+
 fn start_run(
     tab: &mut ProbeTabState,
     test: ProbeTest,
     path: String,
     args: Vec<OscType>,
     ipad_sender: &Option<IpadSender>,
+    pad_blocked: Option<&'static str>,
     runtime: &tokio::runtime::Handle,
 ) {
     if tab.in_flight.is_some() {
@@ -1200,6 +1216,7 @@ fn start_run(
             }
             Err(why) => run.error = Some(why),
         },
+        _ if pad_blocked.is_some() => run.error = pad_blocked.map(Into::into),
         _ => match ipad_sender {
             Some(sender) if test != ProbeTest::Push => {
                 let sender = sender.clone();
@@ -1360,7 +1377,7 @@ fn flatten_packet(packet: OscPacket, elapsed_ms: u64, out: &mut Vec<Hit>) {
 }
 
 /// Poll the shared slot and the OSC log, and close out a finished run.
-fn poll_run(tab: &mut ProbeTabState, osc_log: &OscLog) {
+fn poll_run(tab: &mut ProbeTabState, osc_log: &OscLog, pad_blocked: Option<&'static str>) {
     if let Some(msg) = tab.shared.lock().unwrap().report_status.take() {
         tab.status = Some(msg);
     }
@@ -1380,7 +1397,13 @@ fn poll_run(tab: &mut ProbeTabState, osc_log: &OscLog) {
         // its oldest entries.
         _ => {
             let err = tab.shared.lock().unwrap().error.take();
-            (collect_pad_hits(osc_log, run), err, false)
+            let hits = collect_pad_hits(osc_log, run);
+            // Nobody listened to the end, so silence would mean nothing. A
+            // write was sent all the same, and is judged by eye.
+            let cut_off = pad_blocked
+                .filter(|_| hits.is_empty() && run.test != ProbeTest::Write)
+                .map(Into::into);
+            (hits, err.or(cut_off), false)
         }
     };
 
@@ -1397,10 +1420,12 @@ fn poll_run(tab: &mut ProbeTabState, osc_log: &OscLog) {
 }
 
 fn collect_pad_hits(log: &OscLog, run: &InFlight) -> Vec<Hit> {
+    // The window may have closed while another tab was open.
+    let end = run.started_wall + run.window;
     log.snapshot()
         .into_iter()
         .filter(|e| e.protocol == OscProtocol::Ipad && e.direction == OscDirection::In)
-        .filter(|e| e.timestamp >= run.started_wall)
+        .filter(|e| e.timestamp >= run.started_wall && e.timestamp <= end)
         .filter(|e| match run.test {
             // A push window accepts anything the desk volunteers, minus the
             // app's own keep-alive replies.
@@ -1635,7 +1660,7 @@ fn build_report(tab: &ProbeTabState, header: &ReportHeader, pad_live: bool) -> S
          | UNCONFIRMED | The message was sent, but nobody recorded what the desk did. |\n\
          | REPLY | Something came back inside the window. |\n\
          | SILENT | The window closed with nothing. A real negative result. |\n\
-         | NOT RUN | The probe could not start at all (see the reason). Nothing was learned. |\n\n",
+         | NOT RUN | The probe could not run, or could not listen to the end (see the reason). Nothing was learned. |\n\n",
     );
 
     out.push_str("## Operator notes\n\n");
@@ -1787,6 +1812,69 @@ mod tests {
         let hits = collect_pad_hits(&log, &run);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "/Input_Channels/1/fader");
+    }
+
+    #[test]
+    fn pad_hits_after_the_window_do_not_count() {
+        let log = OscLog::new();
+        let mut run = InFlight {
+            surface: ConsoleSurface::Pad,
+            test: ProbeTest::Pull,
+            path: "/Input_Channels/1/fader/?".into(),
+            reply_path: "/Input_Channels/1/fader".into(),
+            sent: String::new(),
+            started: Instant::now(),
+            started_wall: Local::now(),
+            window: OBSERVE_WINDOW,
+            hits: Vec::new(),
+            error: None,
+        };
+        log.log_ipad_in("/Input_Channels/1/fader", "-8.000");
+        assert_eq!(collect_pad_hits(&log, &run).len(), 1);
+        // The same reply, seen from a run whose window is over.
+        run.started_wall -= OBSERVE_WINDOW * 2;
+        assert!(collect_pad_hits(&log, &run).is_empty());
+    }
+
+    /// Audit ui-editors-10: a missing measurement is not silence.
+    #[test]
+    fn pad_probes_need_the_connection_and_the_log() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let log = OscLog::new();
+        assert_eq!(pad_blocked(&log, false), None);
+        let offline = pad_blocked(&log, true);
+        log.set_paused(true);
+        let paused = pad_blocked(&log, false);
+        assert!(offline.is_some() && paused.is_some() && offline != paused);
+
+        let path = || "/Input_Channels/1/fader".to_string();
+        for why in [offline, paused] {
+            for test in [ProbeTest::Write, ProbeTest::Pull, ProbeTest::Push] {
+                let mut tab = ProbeTabState::default();
+                start_run(&mut tab, test, path(), vec![], &None, why, rt.handle());
+                poll_run(&mut tab, &log, why);
+                assert_eq!(tab.results[0].verdict, Verdict::NotRun(why.unwrap().into()));
+            }
+        }
+
+        // Paused during the listening window.
+        let mut tab = ProbeTabState::default();
+        start_run(
+            &mut tab,
+            ProbeTest::Push,
+            path(),
+            vec![],
+            &None,
+            None,
+            rt.handle(),
+        );
+        tab.in_flight.as_mut().unwrap().error = None; // "no live Pad connection"
+        poll_run(&mut tab, &log, None);
+        assert!(tab.in_flight.is_some());
+        poll_run(&mut tab, &log, paused);
+        assert!(matches!(tab.results[0].verdict, Verdict::NotRun(_)));
     }
 
     #[test]

@@ -140,6 +140,22 @@ async fn absorb_once(
     if updates.is_empty() {
         return;
     }
+    // A tweak stays dirty until the next recall, so most passes see values that
+    // were absorbed already. Leave those: `get_palette_mut` invalidates the
+    // look-ahead recall cache.
+    let updates: Vec<_> = {
+        let pmgr = palette_manager.read().await;
+        updates
+            .into_iter()
+            .filter(|(pid, path, value)| {
+                pmgr.get_palette(pid)
+                    .is_some_and(|p| p.effective_value(path) != Some(value))
+            })
+            .collect()
+    };
+    if updates.is_empty() {
+        return;
+    }
     let mut pmgr = palette_manager.write().await;
     for (pid, path, value) in updates {
         if let Some(palette) = pmgr.get_palette_mut(&pid) {
@@ -237,6 +253,25 @@ mod tests {
             1,
             "an operator EQ tweak absorbs into the live palette's overlay"
         );
+    }
+
+    #[tokio::test]
+    async fn an_absorbed_tweak_leaves_the_lookahead_cache_valid() {
+        let (state, cues, pmgr, dirty, load, pid, addr) = setup().await;
+        let cache = Arc::new(crate::console::recall_cache::RecallCache::new());
+        pmgr.write().await.set_model_gen(cache.clone());
+        let before = cache.generation();
+        absorb_once(&state, &cues, &pmgr, &dirty, &load).await;
+        let absorbed = cache.generation();
+        assert_ne!(absorbed, before, "a new tweak invalidates");
+        absorb_once(&state, &cues, &pmgr, &dirty, &load).await;
+        assert_eq!(cache.generation(), absorbed, "nothing new to absorb");
+
+        // Back to the stored value: a change again, and the overlay empties.
+        state.write().await.update(addr, ParameterValue::Float(3.0));
+        absorb_once(&state, &cues, &pmgr, &dirty, &load).await;
+        assert_ne!(cache.generation(), absorbed);
+        assert_eq!(working_count(&pmgr, &pid).await, 0);
     }
 
     #[tokio::test]

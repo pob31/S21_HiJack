@@ -77,7 +77,7 @@
   "macro.add_swatch": "Aggiungi il colore attuale ai campioni salvati (per spettacolo)",
   "macro.clear_selection": "Cancella la selezione multipla",
   "macro.create": "Crea una nuova macro vuota con il nome indicato a sinistra.",
-  "macro.dedup_selected": "Per ogni passo selezionato, elimina gli altri passi con la stessa coppia (canale, parametro)",
+  "macro.dedup_selected": "Per ogni passo selezionato, elimina i passi non selezionati con la stessa coppia (canale, parametro)",
   "macro.delete_selected": "Rimuovi tutti i passi selezionati",
   "macro.delete_step": "Elimina questo passo",
   "macro.info_empty": "Ancora nessuna macro definita. Creane una per registrare o costruire una sequenza di passi.",

@@ -112,10 +112,12 @@ pub fn parse_strip_list(b: Bytes, at: usize) -> Result<(Vec<StripRec>, usize), S
             return Err(SessionError::format(format!("strip expected at {p:#x}")));
         }
         let inline = b.u8(p + 4)? != 0;
+        // Not yet checked against the file: a damaged count must not size the
+        // allocations below.
         let n = b.u32(p + 5)? as usize;
         p += 9;
         let objs = if inline {
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 let (obj, next) = parse_object(b, p)?;
                 v.push(obj);
@@ -123,7 +125,7 @@ pub fn parse_strip_list(b: Bytes, at: usize) -> Result<(Vec<StripRec>, usize), S
             }
             ObjSource::Inline(v)
         } else {
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(4096));
             for k in 0..n {
                 v.push(b.u32(p + 4 * k)?);
             }
@@ -219,4 +221,22 @@ pub fn parse_snapshots(
         });
     }
     Ok((groups, snaps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A damaged object count is a bad file, not a giant allocation that
+    /// aborts the app.
+    #[test]
+    fn a_damaged_object_count_is_an_error() {
+        for inline in [0u8, 1] {
+            let mut file = vec![0xd3, 0, 1, 0, 0, 0]; // one strip
+            file.extend([0xd5, 0, 1, 0, inline]);
+            file.extend(u32::MAX.to_le_bytes());
+            file.extend([0; 64]);
+            assert!(parse_strip_list(Bytes(&file), 0).is_err());
+        }
+    }
 }

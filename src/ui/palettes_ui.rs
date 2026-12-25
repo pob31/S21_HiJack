@@ -101,6 +101,8 @@ fn palette_matches_filter(
 /// State for the Palettes UI section within the Snapshots tab.
 pub struct PalettesUiState {
     pub selected_palette_id: Option<Uuid>,
+    /// The selected palette as last read, for frames when its lock is busy.
+    last_info: Option<(Uuid, PaletteInfo)>,
     pub new_palette_name: String,
     pub capture_channel_type: ChannelTypeChoice,
     pub capture_channel_number: String,
@@ -128,6 +130,7 @@ impl Default for PalettesUiState {
     fn default() -> Self {
         Self {
             selected_palette_id: None,
+            last_info: None,
             new_palette_name: String::new(),
             capture_channel_type: ChannelTypeChoice::Input,
             // Empty, not "1": the number also filters the palette list, and a
@@ -280,13 +283,8 @@ pub fn draw_palettes_section(
     ui.add_space(6.0);
 
     // Resolve the selected palette once (owned — no manager lock held across
-    // the render closures). Clear a stale selection if it vanished.
-    let selected = state
-        .selected_palette_id
-        .and_then(|pid| read_palette_info(palette_manager, pid).map(|info| (pid, info)));
-    if state.selected_palette_id.is_some() && selected.is_none() {
-        state.selected_palette_id = None;
-    }
+    // the render closures).
+    let selected = resolve_selected(state, palette_manager);
 
     // Action row for the selected palette (rename / Re-capture / Delete),
     // dimmed when nothing is selected — kept on top.
@@ -928,6 +926,7 @@ fn draw_assign_overlay(
 
 // ─── Render-time data snapshots ────────────────────────────────
 
+#[derive(Clone)]
 struct PaletteInfo {
     name: String,
     channel: ChannelId,
@@ -938,11 +937,23 @@ struct PaletteInfo {
     working_count: usize,
 }
 
-fn read_palette_info(
+/// The selected palette's info. A selection whose palette is gone is cleared;
+/// while the lock is busy it stays, with the info last read.
+fn resolve_selected(
+    state: &mut PalettesUiState,
     palette_manager: &Arc<RwLock<PaletteManager>>,
-    pid: Uuid,
-) -> Option<PaletteInfo> {
-    let mgr = palette_manager.try_read().ok()?;
+) -> Option<(Uuid, PaletteInfo)> {
+    let pid = state.selected_palette_id?;
+    if let Ok(mgr) = palette_manager.try_read() {
+        state.last_info = read_palette_info(&mgr, pid).map(|info| (pid, info));
+        if state.last_info.is_none() {
+            state.selected_palette_id = None;
+        }
+    }
+    state.last_info.clone().filter(|(id, _)| *id == pid)
+}
+
+fn read_palette_info(mgr: &PaletteManager, pid: Uuid) -> Option<PaletteInfo> {
     let palette = mgr.get_palette(&pid)?;
     Some(PaletteInfo {
         name: palette.name.clone(),
@@ -1387,6 +1398,35 @@ mod tests {
         shapes.iter().find_map(|c| find(&c.shape, want))
     }
 
+    /// Audit ui-editors-15.
+    #[test]
+    fn a_busy_palette_lock_keeps_the_selection() {
+        let palette = ChannelPalette::new(
+            "Vox EQ".into(),
+            ChannelId::Input(3),
+            &[PaletteKind::Eq],
+            HashMap::new(),
+        );
+        let pid = palette.id;
+        let mut mgr = PaletteManager::new();
+        mgr.add_palette(palette);
+        let mgr = Arc::new(RwLock::new(mgr));
+        let mut ui_state = PalettesUiState {
+            selected_palette_id: Some(pid),
+            ..Default::default()
+        };
+        assert!(resolve_selected(&mut ui_state, &mgr).is_some());
+
+        let mut busy = mgr.blocking_write();
+        let (id, info) = resolve_selected(&mut ui_state, &mgr).expect("the info last read");
+        assert_eq!((id, info.name.as_str()), (pid, "Vox EQ"));
+
+        busy.remove_palette(pid);
+        drop(busy);
+        assert!(resolve_selected(&mut ui_state, &mgr).is_none());
+        assert_eq!(ui_state.selected_palette_id, None, "deleted: deselected");
+    }
+
     /// Audit ui-editors-2: "Store changes" stores the palette's own tweaks,
     /// whether or not another cue has been recalled since.
     #[test]
@@ -1477,7 +1517,7 @@ mod tests {
             let mut frame = |events: Vec<egui::Event>| {
                 let selected = (
                     pid,
-                    read_palette_info(&palettes, pid).expect("palette info"),
+                    read_palette_info(&palettes.blocking_read(), pid).expect("palette info"),
                 );
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

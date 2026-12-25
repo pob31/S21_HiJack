@@ -77,7 +77,7 @@
   "macro.add_swatch": "Die aktuelle Farbe zu deinen gespeicherten Farbfeldern hinzufügen (pro Show)",
   "macro.clear_selection": "Die Mehrfachauswahl aufheben",
   "macro.create": "Eine neue leere Macro mit dem links eingegebenen Namen erstellen.",
-  "macro.dedup_selected": "Für jeden ausgewählten Schritt andere Schritte mit demselben (Kanal, Parameter) entfernen",
+  "macro.dedup_selected": "Für jeden ausgewählten Schritt nicht ausgewählte Schritte mit demselben (Kanal, Parameter) entfernen",
   "macro.delete_selected": "Alle ausgewählten Schritte entfernen",
   "macro.delete_step": "Diesen Schritt löschen",
   "macro.info_empty": "Noch keine Makros definiert. Erstellen Sie eines, um eine Schrittfolge aufzuzeichnen oder aufzubauen.",
