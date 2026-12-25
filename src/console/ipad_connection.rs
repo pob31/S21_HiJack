@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -12,48 +12,54 @@ use crate::osc::client::{ReceivedOscMessage, format_osc_args};
 use crate::osc::ipad_client::{IpadClient, IpadSender};
 use crate::osc::ipad_parse::{self, ParsedIpadMessage};
 
-use super::connection::DaemonState;
+use super::connection::{DaemonState, doubt_mirrored};
 use super::inbound::{self, InboundSource};
-use super::ipad_handshake::{self, HandshakeResult};
+use super::ipad_handshake;
+use super::mirror_sync::OfflineWatch;
 
 /// Default handshake timeout.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Errors from iPad connection setup.
-#[derive(Debug)]
-pub enum IpadConnectionError {
-    Io(std::io::Error),
-    Handshake(ipad_handshake::HandshakeError),
+/// No word from the console for this long, and the Mode 2 link asks for its
+/// name, as the real iPad does.
+const LINK_IDLE: Duration = Duration::from_secs(5);
+/// How often it asks while no answer comes.
+const LINK_QUERY_INTERVAL: Duration = Duration::from_secs(2);
+/// Unanswered queries before the link counts as silent.
+const LINK_MAX_UNANSWERED: u8 = 3;
+/// How often the link checks itself.
+const LINK_TICK: Duration = Duration::from_secs(1);
+
+/// What a console that answers again is asked for: the parts of the handshake
+/// that [`ipad_handshake::merge_handshake_config`] takes. The bus types go
+/// first, as the counts the desk volunteers with the modes need them.
+const LINK_BACK_QUERIES: &[&str] = &[
+    "/Console/Aux_Outputs/types/?",
+    "/Console/Aux_Outputs/modes/?",
+    "/Console/Group_Outputs/modes/?",
+    "/Console/Input_Channels/modes/?",
+    "/Console/Session/Filename/?",
+];
+
+/// Whether the console's iPad port answers (Mode 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpadLinkState {
+    Answering,
+    /// It has not answered since the connection was made.
+    NoReply,
+    /// It answered before, and has stopped.
+    Lost,
 }
 
-impl std::fmt::Display for IpadConnectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "iPad connection I/O error: {e}"),
-            Self::Handshake(e) => write!(f, "iPad handshake failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for IpadConnectionError {}
-
-impl From<std::io::Error> for IpadConnectionError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<ipad_handshake::HandshakeError> for IpadConnectionError {
-    fn from(e: ipad_handshake::HandshakeError) -> Self {
-        Self::Handshake(e)
-    }
-}
+/// Told of every change of [`IpadLinkState`].
+pub type IpadLinkReport = Box<dyn Fn(IpadLinkState) + Send + Sync>;
 
 /// Mode 2: Direct iPad protocol connection.
 ///
-/// Connects to the console's iPad remote port, performs the handshake,
-/// and returns a sender for sending iPad-only commands.
-/// Also starts a background loop to mirror iPad protocol state.
+/// Binds the local port and returns a sender for iPad-only commands at once.
+/// The handshake, which takes ten seconds, runs in the background, followed by
+/// the loop that mirrors iPad protocol state. `report` hears whether the
+/// console answers at all, from the end of the handshake on.
 ///
 /// `cancel` is the connection's token. Cancelling it stops the receive loop
 /// (freeing the port) and the mirror loop. Without it, every Disconnect left
@@ -67,38 +73,175 @@ pub async fn connect_mode2(
     cancel: CancellationToken,
     interface_name: Option<&str>,
     osc_log: Option<OscLog>,
-) -> Result<(IpadSender, HandshakeResult), IpadConnectionError> {
+    report: IpadLinkReport,
+) -> std::io::Result<IpadSender> {
     info!(%console_ipad_addr, "Mode 2: connecting to console iPad port...");
 
     let client = IpadClient::new(local_addr, console_ipad_addr, interface_name).await?;
-    let (mut sender, mut rx) = client.into_parts_with_cancel(cancel.clone());
+    let (mut sender, rx) = client.into_parts_with_cancel(cancel.clone());
     // Outbound iPad sends (handshake + engine writes) appear in the OSC Log.
     sender.set_log(osc_log.clone());
+    sender.set_offline_flag(daemon.offline_mode.clone());
 
-    // Perform handshake
-    let handshake_result =
-        ipad_handshake::perform_handshake(&sender, &mut rx, HANDSHAKE_TIMEOUT).await?;
+    let link = IpadLink::new(sender.clone(), report);
+    tokio::spawn(run_mode2(link, rx, daemon, osc_log, cancel));
 
-    info!(
-        name = %handshake_result.config.console_name,
-        banks = handshake_result.layout_banks.len(),
-        "Mode 2: handshake complete"
-    );
+    Ok(sender)
+}
 
-    {
-        let mut s = daemon.state.write().await;
-        // What only the iPad protocol reports (audit M11).
-        ipad_handshake::merge_handshake_config(&mut s.config, &handshake_result.config);
-        // Seed current_console_snapshot from the handshake reply if present.
-        if let Some(n) = handshake_result.current_snapshot {
-            s.current_console_snapshot = Some(n);
+/// The background half of [`connect_mode2`].
+async fn run_mode2(
+    mut link: IpadLink,
+    mut rx: mpsc::Receiver<ReceivedOscMessage>,
+    daemon: DaemonState,
+    osc_log: Option<OscLog>,
+    cancel: CancellationToken,
+) {
+    let row_before = daemon.state.read().await.current_console_snapshot;
+    let handshake = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        r = ipad_handshake::perform_handshake(&link.sender, &mut rx, HANDSHAKE_TIMEOUT) => r,
+    };
+    match handshake {
+        Ok(result) => {
+            info!(
+                name = %result.config.console_name,
+                banks = result.layout_banks.len(),
+                replies = result.responses_seen,
+                "Mode 2: handshake complete"
+            );
+            // Controls that moved meanwhile: where they are now is unknown.
+            // GP OSC has reported the ones it carries.
+            daemon.mirror_sync().doubt(
+                result
+                    .params_seen
+                    .into_iter()
+                    .filter(|a| a.parameter.to_gp_osc_suffix().is_none()),
+            );
+            let mut s = daemon.state.write().await;
+            // What only the iPad protocol reports (audit M11).
+            ipad_handshake::merge_handshake_config(&mut s.config, &result.config);
+            // The answer is seconds old: a row that GP OSC has reported since,
+            // or that a cue has fired, is newer.
+            if let Some(n) = result.current_snapshot
+                && s.current_console_snapshot == row_before
+            {
+                s.current_console_snapshot = Some(n);
+            }
+            drop(s);
+            link.handshake_done(result.responses_seen > 0);
+        }
+        Err(e) => {
+            warn!("Mode 2: {e}");
+            link.handshake_done(false);
+        }
+    }
+    ipad_state_mirror_loop(rx, daemon, osc_log, cancel, link).await;
+}
+
+/// Watches whether the console's iPad port answers. UDP says nothing about it:
+/// a port nobody listens on used to count as connected, and a link that
+/// dropped later went unnoticed (audit 2026-12-25, console-link-4).
+struct IpadLink {
+    sender: IpadSender,
+    report: IpadLinkReport,
+    state: Option<IpadLinkState>,
+    last_heard: Instant,
+    last_query: Option<Instant>,
+    unanswered: u8,
+    offline: OfflineWatch,
+}
+
+impl IpadLink {
+    fn new(sender: IpadSender, report: IpadLinkReport) -> Self {
+        Self {
+            sender,
+            report,
+            state: None,
+            last_heard: Instant::now(),
+            last_query: None,
+            unanswered: 0,
+            offline: OfflineWatch::default(),
         }
     }
 
-    // Start background state mirror loop
-    tokio::spawn(ipad_state_mirror_loop(rx, daemon, osc_log, cancel));
+    fn set_state(&mut self, state: IpadLinkState) {
+        if self.state.replace(state) == Some(state) {
+            return;
+        }
+        match state {
+            IpadLinkState::Answering => info!("Mode 2: the console's iPad port answers"),
+            IpadLinkState::NoReply => warn!("Mode 2: no reply from the console's iPad port"),
+            IpadLinkState::Lost => warn!("Mode 2: the console's iPad port has stopped answering"),
+        }
+        (self.report)(state);
+    }
 
-    Ok((sender, handshake_result))
+    fn handshake_done(&mut self, answered: bool) {
+        self.last_heard = Instant::now();
+        // Offline, the queries went nowhere.
+        if answered {
+            self.set_state(IpadLinkState::Answering);
+        } else if !self.sender.is_offline() {
+            self.set_state(IpadLinkState::NoReply);
+        }
+    }
+
+    /// The console said something.
+    async fn heard(&mut self) {
+        self.last_heard = Instant::now();
+        self.last_query = None;
+        self.unanswered = 0;
+        if self.state != Some(IpadLinkState::Answering) {
+            self.set_state(IpadLinkState::Answering);
+            self.ask(LINK_BACK_QUERIES).await;
+        }
+    }
+
+    async fn tick(&mut self, daemon: &DaemonState) {
+        let back_online = self.offline.back_online(&daemon.offline_mode);
+        if self.sender.is_offline() || back_online {
+            self.last_heard = Instant::now();
+            self.last_query = None;
+            self.unanswered = 0;
+            // The bus modes may have changed, or never been read.
+            if back_online {
+                self.ask(LINK_BACK_QUERIES).await;
+            }
+            return;
+        }
+        if self.last_heard.elapsed() < LINK_IDLE
+            || self
+                .last_query
+                .is_some_and(|at| at.elapsed() < LINK_QUERY_INTERVAL)
+        {
+            return;
+        }
+        if self.unanswered >= LINK_MAX_UNANSWERED {
+            match self.state {
+                Some(IpadLinkState::Answering) => {
+                    self.set_state(IpadLinkState::Lost);
+                    // Only this link carries these, so they may have moved
+                    // unseen.
+                    doubt_mirrored(daemon, |a| a.parameter.to_gp_osc_suffix().is_none()).await;
+                }
+                None => self.set_state(IpadLinkState::NoReply),
+                Some(IpadLinkState::NoReply | IpadLinkState::Lost) => {}
+            }
+        }
+        self.unanswered = self.unanswered.saturating_add(1);
+        self.last_query = Some(Instant::now());
+        self.ask(&["/Console/Name/?"]).await;
+    }
+
+    async fn ask(&self, queries: &[&str]) {
+        for query in queries {
+            if let Err(e) = self.sender.send(query, vec![]).await {
+                debug!(query, "Mode 2: query not sent: {e}");
+            }
+        }
+    }
 }
 
 /// Mode 3: Two-socket iPad proxy.
@@ -121,7 +264,7 @@ pub async fn connect_mode3_proxy(
     cancel: tokio_util::sync::CancellationToken,
     interface_name: Option<String>,
     osc_log: Option<OscLog>,
-) -> Result<IpadSender, IpadConnectionError> {
+) -> std::io::Result<IpadSender> {
     info!(
         %console_ipad_addr,
         %local_console_addr,
@@ -147,7 +290,7 @@ pub async fn connect_mode3_proxy(
     // Engine-originated sends (snapshot/gang/macro writes to the console) are
     // logged as iPad → Console; the proxy's own forwards are logged in
     // `log_and_capture_packet`.
-    let mut ipad_sender = IpadSender::from_socket(console_socket.clone(), console_ipad_addr);
+    let mut ipad_sender = IpadSender::for_connection(&console_socket, console_ipad_addr);
     ipad_sender.set_log(osc_log.clone());
 
     // Socket 2: iPad-side (daemon ↔ iPad) — raw UDP, interface-bound.
@@ -278,13 +421,19 @@ async fn ipad_state_mirror_loop(
     daemon: DaemonState,
     osc_log: Option<OscLog>,
     cancel: CancellationToken,
+    mut link: IpadLink,
 ) {
     info!("iPad state mirror loop started");
+    let mut tick = tokio::time::interval(LINK_TICK);
     loop {
         // `biased`: once cancelled, stop even if messages are still queued.
         let msg = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
+            _ = tick.tick() => {
+                link.tick(&daemon).await;
+                continue;
+            }
             msg = rx.recv() => match msg {
                 Some(msg) => msg,
                 None => break,
@@ -294,6 +443,7 @@ async fn ipad_state_mirror_loop(
             debug!(path = %msg.path, "iPad mirror: dropped (offline mode)");
             continue;
         }
+        link.heard().await;
         // Validate channel numbers against the live config so a buggy /
         // mis-configured peer can't pollute the mirror with bogus channels.
         let config_snapshot = daemon.state.read().await.config.clone();
@@ -631,20 +781,6 @@ fn flatten_packet(packet: rosc::OscPacket) -> Vec<ReceivedOscMessage> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn error_display() {
-        let io_err = IpadConnectionError::Io(std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "refused",
-        ));
-        assert!(io_err.to_string().contains("refused"));
-
-        let hs_err = IpadConnectionError::Handshake(ipad_handshake::HandshakeError::Timeout {
-            phase: "config".into(),
-        });
-        assert!(hs_err.to_string().contains("config"));
-    }
-
     /// After Disconnect the Mode 2 mirror loop must stop, even while messages
     /// keep arriving. It used to run forever, writing the mirror and
     /// propagating through the old senders (audit H2).
@@ -662,7 +798,20 @@ mod tests {
             crate::console::connection::test_support::daemon_with_state(state.clone()).await;
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(ipad_state_mirror_loop(rx, daemon, None, cancel.clone()));
+        let link = IpadLink::new(
+            IpadSender::from_socket(
+                Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                "127.0.0.1:9".parse().unwrap(),
+            ),
+            Box::new(|_| {}),
+        );
+        let task = tokio::spawn(ipad_state_mirror_loop(
+            rx,
+            daemon,
+            None,
+            cancel.clone(),
+            link,
+        ));
 
         let fader = |db: f32| ReceivedOscMessage {
             path: "/Input_Channels/1/fader".into(),
@@ -694,5 +843,166 @@ mod tests {
             state.read().await.get(&addr),
             Some(&ParameterValue::Float(-10.0))
         );
+    }
+
+    /// A desk's iPad port on loopback that answers name and mode queries while
+    /// `on`, and the Mode 2 link to it.
+    struct Desk {
+        on: Arc<AtomicBool>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        daemon: DaemonState,
+        reports: mpsc::UnboundedReceiver<IpadLinkState>,
+        cancel: CancellationToken,
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl Desk {
+        async fn connect(on: bool, offline: bool) -> Self {
+            use rosc::{OscMessage, OscPacket, OscType};
+            let on = Arc::new(AtomicBool::new(on));
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let cancel = CancellationToken::new();
+            let (on2, asked2, stop) = (on.clone(), asked.clone(), cancel.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, from) = tokio::select! {
+                        () = stop.cancelled() => return,
+                        r = socket.recv_from(&mut buf) => match r {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        },
+                    };
+                    let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n])
+                    else {
+                        continue;
+                    };
+                    asked2.lock().unwrap().push(m.addr.clone());
+                    let args = match m.addr.as_str() {
+                        "/Console/Name/?" => vec![OscType::String("S21 S21-1".into())],
+                        "/Console/Aux_Outputs/modes/?" => vec![OscType::Int(1), OscType::Int(2)],
+                        _ => continue,
+                    };
+                    if !on2.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let answer = OscPacket::Message(OscMessage {
+                        addr: m.addr.trim_end_matches("/?").to_string(),
+                        args,
+                    });
+                    let _ = socket
+                        .send_to(&rosc::encoder::encode(&answer).unwrap(), from)
+                        .await;
+                }
+            });
+            let state = Arc::new(tokio::sync::RwLock::new(
+                crate::model::state::ConsoleState::new(Default::default()),
+            ));
+            let daemon = crate::console::connection::test_support::daemon_with_state(state).await;
+            daemon.offline_mode.store(offline, Ordering::Relaxed);
+            let (tx, reports) = mpsc::unbounded_channel();
+            connect_mode2(
+                addr,
+                "127.0.0.1:0".parse().unwrap(),
+                daemon.clone(),
+                cancel.clone(),
+                None,
+                None,
+                Box::new(move |s| {
+                    let _ = tx.send(s);
+                }),
+            )
+            .await
+            .unwrap();
+            Self {
+                on,
+                asked,
+                daemon,
+                reports,
+                cancel,
+            }
+        }
+
+        async fn report(&mut self) -> IpadLinkState {
+            tokio::time::timeout(Duration::from_secs(20), self.reports.recv())
+                .await
+                .expect("the link reported a change")
+                .unwrap()
+        }
+
+        /// The desk has told the app its two aux modes.
+        async fn modes_known(&self) {
+            for _ in 0..100 {
+                if self.daemon.state.read().await.config.mix_output_modes.len() == 2 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the aux modes were not read");
+        }
+    }
+
+    /// Audit console-link-4: a silent iPad port was reported as connected.
+    #[tokio::test]
+    async fn a_silent_ipad_port_is_reported_and_read_once_it_answers() {
+        let mut desk = Desk::connect(false, false).await;
+        assert_eq!(desk.report().await, IpadLinkState::NoReply);
+        desk.on.store(true, Ordering::Relaxed);
+        assert_eq!(desk.report().await, IpadLinkState::Answering);
+        desk.modes_known().await;
+    }
+
+    /// Audit console-link-4: nothing watched the link after the handshake.
+    #[tokio::test]
+    async fn an_ipad_link_that_drops_is_noticed() {
+        use crate::model::channel::ChannelId;
+        use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
+        let mut desk = Desk::connect(true, false).await;
+        assert_eq!(desk.report().await, IpadLinkState::Answering);
+        desk.modes_known().await;
+
+        let addr = |parameter| ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter,
+        };
+        let (gain, fader) = (addr(ParameterPath::AnalogGain), addr(ParameterPath::Fader));
+        for a in [&gain, &fader] {
+            let mut s = desk.daemon.state.write().await;
+            s.update(a.clone(), ParameterValue::Float(3.0));
+        }
+
+        // An idle desk that answers is not reported: more than the time it
+        // takes to call the link lost.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(desk.reports.try_recv().is_err());
+
+        desk.on.store(false, Ordering::Relaxed);
+        assert_eq!(desk.report().await, IpadLinkState::Lost);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The preamp gain may have moved unseen; GP OSC still has the fader.
+        assert!(!desk.daemon.mirror_sync().is_trusted(&gain));
+        assert!(desk.daemon.mirror_sync().is_trusted(&fader));
+
+        desk.on.store(true, Ordering::Relaxed);
+        assert_eq!(desk.report().await, IpadLinkState::Answering);
+    }
+
+    /// Offline, nothing is sent, so silence says nothing about the desk.
+    #[tokio::test]
+    async fn an_offline_ipad_link_is_not_called_silent() {
+        let mut desk = Desk::connect(true, true).await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(desk.reports.try_recv().is_err());
+        assert!(desk.asked.lock().unwrap().is_empty());
+        desk.daemon.offline_mode.store(false, Ordering::Relaxed);
+        assert_eq!(desk.report().await, IpadLinkState::Answering);
+        desk.modes_known().await;
     }
 }

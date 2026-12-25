@@ -270,6 +270,8 @@ pub enum UiEvent {
         from: String,
         save_path: String,
         conn: Option<Box<crate::persistence::show_file::ConnectionSettings>>,
+        /// The console family the show was saved for.
+        family: crate::model::family::ConsoleFamily,
         recall: crate::model::recall_scope::ConsoleRecallConfig,
         parameter_safe: crate::model::parameter_safe::ParameterSafe,
         cue_list_window: Option<crate::persistence::show_file::WindowPlacement>,
@@ -311,6 +313,13 @@ pub enum UiEvent {
     },
     IpadConnected,
     IpadConnectionFailed(String),
+    /// Mode 2: the console's iPad port doesn't answer. `lost`: it did before.
+    IpadSilent {
+        lost: bool,
+    },
+    /// GO, Prev or a cue's own Fire was asked for with no engine to carry it
+    /// out: no connection, or one still being set up.
+    CueNotFired,
     FadeProgress {
         cue_number: f32,
         progress: f32,

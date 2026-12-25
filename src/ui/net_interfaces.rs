@@ -185,6 +185,10 @@ pub fn interface_for_ip(ip: &str) -> Option<String> {
 ///
 /// On macOS: uses `IP_BOUND_IF` with the interface index.
 /// On Linux: uses `SO_BINDTODEVICE` with the interface name.
+///
+/// A port in use is an error. `SO_REUSEADDR` used to be set, and on a UDP
+/// socket it lets a second copy of the app take the port, and the packets,
+/// from the first without either of them noticing.
 pub async fn create_bound_udp_socket(
     bind_addr: SocketAddr,
     interface_name: Option<&str>,
@@ -204,7 +208,38 @@ pub async fn create_bound_udp_socket_buffered(
     create_bound_udp_socket_inner(bind_addr, interface_name, Some(buffer_bytes)).await
 }
 
+/// How long a bind waits for a port in use, and how often it tries. The
+/// connection just closed lets go of its ports a moment after Disconnect.
+const PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const PORT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
 async fn create_bound_udp_socket_inner(
+    bind_addr: SocketAddr,
+    interface_name: Option<&str>,
+    buffer_bytes: Option<usize>,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    let give_up = tokio::time::Instant::now() + PORT_WAIT;
+    loop {
+        match try_bind_udp_socket(bind_addr, interface_name, buffer_bytes) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if tokio::time::Instant::now() >= give_up {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "UDP port {} is already in use on this computer, by another \
+                             program or a second S21 HiJack",
+                            bind_addr.port()
+                        ),
+                    ));
+                }
+                tokio::time::sleep(PORT_RETRY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn try_bind_udp_socket(
     bind_addr: SocketAddr,
     interface_name: Option<&str>,
     buffer_bytes: Option<usize>,
@@ -248,7 +283,6 @@ async fn create_bound_udp_socket_inner(
         }
     }
 
-    socket.set_reuse_address(true)?;
     socket.bind(&bind_addr.into())?;
     socket.set_nonblocking(true)?;
 
@@ -318,6 +352,63 @@ fn set_interface_binding(_socket: &socket2::Socket, interface_name: &str) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit console-link-7: a second app on the same port gets an error
+    /// instead of the first one's packets.
+    #[tokio::test]
+    async fn a_port_in_use_is_refused() {
+        let any = "0.0.0.0:0".parse().unwrap();
+        let first = create_bound_udp_socket(any, None).await.unwrap();
+        let taken = first.local_addr().unwrap();
+        let second = create_bound_udp_socket(taken, None).await;
+        let e = second.expect_err("the port is in use");
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(e.to_string().contains(&taken.port().to_string()), "{e}");
+    }
+
+    /// The port of a connection being closed is waited for.
+    #[tokio::test]
+    async fn a_port_about_to_be_released_is_waited_for() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let first = create_bound_udp_socket(any, None).await.unwrap();
+        let addr = first.local_addr().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(first);
+        });
+        create_bound_udp_socket(addr, None).await.unwrap();
+    }
+
+    /// A sender still held after Disconnect, by a macro or a fade, must not
+    /// keep the port from the next Connect.
+    #[tokio::test]
+    async fn a_sender_kept_after_disconnect_does_not_hold_the_port() {
+        use tokio_util::sync::CancellationToken;
+        let desk = "127.0.0.1:9".parse().unwrap();
+        let local = "127.0.0.1:0".parse().unwrap();
+
+        let socket = create_bound_udp_socket(local, None).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+
+        let cancel = CancellationToken::new();
+        let gp = crate::osc::client::OscClient::new(addr, desk, None)
+            .await
+            .unwrap();
+        let (gp, _rx) = gp.into_parts_with_log(None, cancel.clone());
+        cancel.cancel();
+        let cancel = CancellationToken::new();
+        let pad = crate::osc::ipad_client::IpadClient::new(addr, desk, None)
+            .await
+            .expect("the GP sender holds the port");
+        let (pad, _rx) = pad.into_parts_with_cancel(cancel.clone());
+        assert!(gp.send("/console/ping", vec![]).await.is_err());
+        cancel.cancel();
+        create_bound_udp_socket(addr, None)
+            .await
+            .expect("the iPad sender holds the port");
+        assert!(pad.send("/Console/Name/?", vec![]).await.is_err());
+    }
 
     /// Prints what the OS reports (run with `--nocapture`); asserts only that
     /// loopback and link-local never make it into the list.

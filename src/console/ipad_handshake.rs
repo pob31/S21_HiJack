@@ -5,6 +5,7 @@ use tokio::time;
 use tracing::{debug, info, warn};
 
 use crate::model::config::ConsoleConfig;
+use crate::model::parameter::ParameterAddress;
 use crate::osc::client::ReceivedOscMessage;
 use crate::osc::ipad_client::IpadSender;
 use crate::osc::ipad_parse::{self, BankData, IpadConfigMessage, ParsedIpadMessage};
@@ -25,6 +26,9 @@ pub struct HandshakeResult {
     /// actually reachable. Pad-only connections use it to decide whether to
     /// report a live link or stay in `Connecting`.
     pub responses_seen: u32,
+    /// Controls the console reported meanwhile. The handshake doesn't act on
+    /// them.
+    pub params_seen: Vec<ParameterAddress>,
 }
 
 /// Tuning for [`perform_handshake_with`].
@@ -165,6 +169,7 @@ pub async fn perform_handshake_with(
     let mut current_snapshot: Option<i32> = None;
     let mut layout_banks = Vec::new();
     let mut responses_seen = 0u32;
+    let mut params_seen = Vec::new();
 
     // Phase 1: Send config queries
     info!("iPad handshake: sending config queries...");
@@ -219,6 +224,7 @@ pub async fn perform_handshake_with(
                         config_responses += 1;
                         responses_seen += 1;
                     }
+                    ParsedIpadMessage::ParameterUpdate(addr, _) => params_seen.push(addr),
                     _ => {
                         debug!(path = msg.path, "Handshake: ignoring non-config message");
                     }
@@ -276,6 +282,7 @@ pub async fn perform_handshake_with(
                             apply_config_message(&mut config, &cfg_msg);
                             responses_seen += 1;
                         }
+                        ParsedIpadMessage::ParameterUpdate(addr, _) => params_seen.push(addr),
                         _ => {
                             debug!(path = msg.path, "Handshake banks: ignoring message");
                         }
@@ -303,6 +310,7 @@ pub async fn perform_handshake_with(
         layout_banks,
         current_snapshot,
         responses_seen,
+        params_seen,
     })
 }
 
@@ -316,9 +324,12 @@ pub async fn perform_handshake_with(
 pub(crate) fn apply_config_message(config: &mut ConsoleConfig, msg: &IpadConfigMessage) {
     match msg {
         IpadConfigMessage::ConsoleName { name, serial } => {
+            // The Mode 2 link asks for it again and again.
+            if config.console_name != *name || config.console_serial != *serial {
+                info!(name, serial, "Console identified");
+            }
             config.console_name = name.clone();
             config.console_serial = serial.clone();
-            info!(name, serial, "Console identified");
         }
         IpadConfigMessage::SessionFilename(filename) => {
             config.session_filename = filename.clone();

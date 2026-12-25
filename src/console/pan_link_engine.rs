@@ -16,7 +16,8 @@
 //!
 //! Stereo / mono filter: mix-output buses must be stereo to be
 //! pan-linkable in Mode 2 / Mode 3 (iPad protocol active), since
-//! that's where the bus mode is discoverable. In Mode 1 (GP OSC only)
+//! that's where the bus mode is discoverable; one whose mode has not been
+//! reported counts as stereo. In Mode 1 (GP OSC only)
 //! the desk doesn't expose channel mode, so the auto-detection is
 //! bypassed and every aux is allowed. The operator can override on a
 //! per-aux basis via `PanLinkBindings.mono_overrides` — useful both
@@ -279,7 +280,8 @@ impl PanLinkEngine {
         // mode of mix-output buses isn't reported, so we can't tell
         // mono from stereo — assume stereo and let the operator decide
         // by binding (or not) in the Pan Link tab. Mode 2 / Mode 3
-        // (iPad protocol active) still enforces the stereo filter.
+        // (iPad protocol active) still enforces the stereo filter, for
+        // the buses whose mode the console has reported.
         let assume_all_stereo = !self.tx.has_pad();
 
         let mut writes: Vec<(ParameterAddress, ParameterValue)> = Vec::new();
@@ -298,7 +300,7 @@ impl PanLinkEngine {
                     || idx0
                         .and_then(|i| mix_modes.get(i))
                         .map(|m| *m == ChannelMode::Stereo)
-                        .unwrap_or(false);
+                        .unwrap_or(true);
                 if !is_stereo {
                     continue;
                 }
@@ -578,6 +580,22 @@ mod tests {
             .compute_pan_writes(&pan_addr(1), &ParameterValue::Float(0.5))
             .await;
         assert!(writes.is_empty());
+    }
+
+    /// Audit console-link-4: with the iPad port silent and no modes in the
+    /// show, pan link skipped every aux without a word.
+    #[tokio::test]
+    async fn an_aux_with_no_reported_mode_counts_as_stereo() {
+        let mut engine = make_engine();
+        attach_dummy_ipad_sender(&mut engine).await;
+        engine.state.write().await.config.mix_output_modes = Vec::new();
+        engine.bindings.write().await.set_active(1, 5, true);
+
+        let writes = engine
+            .compute_pan_writes(&pan_addr(1), &ParameterValue::Float(0.5))
+            .await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, send_pan_addr(1, 5));
     }
 
     #[tokio::test]

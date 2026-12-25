@@ -28,7 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -174,7 +174,9 @@ impl Args {
 }
 
 fn main() {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli_overrides = cli_overrides(&args, &matches);
 
     // Translator helper: print the English help-bubble template as JSON and
     // exit before any logging, so stdout carries only the template — redirect
@@ -255,7 +257,28 @@ fn main() {
         let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         runtime.block_on(run_headless(args));
     } else {
-        run_ui(args);
+        run_ui(args, cli_overrides);
+    }
+}
+
+/// The connection flags typed on the command line, as opposed to their
+/// defaults: in the GUI they win over the settings of the show given with them.
+fn cli_overrides(args: &Args, matches: &clap::ArgMatches) -> ui::setup_tab::CliOverrides {
+    let given = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    // `--ipad-port 0` means "not set".
+    let ipad_port = (given("ipad_port") && args.ipad_port > 0).then_some(args.ipad_port);
+    ui::setup_tab::CliOverrides {
+        console_ip: given("console_ip").then(|| args.console_ip.clone()),
+        console_port: given("console_port").then_some(args.console_port),
+        local_port: given("local_port").then_some(args.local_port),
+        trigger_port: given("trigger_port").then_some(args.trigger_port),
+        operating_mode: given("mode")
+            .then(|| OperatingMode::from_cli(&args.mode))
+            .flatten(),
+        ipad_ip: args.ipad_ip.clone(),
+        ipad_send_port: args.ipad_send_port.or(ipad_port),
+        ipad_receive_port: args.ipad_receive_port.or(ipad_port),
+        monitor_port: given("monitor_port").then_some(args.monitor_port),
     }
 }
 
@@ -650,15 +673,12 @@ async fn run_headless(args: Args) {
                     daemon.clone(),
                     cancel_token.clone(),
                     None,
-                    None, // headless: no OSC Log
+                    None,             // headless: no OSC Log
+                    Box::new(|_| {}), // the log has it
                 )
                 .await
                 {
-                    Ok((ipad_sender, result)) => {
-                        info!(
-                            name = %result.config.console_name,
-                            "Mode 2: iPad protocol connected"
-                        );
+                    Ok(ipad_sender) => {
                         ipad_sender_for_monitor = Some(ipad_sender.clone());
                         snapshot_engine.set_ipad_sender(Some(ipad_sender));
                     }
@@ -950,7 +970,7 @@ async fn run_headless(args: Args) {
 }
 
 /// Run with the egui UI.
-fn run_ui(args: Args) {
+fn run_ui(args: Args, cli_overrides: ui::setup_tab::CliOverrides) {
     let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
 
     let mode = OperatingMode::from_cli(&args.mode).unwrap_or_default();
@@ -969,6 +989,7 @@ fn run_ui(args: Args) {
         prefs,
         runtime.handle().clone(),
         args.show_file.clone(),
+        cli_overrides,
     );
 
     // Load the app icon. Embedded at compile time so the binary is
@@ -1059,6 +1080,56 @@ mod tests {
         show.connection.godot_ip = "10.0.0.7".into();
         show.connection.godot_port = 9010;
         show
+    }
+
+    /// Audit x-gaps-3: a flag typed on the command line wins over the show
+    /// given with it; a flag left at its default doesn't.
+    #[test]
+    fn flags_typed_with_a_show_win_over_it() {
+        let overrides = |argv: &[&str]| {
+            let matches = Args::command().get_matches_from(argv);
+            cli_overrides(&Args::from_arg_matches(&matches).unwrap(), &matches)
+        };
+        let show = || {
+            let mut conn = go_dot_show().connection;
+            conn.console_ip = "10.0.0.5".into();
+            conn.console_gp_port = 8024;
+            conn.monitor_port = 8026;
+            conn
+        };
+
+        let mut conn = show();
+        assert!(
+            overrides(&["s21_hijack", "gig"])
+                .apply(&mut conn)
+                .is_empty()
+        );
+        assert_eq!(conn.console_ip, "10.0.0.5");
+
+        let argv = [
+            "s21_hijack",
+            "--console-ip",
+            "192.168.1.10",
+            "--mode",
+            "mode2",
+            "--monitor-port",
+            "0",
+            "--ipad-port",
+            "8030",
+            // Typed, though it is the default.
+            "--trigger-port",
+            "53001",
+            "gig",
+        ];
+        let mut conn = show();
+        conn.trigger_port = 53005;
+        let names = overrides(&argv).apply(&mut conn);
+        assert_eq!(names.len(), 6, "{names:?}");
+        assert_eq!(conn.console_ip, "192.168.1.10");
+        assert_eq!(conn.operating_mode, OperatingMode::Mode2);
+        assert_eq!((conn.monitor_port, conn.trigger_port), (0, 53001));
+        assert_eq!((conn.ipad_send_port, conn.ipad_receive_port), (8030, 8030));
+        assert_eq!(conn.console_gp_port, 8024, "not on the command line");
     }
 
     /// Headless declares only for a Go.dot show, with the show's address

@@ -446,6 +446,7 @@ impl HiJackApp {
         prefs: AppPreferences,
         runtime: tokio::runtime::Handle,
         show_file: Option<std::path::PathBuf>,
+        cli_overrides: super::setup_tab::CliOverrides,
     ) -> Self {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
 
@@ -464,6 +465,7 @@ impl HiJackApp {
         if let Some(path) = show_file {
             // Queue an auto-load on the first frame the Setup tab draws. The
             // path field is filled once the load succeeds (audit M6).
+            setup.cli_overrides = Some((path.display().to_string(), cli_overrides));
             setup.pending_initial_load = Some(path);
         }
 
@@ -983,6 +985,46 @@ impl HiJackApp {
         self.capture_confirm = Some(cc);
     }
 
+    /// Take a loaded show's network settings into Setup. A live connection
+    /// stays as it is, except that the cues' Go.dot triggers go to this show's
+    /// Go.dot from now on.
+    fn take_show_connection(&mut self, conn: &crate::persistence::show_file::ConnectionSettings) {
+        super::setup_tab::apply_connection_settings(&mut self.setup, conn);
+        self.trigger_dispatcher
+            .set_godot_target(super::setup_tab::godot_trigger_target(&self.setup));
+    }
+
+    /// What the operator has to know about the connection after opening a show
+    /// saved for `family`.
+    fn show_connection_notes(&self, family: crate::model::family::ConsoleFamily) -> Vec<String> {
+        let mut notes = Vec::new();
+        if family != self.setup.console_family {
+            notes.push(format!(
+                "This show was saved for {}; Connect uses {}, as set here",
+                family.label(),
+                self.setup.console_family.label()
+            ));
+        }
+        if self.connected.load(Ordering::Relaxed) && super::setup_tab::needs_reconnect(&self.setup)
+        {
+            notes.push("Reconnect to apply this show's connection settings".into());
+        }
+        notes
+    }
+
+    /// Report progress on the Setup status line, unless it holds a warning:
+    /// "Trigger listener failed" was gone a moment later, under "Connected".
+    fn report_progress(&mut self, text: &str) {
+        if self
+            .setup
+            .status_message
+            .as_ref()
+            .is_none_or(|m| m.help.is_none())
+        {
+            self.setup.status_message = Some(text.into());
+        }
+    }
+
     /// Move any engine handles produced by the connect-console task into the
     /// per-tab fields. Called each frame before draining UI events so that a
     /// `ConnectionEstablished` event arriving in the same frame finds the
@@ -1167,7 +1209,7 @@ impl HiJackApp {
                         continue;
                     }
                     self.connected.store(true, Ordering::Relaxed);
-                    self.setup.status_message = Some("Connected to console".into());
+                    self.report_progress("Connected to console");
                 }
                 UiEvent::ConnectionFailed { token, message } => {
                     if token.is_cancelled() {
@@ -1210,6 +1252,7 @@ impl HiJackApp {
                         slot.take();
                     }
                     self.setup.ipad_connected = false;
+                    self.setup.ipad_silent = false;
                     self.setup.status_message = Some("Disconnected".into());
                     self.monitor.monitor_server_running = false;
                     self.monitor.web_server_running = false;
@@ -1365,7 +1408,8 @@ impl HiJackApp {
                 UiEvent::ShowFileLoaded {
                     from,
                     save_path,
-                    conn,
+                    mut conn,
+                    family,
                     recall,
                     parameter_safe,
                     cue_list_window,
@@ -1374,14 +1418,22 @@ impl HiJackApp {
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
                         format!("Opened {from}"),
                     ));
-                    self.setup.status_message = Some(
-                        if from == save_path {
-                            format!("Loaded: {from}")
-                        } else {
-                            format!("Recovered from {from}. Save writes to {save_path}")
+                    let mut status = if from == save_path {
+                        format!("Loaded: {from}")
+                    } else {
+                        format!("Recovered from {from}. Save writes to {save_path}")
+                    };
+                    // Flags given with the show on the command line win over
+                    // what it holds, but not over the next show opened.
+                    if let Some((path, flags)) = self.setup.cli_overrides.take()
+                        && path == save_path
+                        && let Some(conn) = &mut conn
+                    {
+                        let names = flags.apply(conn);
+                        if !names.is_empty() {
+                            status += &format!(". From the command line: {}", names.join(", "));
                         }
-                        .into(),
-                    );
+                    }
                     // Only now does the path change (audit M6).
                     self.setup.show_file_path = save_path;
                     self.setup.cue_list_window.set_from_show(cue_list_window);
@@ -1422,61 +1474,7 @@ impl HiJackApp {
                             .set(c.effective_sync_direction());
                     }
                     if let Some(conn) = conn {
-                        if !conn.local_ip.is_empty() {
-                            self.setup.local_ip = conn.local_ip;
-                        }
-                        if !conn.console_ip.is_empty() {
-                            self.setup.console_ip = conn.console_ip;
-                        }
-                        if conn.console_gp_port > 0 {
-                            self.setup.console_port = conn.console_gp_port.to_string();
-                        }
-                        if conn.local_gp_port > 0 {
-                            self.setup.local_port = conn.local_gp_port.to_string();
-                        }
-                        if conn.trigger_port > 0 {
-                            self.setup.trigger_port = conn.trigger_port.to_string();
-                        }
-                        self.setup.operating_mode = conn.operating_mode;
-                        if !conn.ipad_ip.is_empty() {
-                            self.setup.ipad_ip = conn.ipad_ip;
-                        }
-                        if conn.ipad_send_port > 0 {
-                            self.setup.ipad_console_port = conn.ipad_send_port.to_string();
-                        }
-                        if conn.ipad_receive_port > 0 {
-                            self.setup.ipad_local_port = conn.ipad_receive_port.to_string();
-                        }
-                        if conn.ipad_listen_port > 0 {
-                            self.setup.ipad_listen_port = conn.ipad_listen_port.to_string();
-                        }
-                        if conn.ipad_reply_port > 0 {
-                            self.setup.ipad_reply_port = conn.ipad_reply_port.to_string();
-                        }
-                        if conn.monitor_port > 0 {
-                            self.setup.monitor_port = conn.monitor_port.to_string();
-                        }
-                        if !conn.qlab_ip.is_empty() {
-                            self.setup.qlab_ip = conn.qlab_ip;
-                        }
-                        if conn.qlab_port > 0 {
-                            self.setup.qlab_port = conn.qlab_port.to_string();
-                        }
-                        if conn.qlab_patch_app > 0 {
-                            self.setup.qlab_patch_app = conn.qlab_patch_app.to_string();
-                        }
-                        if conn.qlab_patch_console > 0 {
-                            self.setup.qlab_patch_console = conn.qlab_patch_console.to_string();
-                        }
-                        // Always taken from the show: a show from before the
-                        // toggle is a QLab show, whatever the last one was.
-                        self.setup.cueing_system = conn.cueing_system;
-                        if !conn.godot_ip.is_empty() {
-                            self.setup.godot_ip = conn.godot_ip;
-                        }
-                        if conn.godot_port > 0 {
-                            self.setup.godot_port = conn.godot_port.to_string();
-                        }
+                        self.take_show_connection(&conn);
                         // One-time migration: pacing used to live on
                         // the show file. If the user opens an old show
                         // and prefs has no pacing yet, adopt the show's
@@ -1492,14 +1490,6 @@ impl HiJackApp {
                         let pace_to_save =
                             self.send_pace_us.load(std::sync::atomic::Ordering::Relaxed);
                         self.setup.send_pace_us = pace_to_save;
-                        self.setup.monitor_allow_cidrs = conn.monitor_allow_cidrs;
-                        self.setup.trigger_allow_cidrs = conn.trigger_allow_cidrs;
-                        self.setup.web_port = if conn.web_port > 0 {
-                            conn.web_port.to_string()
-                        } else {
-                            String::new()
-                        };
-                        self.setup.web_allow_cidrs = conn.web_allow_cidrs;
                         self.setup.ui_mode = conn.ui_mode;
                         // Mirror the loaded mode to app preferences so a later
                         // launch (without a show file) starts in this mode.
@@ -1529,6 +1519,15 @@ impl HiJackApp {
                             tracing::warn!(error = %e, "Failed to save app preferences after show load");
                         }
                     }
+                    let notes = self.show_connection_notes(family);
+                    self.setup.status_message = Some(if notes.is_empty() {
+                        status.into()
+                    } else {
+                        StatusMessage::with_help(
+                            format!("{status}. {}", notes.join(". ")),
+                            HelpKey::SetupWarnShowConnection,
+                        )
+                    });
                     if recovered {
                         // Saves still go to the corrupt original, so this
                         // content isn't saved anywhere yet: leaving must ask
@@ -1644,7 +1643,38 @@ impl HiJackApp {
                 }
                 UiEvent::IpadConnected => {
                     self.setup.ipad_connected = true;
-                    self.setup.status_message = Some("iPad protocol connected".into());
+                    self.setup.ipad_silent = false;
+                    self.report_progress("iPad protocol connected");
+                }
+                UiEvent::IpadSilent { lost } => {
+                    self.setup.ipad_connected = false;
+                    self.setup.ipad_silent = true;
+                    self.setup.status_message = Some(StatusMessage::with_help(
+                        if lost {
+                            "The console's iPad port has stopped answering"
+                        } else {
+                            "No reply from the console's iPad port"
+                        },
+                        HelpKey::SetupWarnIpadSilent,
+                    ));
+                }
+                UiEvent::CueNotFired => {
+                    let why = if self.cancel_token.is_some() {
+                        "still connecting to the console"
+                    } else {
+                        "not connected to a console"
+                    };
+                    // Not over a failed save, which has to stay until read.
+                    if self
+                        .setup
+                        .show_file_toast
+                        .as_ref()
+                        .is_none_or(|t| t.kind != super::setup_tab::ShowFileToastKind::Failed)
+                    {
+                        self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::notice(
+                            format!("Cue not fired: {why}"),
+                        ));
+                    }
                 }
                 UiEvent::IpadConnectionFailed(msg) => {
                     self.setup.ipad_connected = false;
@@ -1668,7 +1698,7 @@ impl HiJackApp {
                 }
                 UiEvent::MonitorServerStarted => {
                     self.monitor.monitor_server_running = true;
-                    self.setup.status_message = Some("Monitor server started".into());
+                    self.report_progress("Monitor server started");
                 }
                 UiEvent::MonitorServerFailed(msg) => {
                     self.monitor.monitor_server_running = false;
@@ -1679,7 +1709,7 @@ impl HiJackApp {
                 }
                 UiEvent::WebServerStarted => {
                     self.monitor.web_server_running = true;
-                    self.setup.status_message = Some("Web monitor server started".into());
+                    self.report_progress("Web monitor server started");
                 }
                 UiEvent::WebServerFailed(msg) => {
                     self.monitor.web_server_running = false;
@@ -2126,7 +2156,9 @@ impl HiJackApp {
     /// is repainted from the new show's buttons: `sync_streamdeck_target`
     /// only reconnects when the device changes, so the same deck kept the old
     /// show's labels. The desk changes marked dirty and the last recall's
-    /// undo belonged to the old show too.
+    /// undo belonged to the old show too, and so did the record of palettes
+    /// the desk already has: another version of the same show has the same
+    /// palette ids, and revisions start at 0 with every load.
     fn after_show_switch(&self) {
         if let Some(device) = self.stream_deck_engine.connected_device() {
             let labels = self.streamdeck_resize_and_collect_labels(device.key_count as usize);
@@ -2134,6 +2166,9 @@ impl HiJackApp {
         }
         let dirty = self.dirty_tracker.clone();
         let engine = self.snapshot_engine.clone();
+        if let Some(engine) = &engine {
+            engine.clear_last_sent_palettes();
+        }
         self.runtime.spawn(async move {
             dirty.write().await.clear();
             if let Some(engine) = engine {
@@ -2477,7 +2512,11 @@ impl HiJackApp {
             return;
         };
         let age = toast.since.elapsed();
-        if toast.kind == ShowFileToastKind::Done && age >= DONE_FOR {
+        if matches!(
+            toast.kind,
+            ShowFileToastKind::Done | ShowFileToastKind::Notice
+        ) && age >= DONE_FOR
+        {
             self.setup.show_file_toast = None;
             return;
         }
@@ -2493,6 +2532,7 @@ impl HiJackApp {
             ),
             ShowFileToastKind::Busy => (toast.text.clone(), super::theme::label_color()),
             ShowFileToastKind::Done => (format!("✔ {}", toast.text), super::theme::ACCENT_GREEN),
+            ShowFileToastKind::Notice => (toast.text.clone(), super::theme::TEXT_WARNING),
             ShowFileToastKind::Failed => (format!("✖ {}", toast.text), super::theme::TEXT_WARNING),
         };
         let failed = toast.kind == ShowFileToastKind::Failed;
@@ -4569,6 +4609,7 @@ mod macro_step_tests {
             AppPreferences::default(),
             launch.handle().clone(),
             None,
+            Default::default(),
         );
         launch.shutdown_background();
         drop(release);
@@ -4687,5 +4728,177 @@ mod macro_step_tests {
         let (_, _, heard) = run(&mut app, palette_on(ChannelId::ControlGroup(1)));
         assert_eq!(heard, Vec::<String>::new());
         assert!(failure(&app).is_some_and(|m| m.contains("'Vox EQ' not sent")));
+    }
+
+    fn show_loaded(family: crate::model::family::ConsoleFamily) -> UiEvent {
+        // No connection settings: with them, the app would write this
+        // machine's preferences file.
+        UiEvent::ShowFileLoaded {
+            from: "a.s21show".into(),
+            save_path: "a.s21show".into(),
+            conn: None,
+            family,
+            recall: Default::default(),
+            parameter_safe: Default::default(),
+            cue_list_window: None,
+        }
+    }
+
+    /// Audit x-recall-1: palette revisions start at 0 with every load, so
+    /// after opening another version of the show a palette with new values
+    /// looked like the one the desk already had.
+    #[test]
+    fn opening_a_show_sends_its_palettes_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let desk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        let _in_runtime = rt.enter();
+        let (sender, _rx) = rt
+            .block_on(crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            ))
+            .unwrap()
+            .into_parts();
+        let engine = Arc::new(SnapshotEngine::new(
+            app.state.clone(),
+            sender,
+            app.send_pace_us.clone(),
+        ));
+        app.snapshot_engine = Some(engine.clone());
+
+        let channel = ChannelId::Input(5);
+        let palette = |db: f32| {
+            ChannelPalette::new(
+                "Vox EQ".into(),
+                channel.clone(),
+                &[PaletteKind::Eq],
+                std::collections::HashMap::from([(
+                    ParameterPath::EqBandGain(1),
+                    ParameterValue::Float(db),
+                )]),
+            )
+        };
+        let first = palette(3.0);
+        let id = first.id;
+        let mut snap = Snapshot::new(
+            "Vox".into(),
+            ScopeTemplate::new("s".into(), Vec::new()),
+            SnapshotData::new(),
+            crate::model::snapshot::SnapshotKind::ApplyOnRecall,
+        );
+        snap.palette_refs
+            .insert((channel.clone(), PaletteKind::Eq), id);
+        let cue = crate::model::snapshot::Cue::new(1.0, "one".into()).with_snapshot_id(snap.id);
+        let recall = |palette: ChannelPalette| {
+            let palettes = std::collections::HashMap::from([(id, palette)]);
+            rt.block_on(engine.recall_cue(&cue, Some(&snap), &palettes, false));
+            let mut buf = [0u8; 512];
+            let mut heard = 0;
+            while let Ok((n, _)) = desk.recv_from(&mut buf) {
+                let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+                heard += usize::from(format!("{p:?}").contains("/channel/5/eq/0/gain"));
+            }
+            heard
+        };
+        assert_eq!(recall(first.clone()), 1, "control: the first recall");
+        assert_eq!(recall(first.clone()), 0, "control: already on the desk");
+
+        // The show's other version: same palette, other values, revision 0.
+        let mut other = palette(-6.0);
+        other.id = id;
+        assert_eq!(other.content_rev(), first.content_rev());
+        app.ui_tx.send(show_loaded(Default::default())).unwrap();
+        app.drain_events();
+        assert_eq!(recall(other), 1);
+    }
+
+    /// Audit ui-main-3: the operator is told when the show is for another
+    /// family, and Setup keeps its own.
+    #[test]
+    fn a_show_for_another_family_is_pointed_out() {
+        use crate::model::family::ConsoleFamily;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        for (family, noted) in [
+            (ConsoleFamily::SSeries, false),
+            (ConsoleFamily::Quantum, true),
+        ] {
+            app.ui_tx.send(show_loaded(family)).unwrap();
+            app.drain_events();
+            let status = &app.setup.status_message.as_ref().unwrap().text;
+            assert_eq!(status.contains("was saved for"), noted, "{status}");
+            assert_eq!(app.setup.console_family, ConsoleFamily::SSeries);
+        }
+    }
+
+    /// Audit ui-main-15: a Go.dot show opened while connected takes over the
+    /// cues' Go.dot triggers, and says what needs a reconnect.
+    #[test]
+    fn a_show_opened_while_connected_moves_the_godot_triggers() {
+        use crate::persistence::show_file::CueingSystem;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let mut conn = super::super::setup_tab::connection_settings_from_setup(
+            &app.setup,
+            false,
+            Default::default(),
+        );
+        app.setup.live_connection = Some(conn.clone());
+        app.connected.store(true, Ordering::Relaxed);
+
+        // Only the next message to QLab uses this one.
+        conn.qlab_port = 53100;
+        app.take_show_connection(&conn);
+        assert_eq!(app.trigger_dispatcher.godot_target(), None);
+        assert!(app.show_connection_notes(Default::default()).is_empty());
+
+        conn.cueing_system = CueingSystem::GoDot;
+        conn.godot_ip = "10.0.0.7".into();
+        app.take_show_connection(&conn);
+        assert_eq!(
+            app.trigger_dispatcher.godot_target(),
+            Some(("10.0.0.7".into(), conn.godot_port))
+        );
+        let notes = app.show_connection_notes(Default::default());
+        assert!(notes[0].starts_with("Reconnect"), "{notes:?}");
+        // Opening a show leaves the connection alone.
+        assert!(app.connected.load(Ordering::Relaxed));
+    }
+
+    /// GO without an engine did nothing, silently.
+    #[test]
+    fn go_without_an_engine_says_so() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        app.cancel_token = Some(CancellationToken::new());
+        app.ui_tx.send(UiEvent::MacroFireGo).unwrap();
+        app.drain_events();
+        let toast = &app.setup.show_file_toast.as_ref().unwrap().text;
+        assert!(toast.contains("still connecting"), "{toast}");
+    }
+
+    /// "Connected" used to wipe a listener's failure off the status line.
+    #[test]
+    fn a_listener_failure_stays_on_the_status_line() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        app.setup.status_message = Some("Connecting...".into());
+        let events = [
+            UiEvent::TriggerListenerFailed("port 53001 in use".into()),
+            UiEvent::MonitorServerStarted,
+            UiEvent::ConnectionEstablished {
+                token: CancellationToken::new(),
+            },
+        ];
+        for event in events {
+            app.ui_tx.send(event).unwrap();
+        }
+        app.drain_events();
+        let status = &app.setup.status_message.as_ref().unwrap().text;
+        assert!(status.contains("53001"), "{status}");
     }
 }
