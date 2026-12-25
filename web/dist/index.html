@@ -211,6 +211,7 @@
         answers: false, unanswered: null,
         page: Date.now().toString(36) + Math.random().toString(36).slice(2), lastSent: new Map(), trailing: new Map(),
         faders: new Map(), // strip key / "master" -> fader controller
+        heldPans: new Map(), // pointer id -> [input, aux] of the pan it is on
       };
 
       // Whether moves reach the desk. If not, the controls are locked. A daemon
@@ -389,6 +390,8 @@
       }
       function renderLock() {
         const locked = !live();
+        // A disabled slider may never report the release.
+        if (locked) for (const id of [...S.heldPans.keys()]) releasePan(id);
         $("grid").classList.toggle("locked", locked);
         for (const c of document.querySelectorAll("#grid input, #grid button")) c.disabled = locked;
         const notice = $("notice");
@@ -440,6 +443,7 @@
         paintPan(pan, st.pan);
         pan.oninput = () => { const v = parseFloat(pan.value); paintPan(pan, v); setSend(input, aux, "pan", v); };
         pan.ondblclick = () => { paintPan(pan, 0); setSend(input, aux, "pan", 0); };
+        pan.onpointerdown = (e) => S.heldPans.set(e.pointerId, [input, aux]);
         panRow.append(panLbl, pan);
         const on = document.createElement("button"); on.className = "on" + (st.on ? " active" : ""); on.textContent = "ON";
         on.onclick = () => { const nv = !on.classList.contains("active"); on.classList.toggle("active", nv); setSendOn(input, aux, nv); };
@@ -456,13 +460,20 @@
         el.append(fader.el, mute);
         return el;
       }
+      // A pan under a finger keeps its own value, and catches up on release.
+      const panHeld = (input, aux) => [...S.heldPans.values()].some((p) => p[0] === input && p[1] === aux);
+      function releasePan(id) {
+        const held = S.heldPans.get(id);
+        if (held) { S.heldPans.delete(id); updateStrip(...held); }
+      }
+      for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, (e) => releasePan(e.pointerId));
       function updateStrip(input, aux) {
         if (aux !== S.activeAux) return;
         const k = sendKey(input, aux), el = document.querySelector('.strip[data-k="' + CSS.escape(k) + '"]');
         if (!el) return;
         const st = S.sends.get(k) || { level: OFF_DB, pan: 0, on: false };
         const f = S.faders.get(k); if (f) f.set(st.level);
-        const pan = el.querySelector("input.pan"); if (pan && document.activeElement !== pan) paintPan(pan, st.pan);
+        const pan = el.querySelector("input.pan"); if (pan && !panHeld(input, aux)) paintPan(pan, st.pan);
         el.querySelector("button.on").classList.toggle("active", st.on);
       }
       function renderMaster() {

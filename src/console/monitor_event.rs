@@ -153,8 +153,20 @@ async fn dispatch_udp(
             let ClientEndpoint::Udp(addr) = endpoint else {
                 return;
             };
-            // Order matches the legacy send_client_state: sends, input names,
-            // aux names, then aux strips.
+            // The auxes and inputs of the profile, in the operator's order, so
+            // the app can hide what is no longer in it. Older apps ignore them.
+            let auxes = snapshot.aux_strips.iter().map(|s| s.0);
+            let mut inputs: Vec<u16> = snapshot.sends.iter().map(|s| s.0).collect();
+            inputs.dedup(); // one run of sends per input
+            let ints = |list: Vec<u16>| list.into_iter().map(|n| OscType::Int(n.into())).collect();
+            let _ = sender
+                .send_to(addr, "/monitor/state/auxes", ints(auxes.collect()))
+                .await;
+            let _ = sender
+                .send_to(addr, "/monitor/state/inputs", ints(inputs))
+                .await;
+            // Then the legacy send_client_state order: sends, input names, aux
+            // names, then aux strips.
             let _ = sender.send_client_state(addr, &snapshot.sends).await;
             for (input, name) in &snapshot.input_names {
                 let _ = sender
@@ -472,6 +484,45 @@ mod tests {
         assert_eq!(
             msg(&recv_osc(&sock_b).await.unwrap()).0,
             "/monitor/state/send/7/1"
+        );
+    }
+
+    /// A snapshot starts with the profile's auxes and inputs in the operator's
+    /// order.
+    #[tokio::test]
+    async fn udp_snapshot_starts_with_the_ordered_channel_lists() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (sender, _rx) = MonitorServer::start("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        tokio::spawn(run_udp_fanout(
+            rx,
+            sender,
+            Arc::new(RwLock::new(MonitorManager::new())),
+        ));
+        let send = |input, aux| (input, aux, -10.0, 0.0, true);
+        tx.send(MonitorStateEvent::ClientState {
+            endpoint: ClientEndpoint::Udp(sock.local_addr().unwrap()),
+            snapshot: ClientStateSnapshot {
+                sends: vec![send(7, 3), send(7, 1), send(2, 3), send(2, 1)],
+                input_names: vec![],
+                aux_names: vec![],
+                aux_strips: vec![(3, 0.0, false), (1, 0.0, false)],
+            },
+        })
+        .unwrap();
+
+        for (path, list) in [
+            ("/monitor/state/auxes", [3, 1]),
+            ("/monitor/state/inputs", [7, 2]),
+        ] {
+            let got = recv_osc(&sock).await.expect("a snapshot");
+            assert_eq!(msg(&got), (path, &list.map(OscType::Int)[..]));
+        }
+        assert_eq!(
+            msg(&recv_osc(&sock).await.unwrap()).0,
+            "/monitor/state/send/7/3"
         );
     }
 

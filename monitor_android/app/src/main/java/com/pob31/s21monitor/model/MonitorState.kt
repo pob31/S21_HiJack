@@ -56,13 +56,20 @@ data class MonitorUiState(
     val console: String = "",
     val sends: Map<Pair<Int, Int>, SendState> = emptyMap(), // key = (input, aux)
     val auxes: Map<Int, AuxState> = emptyMap(),
+    /** The profile's auxes and inputs in the operator's order. Anything else
+     *  in [sends] and [auxes] has been taken out of the profile and isn't
+     *  shown. `null` with an older daemon, which doesn't send them. */
+    val auxOrder: List<Int>? = null,
+    val inputOrder: List<Int>? = null,
 ) {
-    /** Auxes this client controls — union of strip + send auxes, sorted. */
+    /** Auxes this client controls: in the profile's order, or else the union
+     *  of strip + send auxes, sorted. */
     val availableAuxes: List<Int>
-        get() = (auxes.keys + sends.keys.map { it.second }).distinct().sorted()
+        get() = auxOrder ?: (auxes.keys + sends.keys.map { it.second }).distinct().sorted()
 
     fun sendsForAux(aux: Int): List<SendState> =
-        sends.values.filter { it.aux == aux }.sortedBy { it.input }
+        inputOrder?.mapNotNull { sends[it to aux] }
+            ?: sends.values.filter { it.aux == aux }.sortedBy { it.input }
 
     /** This state with another client's echoed change applied to the send
      *  (input, aux). An echo for a send this client doesn't already have is

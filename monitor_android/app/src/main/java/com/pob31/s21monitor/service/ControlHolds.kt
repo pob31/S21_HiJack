@@ -25,6 +25,8 @@ class ControlHolds(private val holdMs: Long) {
 
     private val touched = HashSet<Control>()
     private val heldUntil = HashMap<Control, Long>()
+    /** Controls whose last ignored value differed from this phone's. */
+    private val missed = HashSet<Control>()
 
     @Synchronized
     fun touch(control: Control, down: Boolean, nowMs: Long) {
@@ -40,6 +42,8 @@ class ControlHolds(private val holdMs: Long) {
     @Synchronized
     fun changed(control: Control, nowMs: Long) {
         heldUntil[control] = nowMs + holdMs
+        // This change comes after whatever was ignored.
+        missed -= control
     }
 
     @Synchronized
@@ -47,6 +51,18 @@ class ControlHolds(private val holdMs: Long) {
         control in touched || (heldUntil[control]?.let { nowMs < it } ?: false)
 
     /** [local] while [control] is held, else [incoming]. */
-    fun <T> pick(control: Control, nowMs: Long, local: T, incoming: T): T =
-        if (isHeld(control, nowMs)) local else incoming
+    @Synchronized
+    fun <T> pick(control: Control, nowMs: Long, local: T, incoming: T): T {
+        if (!isHeld(control, nowMs)) {
+            missed -= control
+            return incoming
+        }
+        if (incoming == local) missed -= control else missed += control
+        return local
+    }
+
+    /** Whether a control that is no longer held has missed a value, so the
+     *  daemon has to be asked for the state. True once per missed value. */
+    @Synchronized
+    fun takeMissed(nowMs: Long): Boolean = missed.removeAll { !isHeld(it, nowMs) }
 }

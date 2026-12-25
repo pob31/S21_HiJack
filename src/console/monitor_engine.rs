@@ -46,9 +46,10 @@ pub struct MonitorEngine {
     /// let go ([`REFUSED_QUIET`]), or it would go on from a level the desk
     /// never got.
     refused: std::sync::Mutex<HashMap<(Option<u16>, u16), std::time::Instant>>,
-    /// When each client last got a full snapshot, so a heartbeat only brings
-    /// one every [`HEARTBEAT_RESYNC`] (audit A5).
-    snapshots: std::sync::Mutex<HashMap<ClientEndpoint, std::time::Instant>>,
+    /// When each client last got a full snapshot and the auxes and inputs in
+    /// it, so a heartbeat only brings one every [`HEARTBEAT_RESYNC`] or once
+    /// the profile's channels or their order have changed (audit A5).
+    snapshots: std::sync::Mutex<HashMap<ClientEndpoint, (std::time::Instant, Vec<u16>, Vec<u16>)>>,
     /// Whether the desk was live at the last poll.
     last_link: std::sync::Mutex<Option<bool>>,
     /// The input and aux names last pushed.
@@ -71,6 +72,16 @@ const OWN_CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1)
 /// heartbeat used to, every 10 s; a phone that missed an update (UDP) is still
 /// put right within a minute.
 const HEARTBEAT_RESYNC: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The inputs a client sees, in its profile's order.
+fn visible_inputs(client: &MonitorClient, state: &ConsoleState) -> Vec<u16> {
+    if client.visible_inputs.is_empty() {
+        // All the desk's inputs (not a fixed 60: audit M15).
+        (1..=state.config.input_channel_count).collect()
+    } else {
+        client.visible_inputs.clone()
+    }
+}
 
 impl MonitorEngine {
     pub fn new(
@@ -147,17 +158,22 @@ impl MonitorEngine {
                 }
 
                 // Full permitted state for a new connection; for a heartbeat
-                // only now and then (audit A5).
+                // only now and then, or if its channels changed (audit A5).
+                let Some(client) = manager.find_by_name(&client_name).cloned() else {
+                    return;
+                };
+                let inputs = visible_inputs(&client, &*self.state.read().await);
                 let resync_due = self
                     .snapshots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&endpoint)
-                    .is_none_or(|at| at.elapsed() >= HEARTBEAT_RESYNC);
-                if (!was_connected || resync_due)
-                    && let Some(client) = manager.find_by_name(&client_name)
-                {
-                    let client = client.clone();
+                    .is_none_or(|(at, sent_auxes, sent_inputs)| {
+                        at.elapsed() >= HEARTBEAT_RESYNC
+                            || *sent_auxes != client.permitted_auxes
+                            || *sent_inputs != inputs
+                    });
+                if !was_connected || resync_due {
                     self.publish_client_state(&client).await;
                 }
             }
@@ -452,20 +468,19 @@ impl MonitorEngine {
         let Some(endpoint) = client.endpoint else {
             return;
         };
+        let state = self.state.read().await;
+        let inputs = visible_inputs(client, &state);
         self.snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint, std::time::Instant::now());
-
-        let state = self.state.read().await;
-
-        // Determine input range
-        let inputs: Vec<u16> = if client.visible_inputs.is_empty() {
-            // All the desk's inputs (not a fixed 60: audit M15).
-            (1..=state.config.input_channel_count).collect()
-        } else {
-            client.visible_inputs.clone()
-        };
+            .insert(
+                endpoint,
+                (
+                    std::time::Instant::now(),
+                    client.permitted_auxes.clone(),
+                    inputs.clone(),
+                ),
+            );
 
         let mut sends = Vec::new();
         for &input in &inputs {
@@ -718,16 +733,30 @@ impl MonitorEngine {
             }
         }
 
+        let inputs = if has_all_inputs {
+            (1..=state.config.input_channel_count).collect()
+        } else {
+            inputs_of_interest
+        };
+
+        // Forget what no connected client sees: it isn't followed below, so a
+        // client that returns after it changed would miss a change back.
+        last_send_state
+            .retain(|(input, aux), _| inputs.contains(input) && auxes_of_interest.contains(aux));
+        last_aux_state.retain(|aux, _| auxes_of_interest.contains(aux));
+        self.last_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|channel, _| match channel {
+                ChannelId::Input(n) => inputs.contains(n),
+                ChannelId::Aux(n) => auxes_of_interest.contains(n),
+                _ => false,
+            });
+
         if auxes_of_interest.is_empty() {
             *last_generation = current_gen;
             return;
         }
-
-        let inputs: Vec<u16> = if has_all_inputs {
-            (1..=state.config.input_channel_count).collect()
-        } else {
-            inputs_of_interest.into_iter().collect()
-        };
 
         for &input in &inputs {
             for &aux in &auxes_of_interest {
@@ -1302,6 +1331,78 @@ mod tests {
         assert!(poll!().is_empty());
     }
 
+    /// A value that changed while its client was away and changes back once it
+    /// has returned is pushed, though the last push had the same value. The
+    /// other client, on another aux, stays connected throughout.
+    #[tokio::test]
+    async fn a_change_back_after_a_reconnect_is_pushed() {
+        let (engine, state, mut rx, mut mgr, _console) = engine_with_two_clients().await;
+        let b = mgr.find_by_name_mut("B").unwrap();
+        b.permitted_auxes = vec![2];
+        let level = ParameterAddress {
+            channel: ChannelId::Input(5),
+            parameter: ParameterPath::SendLevel(2),
+        };
+        let fader = ParameterAddress {
+            channel: ChannelId::Aux(2),
+            parameter: ParameterPath::Fader,
+        };
+        let name = ParameterAddress {
+            channel: ChannelId::Aux(2),
+            parameter: ParameterPath::Name,
+        };
+        let (mut sends, mut auxes, mut generation, mut send_times, mut aux_times) = (
+            HashMap::new(),
+            HashMap::new(),
+            0,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        // Sets all three, polls, and returns how many of them were pushed.
+        macro_rules! set_and_poll {
+            ($db:expr, $name:expr) => {{
+                {
+                    let mut st = state.write().await;
+                    st.update(level.clone(), ParameterValue::Float($db));
+                    st.update(fader.clone(), ParameterValue::Float($db));
+                    st.update(name.clone(), ParameterValue::String($name.into()));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                engine
+                    .poll_and_push_state_changes(
+                        &mut sends,
+                        &mut auxes,
+                        &mut generation,
+                        &mut send_times,
+                        &mut aux_times,
+                        &mgr,
+                    )
+                    .await;
+                let mut pushed = 0;
+                while let Ok(event) = rx.try_recv() {
+                    pushed += match event {
+                        MonitorStateEvent::SendState {
+                            input: 5, aux: 2, ..
+                        }
+                        | MonitorStateEvent::AuxState { aux: 2, .. }
+                        | MonitorStateEvent::NameState {
+                            channel: ChannelId::Aux(2),
+                            ..
+                        } => 1,
+                        _ => 0,
+                    };
+                }
+                pushed
+            }};
+        }
+
+        assert_eq!(set_and_poll!(-20.0, "Keys"), 3);
+        mgr.find_by_name_mut("B").unwrap().last_seen = None;
+        assert_eq!(set_and_poll!(-6.0, "Piano"), 0);
+        mgr.find_by_name_mut("B").unwrap().last_seen = Some(Instant::now());
+        assert_eq!(set_and_poll!(-20.0, "Keys"), 3);
+    }
+
     /// Polls `engine` once with fresh bookkeeping and returns the desk-link
     /// and name events.
     async fn poll_link_and_names(
@@ -1562,6 +1663,16 @@ mod tests {
             )
             .await;
         assert_eq!(snapshots(), 1, "an explicit request");
+
+        // A profile the operator changed or reordered comes with the next
+        // heartbeat, once.
+        for auxes in [vec![1, 2], vec![2, 1]] {
+            mgr.find_by_name_mut("A").unwrap().permitted_auxes = auxes;
+            engine.handle_command(connect(), &mut mgr).await;
+            assert_eq!(snapshots(), 1, "a changed profile");
+            engine.handle_command(connect(), &mut mgr).await;
+            assert_eq!(snapshots(), 0, "and then heartbeats again");
+        }
     }
 
     /// A send the desk hasn't reported yet reads as off, never 0 dB: clients
