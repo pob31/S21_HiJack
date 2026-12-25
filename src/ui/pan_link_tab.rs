@@ -147,7 +147,8 @@ pub fn draw_pan_link_tab(
     //
     // In Mode 1 (GP OSC only) the channel-mode info isn't available, so
     // every aux is treated as if stereo and stays clickable. The engine
-    // applies the same rule when it sends pan-link writes.
+    // applies the same rule when it sends pan-link writes. So is an aux
+    // whose mode the console has not reported.
     let aux_buses: Vec<AuxBusInfo> = (1..=total_buses)
         .filter_map(|bus| {
             let idx = (bus - 1) as usize;
@@ -155,8 +156,8 @@ pub fn draw_pan_link_tab(
             if !is_aux {
                 return None;
             }
-            let stereo =
-                !uses_ipad_protocol || matches!(mix_modes.get(idx), Some(ChannelMode::Stereo));
+            let stereo = !uses_ipad_protocol
+                || matches!(mix_modes.get(idx), None | Some(ChannelMode::Stereo));
             let label = state_guard.config.bus_label(bus);
             // Aux names are keyed by per-type aux index (1-based), so count
             // the aux buses preceding this one to map the unified bus index

@@ -86,7 +86,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 
 ### iPad Protocol Support (Modes 2 & 3)
 - **Mode 1**: GP OSC only (default)
-- **Mode 2**: Direct iPad protocol connection to the console — accesses parameters that GP OSC doesn't expose (phantom power, insert slots, stereo mode, etc.)
+- **Mode 2**: Direct iPad protocol connection to the console — accesses parameters that GP OSC doesn't expose (phantom power, insert slots, stereo mode, etc.). The Setup tab says when the console's iPad port doesn't answer or has stopped answering
 - **Mode 3**: iPad proxy — sits between a real iPad and the console, forwarding traffic while maintaining the state mirror
 
 ### Diagnostics

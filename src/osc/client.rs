@@ -1,7 +1,7 @@
 use rosc::{OscMessage, OscPacket, OscType};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -88,7 +88,7 @@ impl OscClient {
         let socket = std::sync::Arc::new(self.socket);
 
         let sender = OscSender {
-            socket: socket.clone(),
+            socket: SendSocket::Connection(Arc::downgrade(&socket)),
             console_addr: self.console_addr,
             log: log.clone(),
             offline_mode: None,
@@ -142,10 +142,35 @@ impl GpBusLayout {
     }
 }
 
+/// The socket a sender writes to.
+#[derive(Clone)]
+pub(crate) enum SendSocket {
+    Owned(Arc<UdpSocket>),
+    /// Owned by the connection's receive loop. Engines, macros and fades keep
+    /// their senders for a while after Disconnect, and must not hold the port:
+    /// the next Connect needs it.
+    Connection(Weak<UdpSocket>),
+}
+
+impl SendSocket {
+    pub(crate) fn get(&self) -> std::io::Result<Arc<UdpSocket>> {
+        match self {
+            Self::Owned(socket) => Some(socket.clone()),
+            Self::Connection(socket) => socket.upgrade(),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the connection has been closed",
+            )
+        })
+    }
+}
+
 /// Handle for sending OSC messages (can be cloned and shared).
 #[derive(Clone)]
 pub struct OscSender {
-    socket: std::sync::Arc<UdpSocket>,
+    socket: SendSocket,
     console_addr: SocketAddr,
     log: Option<OscLog>,
     /// When set and `true`, all sends become no-ops (offline mode).
@@ -160,7 +185,7 @@ impl OscSender {
     /// Create a sender from an existing socket and target address.
     pub fn new(socket: std::sync::Arc<UdpSocket>, console_addr: SocketAddr) -> Self {
         Self {
-            socket,
+            socket: SendSocket::Owned(socket),
             console_addr,
             log: None,
             offline_mode: None,
@@ -175,7 +200,7 @@ impl OscSender {
         log: OscLog,
     ) -> Self {
         Self {
-            socket,
+            socket: SendSocket::Owned(socket),
             console_addr,
             log: Some(log),
             offline_mode: None,
@@ -208,6 +233,7 @@ impl OscSender {
             trace!(path, "OSC send dropped (offline mode)");
             return Ok(());
         }
+        let socket = self.socket.get()?;
 
         // Log outgoing message
         if let Some(ref log) = self.log {
@@ -233,8 +259,7 @@ impl OscSender {
         // and the desk re-syncs on the next recall/echo, so no single send can
         // permanently stall the app.
         const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
-        match tokio::time::timeout(SEND_TIMEOUT, self.socket.send_to(&buf, self.console_addr)).await
-        {
+        match tokio::time::timeout(SEND_TIMEOUT, socket.send_to(&buf, self.console_addr)).await {
             Ok(Ok(_)) => {
                 debug!(path, "Sent OSC message");
                 Ok(())

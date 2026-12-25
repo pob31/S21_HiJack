@@ -354,7 +354,7 @@ impl Resync {
 }
 
 /// Mark mirrored values that nothing has confirmed.
-async fn doubt_mirrored(
+pub(super) async fn doubt_mirrored(
     daemon: &DaemonState,
     which: impl Fn(&crate::model::parameter::ParameterAddress) -> bool,
 ) {

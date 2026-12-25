@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::model::cidr::{self, Ipv4Cidr};
 use crate::model::monitor::ClientEndpoint;
+use crate::osc::client::SendSocket;
 
 /// Commands parsed from incoming monitoring client OSC messages.
 #[derive(Debug)]
@@ -117,7 +118,7 @@ impl MonitorServer {
         }
 
         let sender = MonitorSender {
-            socket: socket.clone(),
+            socket: SendSocket::Connection(Arc::downgrade(&socket)),
         };
 
         tokio::spawn(listen_loop(socket, commands, cancel, allowlist));
@@ -129,7 +130,7 @@ impl MonitorServer {
 /// Handle for sending OSC replies back to monitoring clients.
 #[derive(Clone)]
 pub struct MonitorSender {
-    socket: Arc<UdpSocket>,
+    socket: SendSocket,
 }
 
 impl MonitorSender {
@@ -137,7 +138,11 @@ impl MonitorSender {
     /// `/monitor/discovered` reply so clients can autodiscover both the
     /// daemon's IP (from the datagram source) and its monitor port.
     pub fn local_port(&self) -> u16 {
-        self.socket.local_addr().map(|a| a.port()).unwrap_or(0)
+        self.socket
+            .get()
+            .and_then(|s| s.local_addr())
+            .map(|a| a.port())
+            .unwrap_or(0)
     }
 
     /// Send an OSC message to a monitoring client.
@@ -158,7 +163,7 @@ impl MonitorSender {
                 format!("OSC encode error: {e}"),
             )
         })?;
-        self.socket.send_to(&buf, addr).await?;
+        self.socket.get()?.send_to(&buf, addr).await?;
         Ok(())
     }
 

@@ -430,6 +430,7 @@ pub enum HelpKey {
     // ── Setup: validation & connection warnings ──
     SetupWarnInvalidConsolePort,
     SetupWarnInvalidLocalPort,
+    SetupWarnDuplicatePort,
     SetupWarnInvalidTriggerPort,
     SetupWarnInvalidIpadConsolePort,
     SetupWarnInvalidIpadLocalPort,
@@ -442,6 +443,8 @@ pub enum HelpKey {
     SetupWarnShowFileError,
     SetupWarnShowCorrupt,
     SetupWarnIpadConnFailed,
+    SetupWarnIpadSilent,
+    SetupWarnShowConnection,
     SetupWarnMonitorServerFailed,
     SetupWarnWebServerFailed,
     SetupWarnTriggerListenerFailed,
@@ -1887,6 +1890,11 @@ fn meta(key: HelpKey) -> HelpMeta {
             "setup.warn_invalid_local_port",
             "The local port must be a whole number between 1 and 65535.",
         ),
+        SetupWarnDuplicatePort => (
+            "setup.warn_duplicate_port",
+            "Two of the ports this computer listens on are the same, so one would \
+             take the other's messages. Give each its own.",
+        ),
         SetupWarnInvalidTriggerPort => (
             "setup.warn_invalid_trigger_port",
             "The trigger port must be a whole number between 1 and 65535.",
@@ -1940,6 +1948,19 @@ fn meta(key: HelpKey) -> HelpMeta {
         SetupWarnIpadConnFailed => (
             "setup.warn_ipad_conn_failed",
             "The iPad-protocol connection failed. Check the iPad IP and ports.",
+        ),
+        SetupWarnIpadSilent => (
+            "setup.warn_ipad_silent",
+            "Nothing comes back from the console's iPad port. Check that port and \
+             that iPad remote is on at the desk. GP OSC goes on working; what only \
+             the iPad protocol carries (analog gain, phantom, graphic EQ) may not \
+             reach the desk. The app keeps trying.",
+        ),
+        SetupWarnShowConnection => (
+            "setup.warn_show_connection",
+            "Opening a show does not touch a live connection or the console family \
+             chosen here. To use the connection settings the show came with, \
+             disconnect and connect again.",
         ),
         SetupWarnMonitorServerFailed => (
             "setup.warn_monitor_server_failed",
@@ -2422,6 +2443,7 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupInfoChooseMode,
     HelpKey::SetupWarnInvalidConsolePort,
     HelpKey::SetupWarnInvalidLocalPort,
+    HelpKey::SetupWarnDuplicatePort,
     HelpKey::SetupWarnInvalidTriggerPort,
     HelpKey::SetupWarnInvalidIpadConsolePort,
     HelpKey::SetupWarnInvalidIpadLocalPort,
@@ -2434,6 +2456,8 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::SetupWarnShowFileError,
     HelpKey::SetupWarnShowCorrupt,
     HelpKey::SetupWarnIpadConnFailed,
+    HelpKey::SetupWarnIpadSilent,
+    HelpKey::SetupWarnShowConnection,
     HelpKey::SetupWarnMonitorServerFailed,
     HelpKey::SetupWarnWebServerFailed,
     HelpKey::SetupWarnTriggerListenerFailed,

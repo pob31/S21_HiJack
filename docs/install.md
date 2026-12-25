@@ -173,6 +173,13 @@ frame. Combine with the existing flags for full control:
 s21_hijack --console-ip 192.168.1.10 --mode mode2 my_gig.s21show
 ```
 
+The connection flags you give (console IP and port, local port, trigger
+port, mode, iPad address and ports, monitor port) win over the settings
+saved in that show; the rest come from the show. The Setup tab's status
+line names them. They hold for that show only, not for one opened later,
+and saving the show saves them in it. With `--headless`, the network
+settings come from the command line alone (except Go.dot's address).
+
 ---
 
 ## Help-bubble translations

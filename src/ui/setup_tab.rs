@@ -16,7 +16,7 @@ use crate::console::connection::ConnectionManager;
 use crate::console::cue_manager::CueManager;
 use crate::console::gang_engine::GangEngine;
 use crate::console::gang_manager::GangManager;
-use crate::console::ipad_connection;
+use crate::console::ipad_connection::{self, IpadLinkState};
 use crate::console::macro_engine::MacroEngine;
 use crate::console::macro_manager::MacroManager;
 use crate::console::monitor_engine::MonitorEngine;
@@ -70,6 +70,10 @@ pub struct SetupTabState {
     /// iPad-side: port the iPad listens on for daemon responses (Mode 3 only)
     pub ipad_reply_port: String,
     pub ipad_connected: bool,
+    /// Mode 2: the console's iPad port doesn't answer, or has stopped to.
+    pub ipad_silent: bool,
+    /// The connection settings the last Connect used.
+    pub live_connection: Option<ConnectionSettings>,
     pub monitor_port: String,
     /// QLab destination IP — defaults to localhost. Can point to a remote Mac
     /// running QLab when the daemon runs on a separate box (e.g. a Linux host).
@@ -161,9 +165,10 @@ pub struct SetupTabState {
     /// Snapshots tab list order. Persisted in app prefs; synced from the
     /// Snapshots tab's copy by the app, like `select_recalled_snapshot`.
     pub snapshot_sort: crate::persistence::preferences::SnapshotSort,
-    /// Which console family this machine talks to. Seeded from preferences,
-    /// overwritten by a loaded show's `console_config.family`, and pushed into
-    /// `ConsoleState.config` so family-dependent gating reacts immediately.
+    /// Which console family this machine talks to. Seeded from preferences.
+    /// Opening a show doesn't change it: a show saved for another family puts
+    /// that one in `ConsoleState.config` until the next Connect, which writes
+    /// this one there.
     pub console_family: crate::model::family::ConsoleFamily,
     /// First-run popup is shown when the app starts with no
     /// `AppPreferences.ui_mode` on disk. Asks the operator to pick a
@@ -187,6 +192,9 @@ pub struct SetupTabState {
     /// Setup tab draws — `draw_setup_tab` calls `load_show_file` once
     /// and clears the slot. Runtime-only.
     pub pending_initial_load: Option<std::path::PathBuf>,
+    /// The connection flags given with the show file on the command line, and
+    /// that file: they win over what it holds, for that one load.
+    pub cli_overrides: Option<(String, CliOverrides)>,
     /// Latest result of the GitHub release check, shown in the Setup-tab
     /// version footer. Updated by `UiEvent::UpdateCheckResult`. Runtime-only;
     /// starts `Unknown`, flips to `Checking` while a lookup is in flight.
@@ -197,6 +205,65 @@ pub struct SetupTabState {
     /// Save tasks still running, so quitting can wait for them instead of
     /// cancelling a save half-way. Runtime-only.
     pub save_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// The connection flags given explicitly on the command line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliOverrides {
+    pub console_ip: Option<String>,
+    pub console_port: Option<u16>,
+    pub local_port: Option<u16>,
+    pub trigger_port: Option<u16>,
+    pub operating_mode: Option<OperatingMode>,
+    pub ipad_ip: Option<String>,
+    pub ipad_send_port: Option<u16>,
+    pub ipad_receive_port: Option<u16>,
+    pub monitor_port: Option<u16>,
+}
+
+impl CliOverrides {
+    /// Put them over the settings of the show just opened. Returns their
+    /// names, for the status line.
+    pub(crate) fn apply(self, conn: &mut ConnectionSettings) -> Vec<&'static str> {
+        fn set<T>(
+            given: Option<T>,
+            field: &mut T,
+            name: &'static str,
+            names: &mut Vec<&'static str>,
+        ) {
+            if let Some(value) = given {
+                *field = value;
+                names.push(name);
+            }
+        }
+        let mut names = Vec::new();
+        let n = &mut names;
+        set(self.console_ip, &mut conn.console_ip, "console IP", n);
+        set(
+            self.console_port,
+            &mut conn.console_gp_port,
+            "console port",
+            n,
+        );
+        set(self.local_port, &mut conn.local_gp_port, "local port", n);
+        set(self.trigger_port, &mut conn.trigger_port, "trigger port", n);
+        set(self.operating_mode, &mut conn.operating_mode, "mode", n);
+        set(self.ipad_ip, &mut conn.ipad_ip, "iPad IP", n);
+        set(
+            self.ipad_send_port,
+            &mut conn.ipad_send_port,
+            "iPad send port",
+            n,
+        );
+        set(
+            self.ipad_receive_port,
+            &mut conn.ipad_receive_port,
+            "iPad receive port",
+            n,
+        );
+        set(self.monitor_port, &mut conn.monitor_port, "monitor port", n);
+        names
+    }
 }
 
 /// A show-level action that would replace the current show.
@@ -251,6 +318,8 @@ impl SetupTabState {
             ipad_listen_port: "9022".to_string(),
             ipad_reply_port: "9021".to_string(),
             ipad_connected: false,
+            ipad_silent: false,
+            live_connection: None,
             monitor_port: if monitor_port > 0 {
                 monitor_port.to_string()
             } else {
@@ -294,6 +363,7 @@ impl SetupTabState {
             show_advanced_panel: false,
             console_ip_warning_dismissed: false,
             pending_initial_load: None,
+            cli_overrides: None,
             update_status: crate::version::UpdateStatus::Unknown,
             pending_show_action: None,
             save_tasks: Vec::new(),
@@ -1168,6 +1238,10 @@ pub fn draw_setup_tab(
                         let (color, text) = if uses_ipad && !is_proxy {
                             if setup.ipad_connected {
                                 (theme::COLOR_CONNECTED, "iPad protocol connected")
+                            } else if is_connected && setup.ipad_silent {
+                                (theme::TEXT_WARNING, "iPad port not answering")
+                            } else if is_connected {
+                                (theme::TEXT_WARNING, "iPad protocol connecting…")
                             } else {
                                 (theme::COLOR_DISCONNECTED, "iPad protocol disconnected")
                             }
@@ -2244,6 +2318,16 @@ fn bind_ip_from(field: &str) -> Option<IpAddr> {
     }
 }
 
+/// The first two of these ports that are the same, 0 being none.
+fn same_port_twice<'a>(ports: &[(&'a str, u16)]) -> Option<(&'a str, &'a str, u16)> {
+    ports.iter().enumerate().find_map(|(i, &(a, port))| {
+        let (b, _) = ports[i + 1..]
+            .iter()
+            .find(|(_, p)| *p == port && port != 0)?;
+        Some((a, *b, port))
+    })
+}
+
 /// Disconnect from the console: cancel all tasks and reset state.
 pub(crate) fn do_disconnect(
     connected: &Arc<AtomicBool>,
@@ -2288,6 +2372,8 @@ pub(crate) fn start_connection(
     // Go.dot triggers go to the show's Go.dot while it is the cueing system
     // (both connection paths fire cue triggers).
     trigger_dispatcher.set_godot_target(godot_trigger_target(setup));
+    setup.ipad_connected = false;
+    setup.ipad_silent = false;
 
     // Pad-only families (SD/Quantum) have no GP OSC dialect and no S-series
     // mode semantics, so they take their own connection path entirely. Branch
@@ -2445,6 +2531,22 @@ pub(crate) fn start_connection(
     let monitor_port: u16 = setup.monitor_port.parse().unwrap_or(0);
     let web_port: u16 = setup.web_port.parse().unwrap_or(0);
 
+    // The web server's port is TCP, so it can't clash with these.
+    let udp_ports = [
+        ("Local port", local_port),
+        ("Trigger port", trigger_port),
+        ("Monitor port", monitor_port),
+        ("Local iPad port", ipad_local_port),
+        ("iPad listen port", ipad_listen_port),
+    ];
+    if let Some((a, b, port)) = same_port_twice(&udp_ports) {
+        setup.status_message = Some(StatusMessage::with_help(
+            format!("{a} and {b} are both {port}: each needs its own"),
+            HelpKey::SetupWarnDuplicatePort,
+        ));
+        return;
+    }
+
     // Go.dot, when it is the show's cueing system: the app declares itself
     // there once its trigger listener and web server are up.
     let godot_link = match godot_link_from_setup(setup, trigger_port, web_port) {
@@ -2515,6 +2617,12 @@ pub(crate) fn start_connection(
     let ipad_log = osc_log.clone();
     let pending = pending_engines.clone();
     let trigger_dispatcher = trigger_dispatcher.clone();
+    let console_family = setup.console_family;
+    setup.live_connection = Some(connection_settings_from_setup(
+        setup,
+        false,
+        Default::default(),
+    ));
     runtime.spawn(async move {
         // Create OscClient manually so we can build GangEngine with the sender
         let client = match OscClient::new(local_addr, console_addr, iface_name.as_deref()).await {
@@ -2574,6 +2682,9 @@ pub(crate) fn start_connection(
         // screens the iPad link's echoes of those writes from gang/pan
         // propagation (GP OSC doesn't echo, so it's inert in Mode 1).
         let sent_log = crate::console::console_tx::SentLog::new();
+        // A show saved for another family has put that one in the config, and
+        // the profile would then keep the engines off GP OSC.
+        st.write().await.config.family = console_family;
         // Console profile: the Pad wire quirks every engine encodes with,
         // derived from the config the show (or the default) supplied.
         let profile = Arc::new(st.read().await.config.profile());
@@ -2684,6 +2795,23 @@ pub(crate) fn start_connection(
 
             match operating_mode {
                 OperatingMode::Mode2 => {
+                    let (report_tx, report_ctx, report_token) =
+                        (tx.clone(), ctx.clone(), token.clone());
+                    let report = move |link| {
+                        if report_token.is_cancelled() {
+                            return;
+                        }
+                        let _ = report_tx.send(match link {
+                            IpadLinkState::Answering => UiEvent::IpadConnected,
+                            IpadLinkState::NoReply => UiEvent::IpadSilent { lost: false },
+                            IpadLinkState::Lost => UiEvent::IpadSilent { lost: true },
+                        });
+                        if let Some(ctx) = report_ctx.get() {
+                            ctx.request_repaint();
+                        }
+                    };
+                    // The handshake goes on in the background: waiting for it
+                    // here left GO and the trigger port dead for ten seconds.
                     match ipad_connection::connect_mode2(
                         console_ipad_addr,
                         local_ipad_addr,
@@ -2691,16 +2819,11 @@ pub(crate) fn start_connection(
                         token.clone(),
                         iface_name.as_deref(),
                         Some(ipad_log.clone()),
+                        Box::new(report),
                     )
                     .await
                     {
-                        Ok((ipad_sender, result)) => {
-                            info!(
-                                name = %result.config.console_name,
-                                "UI Mode 2: iPad protocol connected"
-                            );
-                            let mut ipad_sender = ipad_sender;
-                            ipad_sender.set_offline_flag(offline.clone());
+                        Ok(ipad_sender) => {
                             snapshot_engine.set_ipad_sender(Some(ipad_sender.clone()));
                             gang_engine
                                 .write()
@@ -2711,7 +2834,6 @@ pub(crate) fn start_connection(
                                 .await
                                 .set_ipad_sender(Some(ipad_sender.clone()));
                             app_ipad_sender = Some(ipad_sender);
-                            let _ = tx.send(UiEvent::IpadConnected);
                         }
                         Err(e) => {
                             error!("UI Mode 2: iPad connection failed: {e}");
@@ -2807,8 +2929,8 @@ pub(crate) fn start_connection(
         // use them. This is the missing wire-up: the App fields used to be
         // initialised to `None` and never populated, so Run / Recall buttons
         // looked enabled but silently no-oped at runtime.
-        // Not if Disconnect has cancelled this connection meanwhile, e.g.
-        // during the iPad handshake (audit M2). Checked under the slot's lock
+        // Not if Disconnect has cancelled this connection meanwhile
+        // (audit M2). Checked under the slot's lock
         // so a cancelled connection can't overwrite a newer one's engines.
         if let Ok(mut slot) = pending.lock()
             && !token.is_cancelled()
@@ -3300,6 +3422,11 @@ pub(crate) fn start_pad_connection(
     // Read the operator's family choice here: the selector pushes it into the
     // live config through a spawned write that may not have landed yet.
     let console_family = setup.console_family;
+    setup.live_connection = Some(connection_settings_from_setup(
+        setup,
+        false,
+        Default::default(),
+    ));
 
     let st = state.clone();
     let cue_mgr = cue_manager.clone();
@@ -3578,6 +3705,111 @@ pub(crate) fn connection_settings_from_setup(
     }
 }
 
+/// Put a loaded show's network settings in the Setup fields.
+///
+/// Blank and 0 mean something in most of them: the monitor port off, QLab or
+/// Go.dot on this computer, every interface, no iPad. They used to be skipped,
+/// so the previous show's values stayed and the next Save wrote them into this
+/// one. Only the fields that can't be blank (the console's address, the ports
+/// a connection needs) keep what they had.
+pub(crate) fn apply_connection_settings(setup: &mut SetupTabState, conn: &ConnectionSettings) {
+    if setup.local_ip != conn.local_ip {
+        setup.local_ip = conn.local_ip.clone();
+        // It belongs to the old address; Connect looks the new one up.
+        setup.interface_name = None;
+        setup.console_ip_warning_dismissed = false;
+    }
+    if !conn.console_ip.is_empty() {
+        setup.console_ip = conn.console_ip.clone();
+    }
+    setup.operating_mode = conn.operating_mode;
+    for (port, field) in [
+        (conn.console_gp_port, &mut setup.console_port),
+        (conn.local_gp_port, &mut setup.local_port),
+        (conn.trigger_port, &mut setup.trigger_port),
+        (conn.ipad_send_port, &mut setup.ipad_console_port),
+        (conn.ipad_receive_port, &mut setup.ipad_local_port),
+        (conn.ipad_listen_port, &mut setup.ipad_listen_port),
+        (conn.ipad_reply_port, &mut setup.ipad_reply_port),
+        (conn.qlab_port, &mut setup.qlab_port),
+        (conn.godot_port, &mut setup.godot_port),
+    ] {
+        if port > 0 {
+            *field = port.to_string();
+        }
+    }
+    let or_blank = |port: u16| {
+        if port > 0 {
+            port.to_string()
+        } else {
+            String::new()
+        }
+    };
+    setup.monitor_port = or_blank(conn.monitor_port);
+    setup.web_port = or_blank(conn.web_port);
+    setup.ipad_ip = conn.ipad_ip.clone();
+    setup.qlab_ip = conn.qlab_ip.clone();
+    if conn.qlab_patch_app > 0 {
+        setup.qlab_patch_app = conn.qlab_patch_app.to_string();
+    }
+    if conn.qlab_patch_console > 0 {
+        setup.qlab_patch_console = conn.qlab_patch_console.to_string();
+    }
+    // A show from before the toggle is a QLab show, whatever the last one was.
+    setup.cueing_system = conn.cueing_system;
+    setup.godot_ip = conn.godot_ip.clone();
+    setup.monitor_allow_cidrs = conn.monitor_allow_cidrs.clone();
+    setup.trigger_allow_cidrs = conn.trigger_allow_cidrs.clone();
+    setup.web_allow_cidrs = conn.web_allow_cidrs.clone();
+}
+
+/// Whether the Setup fields ask for another connection than the live one:
+/// opening a show changes the fields, not the connection. Settings that act
+/// without a reconnect (QLab's address, the pacing) don't count.
+pub(crate) fn needs_reconnect(setup: &SetupTabState) -> bool {
+    let Some(live) = &setup.live_connection else {
+        return false;
+    };
+    let now = connection_settings_from_setup(setup, false, Default::default());
+    let uses_gp =
+        crate::model::family::ConnectionScheme::resolve(setup.console_family, setup.operating_mode)
+            .uses_gp();
+    // Each setting counts only where something uses it.
+    let key = |c: &ConnectionSettings| {
+        let gp = uses_gp.then(|| {
+            (
+                c.operating_mode,
+                (c.trigger_port, c.trigger_allow_cidrs.clone()),
+                c.monitor_port,
+                (c.monitor_port > 0).then(|| c.monitor_allow_cidrs.clone()),
+                c.web_port,
+                (c.web_port > 0).then(|| c.web_allow_cidrs.clone()),
+                c.operating_mode
+                    .uses_ipad_protocol()
+                    .then_some((c.ipad_send_port, c.ipad_receive_port)),
+                (c.operating_mode == OperatingMode::Mode3).then(|| {
+                    (
+                        c.ipad_ip.trim().to_string(),
+                        c.ipad_listen_port,
+                        c.ipad_reply_port,
+                    )
+                }),
+                // The Go.dot the app has declared itself in.
+                (c.cueing_system == CueingSystem::GoDot)
+                    .then(|| (c.godot_ip.trim().to_string(), c.godot_port)),
+            )
+        });
+        (
+            c.local_ip.trim().to_string(),
+            c.console_ip.trim().to_string(),
+            c.console_gp_port,
+            c.local_gp_port,
+            gp,
+        )
+    };
+    key(live) != key(&now)
+}
+
 /// Gather the full session state from the manager Arcs into a `ShowFile`.
 /// Shared by manual Save and autosave.
 ///
@@ -3801,6 +4033,8 @@ pub enum ShowFileToastKind {
     Busy,
     /// Done: fades after a few seconds.
     Done,
+    /// Something was not done, and trying again will do: fades too.
+    Notice,
     /// Failed: stays until dismissed.
     Failed,
 }
@@ -3818,6 +4052,9 @@ impl ShowFileToast {
     }
     pub fn done(text: String) -> Self {
         Self::new(text, ShowFileToastKind::Done)
+    }
+    pub fn notice(text: String) -> Self {
+        Self::new(text, ShowFileToastKind::Notice)
     }
     pub fn failed(text: String) -> Self {
         Self::new(text, ShowFileToastKind::Failed)
@@ -3883,6 +4120,7 @@ async fn load_and_apply(
 ) {
     match ShowFile::load(path).await {
         Ok(show) => {
+            let family = show.console_config.family;
             switch.replacing_show();
             let (conn, recall, parameter_safe, cue_list_window) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
@@ -3915,6 +4153,7 @@ async fn load_and_apply(
                 from: path_str,
                 save_path,
                 conn: Some(Box::new(conn)),
+                family,
                 recall,
                 parameter_safe,
                 cue_list_window,
@@ -5037,6 +5276,30 @@ mod tests {
         );
     }
 
+    /// A UDP port nothing listens on.
+    async fn free_port() -> u16 {
+        let probe = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    /// Setup for a connection that needs no desk, in `mode`.
+    async fn deskless_setup(mode: OperatingMode) -> SetupTabState {
+        let mut setup = SetupTabState::new(
+            "127.0.0.1",
+            9,
+            0,
+            free_port().await,
+            mode,
+            None,
+            9,
+            free_port().await,
+            0,
+            &AppPreferences::default(),
+        );
+        setup.web_port.clear();
+        setup
+    }
+
     /// Connect with the GUI's `start_connection`, send `/cue/go` from this
     /// machine to `cue_dest` at the trigger port, and say whether it moved the
     /// cue pointer. `nic`: what picking an entry in the interface list stores.
@@ -5044,6 +5307,22 @@ mod tests {
         nic: Option<&net_interfaces::NetInterface>,
         cue_dest: IpAddr,
     ) -> bool {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        if let Some(nic) = nic {
+            setup.local_ip = nic.ip.to_string();
+            setup.interface_name = Some(nic.name.clone());
+            setup.console_ip = nic.ip.to_string();
+        }
+        connect_and_go(setup, Default::default(), cue_dest).await.0
+    }
+
+    /// The same for any Setup, with the show's console `config`. Also returns
+    /// the engines the connection handed to the UI.
+    async fn connect_and_go(
+        mut setup: SetupTabState,
+        config: crate::model::config::ConsoleConfig,
+        cue_dest: IpAddr,
+    ) -> (bool, Option<crate::ui::PendingEngines>) {
         use crate::console::midi_engine::MidiEngine;
         use crate::console::trigger_dispatcher::TriggerDispatcher;
         use crate::model::snapshot::Cue;
@@ -5051,34 +5330,14 @@ mod tests {
 
         let cues = Arc::new(RwLock::new(CueManager::new(CueList::default())));
         cues.write().await.add_cue(Cue::new(1.0, "one".into()));
-
-        let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let trigger_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let mut setup = SetupTabState::new(
-            "127.0.0.1",
-            9, // no desk needed
-            0,
-            trigger_port,
-            OperatingMode::Mode1,
-            None,
-            0,
-            0,
-            0,
-            &crate::persistence::preferences::AppPreferences::default(),
-        );
-        setup.web_port.clear();
-        if let Some(nic) = nic {
-            setup.local_ip = nic.ip.to_string();
-            setup.interface_name = Some(nic.name.clone());
-            setup.console_ip = nic.ip.to_string();
-        }
+        let trigger_port: u16 = setup.trigger_port.parse().unwrap();
+        let pending = Arc::new(std::sync::Mutex::new(None));
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut cancel = None;
         start_connection(
             &mut setup,
-            &Arc::new(RwLock::new(ConsoleState::new(Default::default()))),
+            &Arc::new(RwLock::new(ConsoleState::new(config))),
             &cues,
             &Arc::new(RwLock::new(MacroManager::new())),
             &Arc::new(RwLock::new(MonitorManager::new())),
@@ -5091,7 +5350,7 @@ mod tests {
             &Default::default(),
             &Arc::new(RwLock::new(DirtyTracker::new())),
             &Arc::new(RwLock::new(None)),
-            &Arc::new(std::sync::Mutex::new(None)),
+            &pending,
             &TriggerDispatcher::new(MidiEngine::new(), cues.clone(), None),
             &Arc::new(AtomicBool::new(false)),
             &mut cancel,
@@ -5137,7 +5396,99 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         cancel.unwrap().cancel();
-        moved
+        let engines = pending.lock().unwrap().take();
+        (moved, engines)
+    }
+
+    /// Audit console-link-5: in Mode 2, GO and the trigger port waited ten
+    /// seconds for the iPad handshake. `connect_and_go` allows five.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mode_2_takes_cues_before_the_ipad_handshake_is_over() {
+        let setup = deskless_setup(OperatingMode::Mode2).await;
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (moved, engines) = connect_and_go(setup, Default::default(), local).await;
+        assert!(moved);
+        assert!(engines.unwrap().ipad_sender.is_some());
+    }
+
+    /// Audit ui-main-3: a show saved for a Quantum kept every write off GP
+    /// OSC on an S21 connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_family_set_here_wins_over_the_shows() {
+        use crate::model::family::ConsoleFamily;
+        let setup = deskless_setup(OperatingMode::Mode1).await;
+        assert_eq!(setup.console_family, ConsoleFamily::SSeries);
+        let config = crate::model::config::ConsoleConfig {
+            family: ConsoleFamily::Quantum,
+            ..Default::default()
+        };
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (_, engines) = connect_and_go(setup, config, local).await;
+        let engines = engines.unwrap();
+        assert!(engines.console_tx.has_gp());
+        assert_eq!(
+            engines.daemon.state.read().await.config.family,
+            ConsoleFamily::SSeries
+        );
+    }
+
+    /// Audit console-link-7: two equal local ports used to share the packets.
+    #[test]
+    fn equal_local_ports_are_found() {
+        let ports = [("a", 8001), ("b", 0), ("c", 0), ("d", 8021)];
+        assert_eq!(same_port_twice(&ports), None);
+        let ports = [("a", 8001), ("b", 8021), ("c", 0), ("d", 8021)];
+        assert_eq!(same_port_twice(&ports), Some(("b", "d", 8021)));
+    }
+
+    /// Audit model-persistence-2 and ui-main-4: a show's blank and 0 fields
+    /// replace the previous show's, and the interface goes with its address.
+    #[tokio::test]
+    async fn a_shows_blank_connection_fields_are_taken() {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        setup.monitor_port = "8025".into();
+        setup.qlab_ip = "10.0.0.1".into();
+        setup.godot_ip = "10.0.0.2".into();
+        setup.ipad_ip = "10.0.0.3".into();
+        setup.local_ip = "10.0.0.4".into();
+        setup.interface_name = Some("eth9".into());
+        setup.console_ip = "10.0.0.5".into();
+        let mut conn =
+            connection_settings_from_setup(&setup, false, SnapshotSyncDirection::default());
+
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(setup.interface_name.as_deref(), Some("eth9"));
+
+        conn.monitor_port = 0;
+        for ip in [
+            &mut conn.qlab_ip,
+            &mut conn.godot_ip,
+            &mut conn.ipad_ip,
+            &mut conn.local_ip,
+            &mut conn.console_ip,
+        ] {
+            ip.clear();
+        }
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(setup.monitor_port, "");
+        assert_eq!(setup.qlab_ip, "");
+        assert_eq!(setup.godot_ip, "");
+        assert_eq!(setup.ipad_ip, "");
+        assert_eq!(setup.local_ip, "");
+        assert_eq!(setup.interface_name, None);
+        // There is no connecting without one.
+        assert_eq!(setup.console_ip, "10.0.0.5");
+        // And a Save writes them back as they were.
+        let saved = connection_settings_from_setup(&setup, false, SnapshotSyncDirection::default());
+        assert_eq!((saved.monitor_port, saved.qlab_ip.as_str()), (0, ""));
+
+        conn.local_ip = "10.0.1.4".into();
+        setup.interface_name = Some("eth9".into());
+        apply_connection_settings(&mut setup, &conn);
+        assert_eq!(
+            (setup.local_ip.as_str(), setup.interface_name),
+            ("10.0.1.4", None)
+        );
     }
 
     /// Audit osc-integration-1: a cue from QLab or Go.dot on this computer
