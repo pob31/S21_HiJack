@@ -610,7 +610,7 @@ fn meta(key: HelpKey) -> HelpMeta {
         MacroClearSelection => ("macro.clear_selection", "Clear the multi-selection"),
         MacroDedupSelected => (
             "macro.dedup_selected",
-            "For every selected step, drop other steps with \
+            "For every selected step, drop the unselected steps with \
              the same (channel, parameter)",
         ),
         MacroDeleteSelected => ("macro.delete_selected", "Remove every selected step"),

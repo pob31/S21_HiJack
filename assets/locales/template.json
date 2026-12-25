@@ -85,7 +85,7 @@
   "macro.add_swatch": "Add the current color to your saved swatches (per show)",
   "macro.clear_selection": "Clear the multi-selection",
   "macro.create": "Create a new empty macro with the name on the left.",
-  "macro.dedup_selected": "For every selected step, drop other steps with the same (channel, parameter)",
+  "macro.dedup_selected": "For every selected step, drop the unselected steps with the same (channel, parameter)",
   "macro.delete_selected": "Remove every selected step",
   "macro.delete_step": "Delete this step",
   "macro.info_empty": "No macros defined yet. Create one to record or build a sequence of steps.",

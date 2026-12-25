@@ -77,7 +77,7 @@
   "macro.add_swatch": "将当前颜色添加到你保存的色板中（按演出）",
   "macro.clear_selection": "清除多选",
   "macro.create": "用左侧填写的名称创建一个新的空宏。",
-  "macro.dedup_selected": "对每个所选步骤，删除其他具有相同（通道、参数）的步骤",
+  "macro.dedup_selected": "对每个所选步骤，删除具有相同（通道、参数）的未选步骤",
   "macro.delete_selected": "删除所有所选步骤",
   "macro.delete_step": "删除此步骤",
   "macro.info_empty": "尚未定义任何宏。创建一个以录制或构建步骤序列。",

@@ -2436,7 +2436,7 @@ enum StepAction {
     BatchResetDelays(Vec<usize>),
     /// Multi-select batch: delete every listed index.
     BatchDelete(Vec<usize>),
-    /// Multi-select batch: run KeepOnly on each listed index.
+    /// Multi-select batch: KeepOnly for all the listed steps at once.
     BatchKeepOnly(Vec<usize>),
 }
 
@@ -2618,22 +2618,12 @@ fn apply_step_action(
             macros_state.step_delay_edits.clear();
             macros_state.step_selection.clear();
         }
-        StepAction::BatchKeepOnly(mut indices) => {
-            // Each KeepOnly may shift earlier indices, so process the
-            // selected steps in descending order — removals always
-            // happen at indices > the next one we touch.
-            indices.sort_unstable_by(|a, b| b.cmp(a));
-            indices.dedup();
+        StepAction::BatchKeepOnly(indices) => {
             let mgr_clone = macro_manager.clone();
             runtime.spawn(async move {
                 let mut mgr = mgr_clone.write().await;
                 if let Some(m) = mgr.get_macro_mut(&macro_id) {
-                    let mut total_removed = 0usize;
-                    for i in indices {
-                        if let Some((_new_idx, removed)) = m.keep_only_step(i) {
-                            total_removed += removed;
-                        }
-                    }
+                    let total_removed = m.keep_only_steps(&indices);
                     if total_removed > 0 {
                         info!(
                             macro_id = %macro_id,
@@ -3503,12 +3493,7 @@ fn draw_streamdeck_step_list(
             eng,
             button_idx,
             move |b| {
-                if idx < b.steps.len() {
-                    b.steps.remove(idx);
-                    if b.current_step as usize >= b.steps.len() {
-                        b.current_step = 0;
-                    }
-                }
+                b.remove_step(idx);
             },
         ));
     }
@@ -3523,10 +3508,7 @@ fn draw_streamdeck_step_list(
             eng,
             button_idx,
             move |b| {
-                if from < b.steps.len() && to < b.steps.len() {
-                    let item = b.steps.remove(from);
-                    b.steps.insert(to, item);
-                }
+                b.move_step(from, to);
             },
         ));
     }

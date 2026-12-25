@@ -18,7 +18,13 @@ pub struct InspectorTabState {
     pub sort_column: SortColumn,
     /// Sort ascending.
     pub sort_ascending: bool,
+    /// The table as last built, and what it was built from.
+    rows: Vec<InspectorRow>,
+    built_from: Option<RowsKey>,
 }
+
+/// What the rows depend on: the mirror's generation, the filters and the sort.
+type RowsKey = (u64, String, Option<ChannelTypeFilter>, SortColumn, bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelTypeFilter {
@@ -86,16 +92,77 @@ impl Default for InspectorTabState {
             channel_type_filter: None,
             sort_column: SortColumn::Channel,
             sort_ascending: true,
+            rows: Vec::new(),
+            built_from: None,
         }
     }
 }
 
 /// A single row in the inspector table.
 struct InspectorRow {
+    id: ChannelId,
     channel: String,
     parameter: String,
     value: String,
-    channel_color: egui::Color32,
+}
+
+/// Rebuild the rows if the mirror, the filters or the sort changed. While the
+/// mirror's lock is busy the previous rows stay.
+fn refresh_rows(tab: &mut InspectorTabState, state: &Arc<RwLock<ConsoleState>>) {
+    // Only copy under the lock: the desk's updates wait for it.
+    let (entries, key) = {
+        let Ok(st) = state.try_read() else { return };
+        let key = (
+            st.generation(),
+            tab.filter.to_lowercase(),
+            tab.channel_type_filter,
+            tab.sort_column,
+            tab.sort_ascending,
+        );
+        if tab.built_from.as_ref() == Some(&key) {
+            return;
+        }
+        let entries: Vec<_> = st
+            .iter_parameters()
+            .filter(|(addr, _)| {
+                tab.channel_type_filter
+                    .is_none_or(|ct| ct.matches(&addr.channel))
+            })
+            .map(|(addr, value)| (addr.clone(), value.clone()))
+            .collect();
+        (entries, key)
+    };
+
+    let filter = &key.1;
+    let mut rows: Vec<InspectorRow> = entries
+        .into_iter()
+        .map(|(addr, value)| InspectorRow {
+            channel: format!("{}", addr.channel),
+            parameter: format!("{:?}", addr.parameter),
+            value: format!("{}", value),
+            id: addr.channel,
+        })
+        .filter(|row| {
+            filter.is_empty()
+                || row.channel.to_lowercase().contains(filter)
+                || row.parameter.to_lowercase().contains(filter)
+                || row.value.to_lowercase().contains(filter)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let cmp = match tab.sort_column {
+            SortColumn::Channel => a.channel.cmp(&b.channel),
+            SortColumn::Parameter => a.parameter.cmp(&b.parameter),
+            SortColumn::Value => a.value.cmp(&b.value),
+        };
+        if tab.sort_ascending {
+            cmp
+        } else {
+            cmp.reverse()
+        }
+    });
+    tab.rows = rows;
+    tab.built_from = Some(key);
 }
 
 /// Draw the Inspector tab.
@@ -184,67 +251,8 @@ pub fn draw_inspector_tab(
 
     ui.add_space(4.0);
 
-    // ── Build rows ──
-    let rows = if let Ok(st) = state.try_read() {
-        let filter_lower = tab.filter.to_lowercase();
-        let mut rows: Vec<InspectorRow> = st
-            .iter_parameters()
-            .filter(|(addr, _)| {
-                if let Some(ref ct) = tab.channel_type_filter {
-                    if !ct.matches(&addr.channel) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|(addr, value)| InspectorRow {
-                channel: format!("{}", addr.channel),
-                parameter: format!("{:?}", addr.parameter),
-                value: format!("{}", value),
-                channel_color: theme::channel_color(&addr.channel),
-            })
-            .filter(|row| {
-                if filter_lower.is_empty() {
-                    return true;
-                }
-                row.channel.to_lowercase().contains(&filter_lower)
-                    || row.parameter.to_lowercase().contains(&filter_lower)
-                    || row.value.to_lowercase().contains(&filter_lower)
-            })
-            .collect();
-
-        // Sort
-        match tab.sort_column {
-            SortColumn::Channel => rows.sort_by(|a, b| {
-                let cmp = a.channel.cmp(&b.channel);
-                if tab.sort_ascending {
-                    cmp
-                } else {
-                    cmp.reverse()
-                }
-            }),
-            SortColumn::Parameter => rows.sort_by(|a, b| {
-                let cmp = a.parameter.cmp(&b.parameter);
-                if tab.sort_ascending {
-                    cmp
-                } else {
-                    cmp.reverse()
-                }
-            }),
-            SortColumn::Value => rows.sort_by(|a, b| {
-                let cmp = a.value.cmp(&b.value);
-                if tab.sort_ascending {
-                    cmp
-                } else {
-                    cmp.reverse()
-                }
-            }),
-        }
-
-        rows
-    } else {
-        vec![]
-    };
+    refresh_rows(tab, state);
+    let rows = &tab.rows;
 
     // ── Table ──
     let text_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -309,7 +317,7 @@ pub fn draw_inspector_tab(
                     body.rows(row_height, rows.len(), |mut row| {
                         let entry = &rows[row.index()];
                         row.col(|ui| {
-                            ui.colored_label(entry.channel_color, &entry.channel);
+                            ui.colored_label(theme::channel_color(&entry.id), &entry.channel);
                         });
                         row.col(|ui| {
                             ui.label(&entry.parameter);
@@ -320,4 +328,63 @@ pub fn draw_inspector_tab(
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterValue};
+
+    /// Audit ui-editors-21: the rows are kept between frames, but follow the
+    /// desk, the filters and the sort at once.
+    #[test]
+    fn rows_follow_the_desk_and_are_kept_otherwise() {
+        let state = Arc::new(RwLock::new(ConsoleState::new(Default::default())));
+        let set = |ch: ChannelId, v: f32| {
+            let addr = ParameterAddress {
+                channel: ch,
+                parameter: ParameterPath::Fader,
+            };
+            state
+                .blocking_write()
+                .update(addr, ParameterValue::Float(v));
+        };
+        let mut tab = InspectorTabState::default();
+        let show = |tab: &mut InspectorTabState| {
+            refresh_rows(tab, &state);
+            tab.rows
+                .iter()
+                .map(|r| r.channel.clone())
+                .collect::<Vec<_>>()
+        };
+        set(ChannelId::Input(1), -10.0);
+        set(ChannelId::Aux(2), -20.0);
+        assert_eq!(show(&mut tab), ["Aux 2", "Input 1"]);
+
+        // Nothing changed: not built again.
+        tab.rows[0].value = "kept".into();
+        show(&mut tab);
+        assert_eq!(tab.rows[0].value, "kept");
+
+        set(ChannelId::Aux(2), -5.0);
+        show(&mut tab);
+        assert_eq!(
+            tab.rows[0].value,
+            ParameterValue::Float(-5.0).to_string(),
+            "the desk's new value"
+        );
+
+        // A busy lock doesn't empty the table.
+        let busy = state.blocking_write();
+        assert_eq!(show(&mut tab).len(), 2);
+        drop(busy);
+
+        tab.sort_ascending = false;
+        assert_eq!(show(&mut tab), ["Input 1", "Aux 2"]);
+        tab.channel_type_filter = Some(ChannelTypeFilter::Input);
+        assert_eq!(show(&mut tab), ["Input 1"]);
+        tab.channel_type_filter = None;
+        tab.filter = "AUX".into();
+        assert_eq!(show(&mut tab), ["Aux 2"]);
+    }
 }

@@ -4317,6 +4317,7 @@ impl eframe::App for HiJackApp {
                         &self.state,
                         &self.ipad_sender,
                         &self.osc_log,
+                        self.offline_mode.load(Ordering::Relaxed),
                         &self.setup.console_ip,
                         &self.runtime,
                     );

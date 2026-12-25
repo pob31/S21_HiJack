@@ -1792,8 +1792,7 @@ impl ParameterSection {
 
 /// One row of the protocol-coverage matrix shown in the setup-tab help card.
 /// `gp` = reachable via GP OSC, `ipad` = reachable via the iPad protocol.
-/// Items where both are false (e.g. dynamic-EQ over/under) are surfaced so
-/// the operator knows the parameter exists but is console-surface only.
+/// An item with both false would be console-surface only (none is today).
 pub struct ProtocolCoverageRow {
     pub label: &'static str,
     pub gp: bool,
@@ -1862,7 +1861,7 @@ pub const PROTOCOL_COVERAGE: &[ProtocolCoverageRow] = &[
     ProtocolCoverageRow {
         label: "Dynamic EQ over/under mode",
         gp: false,
-        ipad: false,
+        ipad: true,
     },
     ProtocolCoverageRow {
         label: "Compressor (single-band + multiband)",
@@ -1910,7 +1909,7 @@ pub const PROTOCOL_COVERAGE: &[ProtocolCoverageRow] = &[
         ipad: true,
     },
     ProtocolCoverageRow {
-        label: "Control group level / mute",
+        label: "Control group membership (level / mute)",
         gp: false,
         ipad: true,
     },
@@ -2415,6 +2414,29 @@ mod tests {
         assert!(ParameterPath::CgLevel.to_gp_osc_suffix().is_none());
         assert!(ParameterPath::InsertAEnabled.to_gp_osc_suffix().is_none());
         assert!(ParameterPath::GeqBandGain(1).to_gp_osc_suffix().is_none());
+    }
+
+    /// Audit model-persistence-5: no row may claim "console surface only" for
+    /// something a protocol carries.
+    #[test]
+    fn coverage_card_matches_the_mappings() {
+        let row = |label: &str| {
+            let row = PROTOCOL_COVERAGE
+                .iter()
+                .find(|r| r.label.starts_with(label));
+            row.map(|r| (r.gp, r.ipad)).expect("the row")
+        };
+        let mapped =
+            |p: ParameterPath| (p.to_gp_osc_suffix().is_some(), p.to_ipad_suffix().is_some());
+        assert_eq!(
+            row("Dynamic EQ over/under"),
+            mapped(ParameterPath::EqBandDynOverUnder(1))
+        );
+        assert_eq!(
+            row("Control group membership"),
+            mapped(ParameterPath::CgLevel)
+        );
+        assert!(PROTOCOL_COVERAGE.iter().all(|r| r.gp || r.ipad));
     }
 
     #[test]

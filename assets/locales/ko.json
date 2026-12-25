@@ -77,7 +77,7 @@
   "macro.add_swatch": "현재 색상을 저장된 견본에 추가합니다 (쇼별)",
   "macro.clear_selection": "다중 선택을 해제합니다",
   "macro.create": "왼쪽에 입력한 이름으로 비어 있는 새 매크로를 생성합니다.",
-  "macro.dedup_selected": "선택한 각 스텝에 대해 동일한 (채널, 파라미터)를 가진 다른 스텝을 제거합니다",
+  "macro.dedup_selected": "선택한 각 스텝에 대해 동일한 (채널, 파라미터)를 가진 선택하지 않은 스텝을 제거합니다",
   "macro.delete_selected": "선택한 모든 스텝을 제거합니다",
   "macro.delete_step": "이 스텝을 삭제합니다",
   "macro.info_empty": "아직 정의된 매크로가 없습니다. 하나를 만들어 단계 시퀀스를 기록하거나 구성하세요.",

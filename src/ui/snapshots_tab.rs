@@ -2741,39 +2741,78 @@ fn osc_args_to_text(args: &[OscArg]) -> String {
                     format!("{s}.0")
                 }
             }
-            OscArg::Str(s) => format!("\"{s}\""),
+            OscArg::Str(s) => {
+                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            }
             OscArg::Bool(b) => b.to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Parse a space-separated args string into typed OSC args. `"quoted"` → string;
-/// `true`/`false` → bool; a bare integer (no `.`) → int; otherwise a float;
-/// anything else → string. Strings with spaces are not supported.
+/// A leading `"quoted string"` of `s`, unescaped, and what follows it. It ends
+/// at a `"` with a space or nothing after it. `\"` and `\\` are escapes; any
+/// other backslash stands for itself.
+fn split_quoted(s: &str) -> Option<(String, &str)> {
+    let mut rest = s.strip_prefix('"')?;
+    let mut text = String::new();
+    loop {
+        let c = rest.chars().next()?;
+        let after = &rest[c.len_utf8()..];
+        match c {
+            '\\' if after.starts_with(['"', '\\']) => {
+                text.push_str(&after[..1]);
+                rest = &after[1..];
+                continue;
+            }
+            '"' if after.chars().next().is_none_or(char::is_whitespace) => {
+                return Some((text, after));
+            }
+            _ => text.push(c),
+        }
+        rest = after;
+    }
+}
+
+/// Parse a space-separated args string into typed OSC args. `"quoted"` → string
+/// (see [`split_quoted`]); `true`/`false` → bool; a bare integer (no `.`) → int;
+/// otherwise a float; anything else → string.
 fn parse_osc_args(s: &str) -> Vec<OscArg> {
-    s.split_whitespace()
-        .map(|tok| {
-            if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
-                return OscArg::Str(tok[1..tok.len() - 1].to_string());
-            }
-            if tok == "true" {
-                return OscArg::Bool(true);
-            }
-            if tok == "false" {
-                return OscArg::Bool(false);
-            }
-            if !tok.contains('.') {
-                if let Ok(i) = tok.parse::<i32>() {
-                    return OscArg::Int(i);
-                }
-            }
-            if let Some(f) = parse_finite_f32(tok) {
-                return OscArg::Float(f);
-            }
-            OscArg::Str(tok.to_string())
-        })
-        .collect()
+    let mut rest = s.trim_start();
+    let mut args = Vec::new();
+    while !rest.is_empty() {
+        if let Some((text, after)) = split_quoted(rest) {
+            args.push(OscArg::Str(text));
+            rest = after.trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            args.push(parse_osc_arg(&rest[..end]));
+            rest = rest[end..].trim_start();
+        }
+    }
+    args
+}
+
+/// One token of [`parse_osc_args`].
+fn parse_osc_arg(tok: &str) -> OscArg {
+    if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
+        return OscArg::Str(tok[1..tok.len() - 1].to_string());
+    }
+    if tok == "true" {
+        return OscArg::Bool(true);
+    }
+    if tok == "false" {
+        return OscArg::Bool(false);
+    }
+    if !tok.contains('.') {
+        if let Ok(i) = tok.parse::<i32>() {
+            return OscArg::Int(i);
+        }
+    }
+    if let Some(f) = parse_finite_f32(tok) {
+        return OscArg::Float(f);
+    }
+    OscArg::Str(tok.to_string())
 }
 
 /// What the operator asked for in the External Triggers sub-section.
@@ -2947,7 +2986,9 @@ fn draw_external_triggers(
                                 )
                                 .on_hover_text(
                                     "Space-separated. Bare integers → int, decimals → float, \
-                                     true/false → bool, \"quoted\"/other → string.",
+                                     true/false → bool, \"quoted\"/other → string. \
+                                     Quote a string with spaces; type \\\" for a \
+                                     quote mark inside it.",
                                 );
                             });
                         }
@@ -3826,6 +3867,56 @@ mod tests {
     use super::*;
     use crate::model::channel::ChannelId;
     use crate::model::parameter::ParameterPath;
+
+    #[test]
+    fn trigger_args_round_trip_through_the_editor() {
+        let s = |t: &str| OscArg::Str(t.into());
+        let args = vec![
+            s("Act 1"),
+            // What an earlier version stored for a typed "Act 1".
+            s("\"Act"),
+            s("1\""),
+            s(""),
+            s("  two  spaces\t"),
+            s("say \"hi\" now"),
+            s("C:\\dir\\"),
+            s("\\\""),
+            s("12"),
+            s("true"),
+            s("Übung 1"),
+            OscArg::Int(-3),
+            OscArg::Float(2.0),
+            OscArg::Float(1e-10),
+            OscArg::Float(f32::MAX),
+            OscArg::Bool(false),
+        ];
+        assert_eq!(parse_osc_args(&osc_args_to_text(&args)), args);
+        for a in args {
+            let one = [a];
+            assert_eq!(parse_osc_args(&osc_args_to_text(&one)), one);
+        }
+    }
+
+    #[test]
+    fn typed_trigger_args() {
+        let s = |t: &str| OscArg::Str(t.into());
+        assert_eq!(
+            parse_osc_args(r#" /cue "Act 1" 12 "Q3"  0.5 true "#),
+            [
+                s("/cue"),
+                s("Act 1"),
+                OscArg::Int(12),
+                s("Q3"),
+                OscArg::Float(0.5),
+                OscArg::Bool(true)
+            ]
+        );
+        assert_eq!(parse_osc_args(r#""say \"hi\"""#), [s("say \"hi\"")]);
+        // As before quoting took spaces: lone quote marks and backslashes.
+        assert_eq!(parse_osc_args(r#"5" "Act"#), [s("5\""), s("\"Act")]);
+        assert_eq!(parse_osc_args(r#""a"b" ""#), [s("a\"b"), s("\"")]);
+        assert_eq!(parse_osc_args(r#""C:\x\""#), [s("C:\\x\\")]);
+    }
 
     /// A snapshot whose scope is the fader of `scope_input`.
     fn snapshot(mgr: &mut CueManager, name: &str, scope_input: u16) -> Uuid {

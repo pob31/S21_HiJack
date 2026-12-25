@@ -80,6 +80,30 @@ impl MacroDef {
         }
         Some((new_idx, removed))
     }
+
+    /// The same for several steps at once: remove every step not in `selected`
+    /// that targets the address of one that is. Returns how many were removed.
+    pub fn keep_only_steps(&mut self, selected: &[usize]) -> usize {
+        let kept_addrs: Vec<ParameterAddress> = selected
+            .iter()
+            .filter_map(|&i| self.steps.get(i)?.parameter_address().cloned())
+            .collect();
+        let before = self.steps.len();
+        let mut i = 0;
+        self.steps.retain(|step| {
+            let keep = selected.contains(&i)
+                || !step
+                    .parameter_address()
+                    .is_some_and(|a| kept_addrs.contains(a));
+            i += 1;
+            keep
+        });
+        let removed = before - self.steps.len();
+        if removed > 0 {
+            self.touch();
+        }
+        removed
+    }
 }
 
 /// A single step within a macro. The `kind` field discriminates
@@ -613,6 +637,45 @@ mod tests {
             m.steps[1].parameter_mode().cloned(),
             Some(MacroStepMode::Fixed(ParameterValue::Float(-5.0)))
         );
+    }
+
+    /// Audit ui-editors-13: each removal used to shift the steps still to come.
+    #[test]
+    fn keep_only_steps_keeps_exactly_the_selected_duplicates() {
+        let mk = |ch: u16, val: f32| {
+            MacroStep::parameter(
+                make_addr(ch, ParameterPath::Fader),
+                MacroStepMode::Fixed(ParameterValue::Float(val)),
+                0,
+            )
+        };
+        // Channels 1 and 2 twice each, and one app action.
+        let steps = vec![
+            mk(1, 0.0),
+            mk(2, 1.0),
+            mk(2, 2.0),
+            mk(1, 3.0),
+            MacroStep {
+                kind: MacroStepKind::GoNextCue,
+                delay_ms: 0,
+            },
+        ];
+        let left = |selected: &[usize]| {
+            let mut m = MacroDef::new("Test".into(), steps.clone());
+            let removed = m.keep_only_steps(selected);
+            assert_eq!(removed, steps.len() - m.steps.len());
+            m.steps
+                .iter()
+                .map(|s| match s.parameter_mode() {
+                    Some(MacroStepMode::Fixed(ParameterValue::Float(v))) => *v,
+                    _ => -1.0,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[2, 3]), [2.0, 3.0, -1.0]);
+        assert_eq!(left(&[1, 3]), [1.0, 3.0, -1.0]);
+        assert_eq!(left(&[0, 3]), [0.0, 1.0, 2.0, 3.0, -1.0], "both selected");
+        assert_eq!(left(&[4, 9]), [0.0, 1.0, 2.0, 3.0, -1.0]);
     }
 
     #[test]
