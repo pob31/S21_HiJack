@@ -1228,6 +1228,9 @@ impl HiJackApp {
                         continue;
                     }
                     self.connected.store(false, Ordering::Relaxed);
+                    // Nothing is connecting any more (see `CueNotFired`).
+                    token.cancel();
+                    self.cancel_token = None;
                     self.setup.status_message = Some(StatusMessage::with_help(
                         format!("Connection failed: {message}"),
                         HelpKey::SetupWarnConnectionFailed,
@@ -1667,6 +1670,8 @@ impl HiJackApp {
                 UiEvent::IpadConnected => {
                     self.setup.ipad_connected = true;
                     self.setup.ipad_silent = false;
+                    let silent = Some(HelpKey::SetupWarnIpadSilent);
+                    self.setup.status_message.take_if(|m| m.help == silent);
                     self.report_progress("iPad protocol connected");
                 }
                 UiEvent::IpadSilent { lost } => {
@@ -1861,10 +1866,25 @@ impl HiJackApp {
                     let pmgr = self.palette_manager.clone();
                     let engine = self.snapshot_engine.clone();
                     let tx = self.ui_tx.clone();
+                    // Its place in the order of GOs is taken here: a GO step
+                    // right after it must play after it.
+                    let ready = pmgr.try_read().ok().map(|mgr| {
+                        macro_actions::PaletteRecall::claim(engine.clone(), &mgr, palette_id)
+                    });
                     self.runtime.spawn(async move {
-                        if let Err(e) =
-                            macro_actions::recall_palette(engine, &pmgr, palette_id, &channel).await
-                        {
+                        let recall = match ready {
+                            Some(recall) => recall,
+                            None => macro_actions::PaletteRecall::claim(
+                                engine,
+                                &*pmgr.read().await,
+                                palette_id,
+                            ),
+                        };
+                        let done = match recall {
+                            Ok(recall) => recall.run(&channel).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = done {
                             let _ = tx.send(UiEvent::MacroExecutionFailed(e));
                         }
                     });

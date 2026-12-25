@@ -114,6 +114,8 @@ async fn absorb_once(
     // state guard before crossing to palette keeps a single safe order.
     let updates = {
         let st = state.read().await;
+        // With the state held, so that it can't be newer than these.
+        let kept = dirty_tracker.read().await.kept_values().clone();
         let mut out = Vec::new();
         for (channel, paths) in &dirty {
             for path in paths {
@@ -129,7 +131,7 @@ async fn absorb_once(
                     channel: channel.clone(),
                     parameter: path.clone(),
                 };
-                if let Some(value) = st.get(&addr).cloned() {
+                if let Some(value) = kept.get(&addr).or_else(|| st.get(&addr)).cloned() {
                     out.push((*pid, path.clone(), value));
                 }
             }

@@ -79,35 +79,38 @@ struct ServerState {
 /// Connection id and the token that ends it, per page.
 type Pages = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
 
-/// Spots a connection whose frames were held up by a dead network. The page
-/// sends a heartbeat every 2 s and gives a connection up after 6 s without an
-/// answer; what then still arrives on it is old.
-struct StallGuard {
-    last_frame: Instant,
-    /// The first frame after a stall, for as long as held-up ones may follow.
-    burst_from: Option<Instant>,
+/// Spots frames that a dead network held up. The page stamps what it sends with
+/// its own clock; the quickest frame so far tells how far that is from ours.
+struct LinkDelay {
+    start: Instant,
+    least_ms: Option<f64>,
 }
 
-impl StallGuard {
-    const STALL: Duration = Duration::from_secs(8);
-    const BURST: Duration = Duration::from_secs(1);
+impl LinkDelay {
+    /// The page itself gives a connection up after 6 s without an answer.
+    const LATE_MS: f64 = 3000.0;
 
     fn new(now: Instant) -> Self {
         Self {
-            last_frame: now,
-            burst_from: None,
+            start: now,
+            least_ms: None,
         }
     }
 
-    /// Note a frame; true if it may have been held up.
-    fn frame(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.last_frame) >= Self::STALL {
-            self.burst_from = Some(now);
-        }
-        self.last_frame = now;
-        self.burst_from
-            .is_some_and(|from| now.duration_since(from) < Self::BURST)
+    /// Note a frame sent at `sent_ms`; true if it is an old one. Also true
+    /// once the page's clock has been set back, until it reconnects.
+    fn frame(&mut self, now: Instant, sent_ms: f64) -> bool {
+        let delay = now.duration_since(self.start).as_secs_f64() * 1000.0 - sent_ms;
+        let least = self.least_ms.map_or(delay, |least| least.min(delay));
+        self.least_ms = Some(least);
+        delay - least > Self::LATE_MS
     }
+}
+
+/// When the page sent a message, by its own clock. Older pages don't say.
+#[derive(serde::Deserialize)]
+struct SentAt {
+    t: Option<f64>,
 }
 
 /// Start the web monitor server: static page + `/ws`, gated by a source-IP CIDR
@@ -411,7 +414,7 @@ async fn handle_ws(socket: WebSocket, server: ServerState) {
     });
 
     // 6. Read loop: socket → commands. Runs until the client goes away.
-    let mut stall = StallGuard::new(Instant::now());
+    let mut link = LinkDelay::new(Instant::now());
     loop {
         tokio::select! {
             // First, or frames already received would be read before it.
@@ -428,8 +431,10 @@ async fn handle_ws(socket: WebSocket, server: ServerState) {
             frame = ws_rx.next() => {
                 match frame {
                     Some(Ok(Message::Text(t))) => {
-                        // Only pages that send `page` have the quick heartbeat.
-                        let held_up = stall.frame(Instant::now()) && page.is_some();
+                        let held_up = serde_json::from_str::<SentAt>(&t)
+                            .ok()
+                            .and_then(|sent| sent.t)
+                            .is_some_and(|at| link.frame(Instant::now(), at));
                         match serde_json::from_str::<protocol::ClientMsg>(&t) {
                             Ok(protocol::ClientMsg::Heartbeat)
                             | Ok(protocol::ClientMsg::Hello { .. }) => {
@@ -683,15 +688,22 @@ mod tests {
     #[test]
     fn frames_held_up_by_a_dead_link_are_spotted() {
         let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut guard = StallGuard::new(start);
-        for ms in [2000, 4000, 4010, 11_900] {
-            assert!(!guard.frame(at(ms)), "at {ms} ms");
-        }
-        for ms in [30_000, 30_001, 30_050] {
-            assert!(guard.frame(at(ms)), "at {ms} ms");
-        }
-        assert!(!guard.frame(at(31_100)), "live again");
+        let mut link = LinkDelay::new(start);
+        // The page's clock is not ours.
+        let mut frame = |at: u64, sent: u64| {
+            link.frame(
+                start + Duration::from_millis(at),
+                1_700_000_000_000.0 + sent as f64,
+            )
+        };
+        assert!(!frame(20, 0));
+        assert!(!frame(2500, 2000), "slow, but not held up");
+        // A phone that slept: a long gap, then a fresh move.
+        assert!(!frame(60_010, 60_000));
+        // Sent into a dead link, delivered when it came back.
+        assert!(frame(90_000, 70_000));
+        assert!(frame(90_001, 80_000));
+        assert!(!frame(90_020, 90_000), "sent after it");
     }
 
     /// Start a web server on a free port with these profiles. Returns the

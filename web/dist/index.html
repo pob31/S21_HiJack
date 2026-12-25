@@ -300,7 +300,7 @@
         S.connected = false; renderStatus();
         if (S.wantOpen) { S.retryTimer = setTimeout(openSocket, S.reconnectDelay); S.reconnectDelay = Math.min(S.reconnectDelay * 2, 10000); }
       }
-      function send(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify(obj)); }
+      function send(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify({ ...obj, t: Date.now() })); }
       function startHeartbeat() { stopHeartbeat(); heartbeat(); S.heartbeatTimer = setInterval(heartbeat, HEARTBEAT_MS); }
       function stopHeartbeat() { clearInterval(S.heartbeatTimer); S.heartbeatTimer = null; S.unanswered = null; }
       // A dead Wi-Fi link closes no socket for minutes, so silence counts as

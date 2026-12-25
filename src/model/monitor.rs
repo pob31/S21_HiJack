@@ -44,6 +44,10 @@ pub struct MonitorClient {
     /// Timestamp of the last received message (runtime only).
     #[serde(skip)]
     pub last_seen: Option<Instant>,
+    /// When a UDP client (a phone) was last heard (runtime only). A web page on
+    /// the same profile leaves it the `endpoint`, which only UDP pushes use.
+    #[serde(skip)]
+    pub udp_seen: Option<Instant>,
 }
 
 impl MonitorClient {
@@ -57,6 +61,7 @@ impl MonitorClient {
             pin: None,
             endpoint: None,
             last_seen: None,
+            udp_seen: None,
         }
     }
 
@@ -85,6 +90,12 @@ impl MonitorClient {
         self.last_seen
             .map(|t| t.elapsed().as_secs() < CONNECTION_TIMEOUT_SECS)
             .unwrap_or(false)
+    }
+
+    /// Whether a UDP client uses this profile now.
+    pub fn has_live_phone(&self) -> bool {
+        self.udp_seen
+            .is_some_and(|t| t.elapsed().as_secs() < CONNECTION_TIMEOUT_SECS)
     }
 }
 

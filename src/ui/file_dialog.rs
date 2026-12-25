@@ -49,7 +49,8 @@ pub fn claim() -> Option<OpenDialog> {
 }
 
 /// What to tell the operator when [`claim`] says no.
-pub const ALREADY_OPEN: &str = "A file dialog is already open: answer it first";
+pub const ALREADY_OPEN: &str =
+    "A file dialog is already open, perhaps behind this window: answer it first";
 
 /// Which dialog to open.
 #[derive(Clone, Copy, Debug)]

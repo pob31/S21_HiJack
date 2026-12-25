@@ -264,6 +264,13 @@ pub struct RecallClaim {
     desk_loaded: bool,
 }
 
+/// A palette's place in the order of recalls (see
+/// [`SnapshotEngine::claim_palette`]).
+pub struct PaletteTurn(GateTurn);
+
+/// See [`SnapshotEngine::slots_taken`].
+pub type SlotsTaken = Arc<std::sync::Mutex<std::collections::HashSet<(ChannelId, PaletteKind)>>>;
+
 enum GateTurn {
     Mine(tokio::sync::OwnedMutexGuard<()>),
     Queued(
@@ -389,9 +396,9 @@ pub struct SnapshotEngine {
     /// stale entry, so it's implicitly safe. `std::sync::Mutex` — only ever
     /// locked for a synchronous read/rebuild, never across an `.await`.
     last_sent_palettes: std::sync::Mutex<HashMap<(ChannelId, PaletteKind), (Uuid, u64)>>,
-    /// Slots a macro has put a palette on since the current recall began. Its
-    /// record, stored when its last fade ends, must not claim them.
-    slots_taken: std::sync::Mutex<std::collections::HashSet<(ChannelId, PaletteKind)>>,
+    /// Slots a macro has written to since the current recall began, which no
+    /// longer hold the palette on record.
+    slots_taken: SlotsTaken,
     /// `console_load_suppression` as it was when `last_sent_palettes` was last
     /// checked. Any other value means the desk loaded a snapshot of its own or
     /// the mirror was read again since, so the palettes may be gone.
@@ -640,13 +647,14 @@ impl SnapshotEngine {
         let Some(prev_snap) = mgr.snapshots.get_mut(&prev_id) else {
             return 0;
         };
+        let kept = dirty_arc.read().await.kept_values().clone();
         let mut count = 0usize;
         for (channel, parameter) in dirty_pairs {
             let addr = ParameterAddress { channel, parameter };
             if !prev_snap.scope.contains(&addr) {
                 continue;
             }
-            let Some(live) = state.get(&addr).cloned() else {
+            let Some(live) = kept.get(&addr).or_else(|| state.get(&addr)).cloned() else {
                 continue;
             };
             prev_snap.data.values.insert(addr, live);
@@ -1011,20 +1019,35 @@ impl SnapshotEngine {
         let epoch = self.recall_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let fresh = self.connection.child_token();
         *guard = fresh.clone();
-        // One poll is enough to join the queue, and the gate is fair.
-        let mut turn: std::pin::Pin<Box<_>> = Box::pin(tokio::task::unconstrained(
-            self.recall_gate.clone().lock_owned(),
-        ));
-        let gate = match futures_util::FutureExt::now_or_never(&mut turn) {
-            Some(guard) => GateTurn::Mine(guard),
-            None => GateTurn::Queued(turn),
-        };
         RecallClaim {
             epoch,
             cancel: fresh,
-            gate,
+            gate: self.join_gate(),
             desk_loaded: false,
         }
+    }
+
+    /// Join the queue at the gate now; one poll is enough, and the gate is fair.
+    fn join_gate(&self) -> GateTurn {
+        let mut turn: std::pin::Pin<Box<_>> = Box::pin(tokio::task::unconstrained(
+            self.recall_gate.clone().lock_owned(),
+        ));
+        match futures_util::FutureExt::now_or_never(&mut turn) {
+            Some(guard) => GateTurn::Mine(guard),
+            None => GateTurn::Queued(turn),
+        }
+    }
+
+    /// Take a place among the recalls for [`Self::apply_palette_claimed`],
+    /// without cancelling a running one. Use it soon: later ones wait for it.
+    pub fn claim_palette(&self) -> PaletteTurn {
+        PaletteTurn(self.join_gate())
+    }
+
+    /// Slots that something other than a cue has written, for the macro engine
+    /// to add to. A cue linking the same palette as before then sends it again.
+    pub fn slots_taken(&self) -> SlotsTaken {
+        self.slots_taken.clone()
     }
 
     /// Send what an unfinished predecessor still owed: at once, without fades,
@@ -1107,9 +1130,10 @@ impl SnapshotEngine {
                 self.clear_last_sent_palettes();
             }
         }
-        self.slots_taken.lock().unwrap().clear();
+        let taken = std::mem::take(&mut *self.slots_taken.lock().unwrap());
         let skip_slots = {
-            let last = self.last_sent_palettes.lock().unwrap();
+            let mut last = self.last_sent_palettes.lock().unwrap();
+            last.retain(|slot, _| !taken.contains(slot));
             if ignore_scope {
                 std::collections::HashSet::new()
             } else {
@@ -1473,12 +1497,13 @@ impl SnapshotEngine {
     ///
     /// Like any macro step it takes the controls over from a running fade, but
     /// doesn't end the cue.
-    pub async fn apply_palette(
+    pub async fn apply_palette_claimed(
         &self,
+        turn: PaletteTurn,
         palette: &ChannelPalette,
         channel: &ChannelId,
     ) -> (usize, usize) {
-        let _gate = self.recall_gate.clone().lock_owned().await;
+        let _gate = turn.0.wait().await;
         let kinds = palette.kinds();
         // Earlier tweaks on these slots are gone from the desk. Left marked as
         // changed, they would have this palette's values absorbed into the one
@@ -1514,14 +1539,10 @@ impl SnapshotEngine {
             }
         }
         // Whatever a cue put on these slots is no longer what the desk holds.
-        let mut taken = self.slots_taken.lock().unwrap();
-        let mut last_sent = self.last_sent_palettes.lock().unwrap();
-        for kind in kinds {
-            let slot = (channel.clone(), kind);
-            last_sent.remove(&slot);
-            taken.insert(slot);
-        }
-        drop((taken, last_sent));
+        self.slots_taken
+            .lock()
+            .unwrap()
+            .extend(kinds.into_iter().map(|kind| (channel.clone(), kind)));
         info!(palette = %palette.name, %channel, sent, skipped, "Palette applied");
         (sent, skipped)
     }
@@ -5752,7 +5773,12 @@ mod tests {
         safe.channel_paths
             .insert(ch.clone(), HashSet::from([ParameterPath::EqBandGain(2)]));
         shared.set(safe);
-        assert_eq!(engine.apply_palette(&macro_eq, &ch).await, (1, 1));
+        assert_eq!(
+            engine
+                .apply_palette_claimed(engine.claim_palette(), &macro_eq, &ch)
+                .await,
+            (1, 1)
+        );
         shared.set(ParameterSafe::default());
 
         // Let the packets sent so far be logged.
@@ -5803,7 +5829,12 @@ mod tests {
             channel: ch.clone(),
             parameter: gain.clone(),
         });
-        assert_eq!(engine.apply_palette(&macro_eq, &ch).await, (1, 0));
+        assert_eq!(
+            engine
+                .apply_palette_claimed(engine.claim_palette(), &macro_eq, &ch)
+                .await,
+            (1, 0)
+        );
         assert!(!dirty.read().await.is_dirty(&ch, &gain));
         assert!(!dirty.read().await.is_suppressed());
         assert!(!fading.await.unwrap().cancelled, "the cue went on");

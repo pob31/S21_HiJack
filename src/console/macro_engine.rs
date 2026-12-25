@@ -63,6 +63,8 @@ pub struct MacroEngine {
     /// thin progress line under the tab bar. `None` for engines built without
     /// a UI (tests, trigger dispatch).
     recall_progress: Option<Arc<RecallProgress>>,
+    /// See [`SnapshotEngine::slots_taken`](crate::console::snapshot_engine::SnapshotEngine::slots_taken).
+    slots_taken: Option<crate::console::snapshot_engine::SlotsTaken>,
     /// See [`Self::set_connection_token`].
     connection: CancellationToken,
     /// See [`Self::set_fixed_connection`].
@@ -106,6 +108,7 @@ impl MacroEngine {
             pace_us,
             recall_progress: None,
             automation: None,
+            slots_taken: None,
             connection: CancellationToken::new(),
             fixed_connection: false,
         }
@@ -118,6 +121,11 @@ impl MacroEngine {
         automation: crate::console::automation_registry::AutomationOverride,
     ) {
         self.automation = Some(automation);
+    }
+
+    /// Tell the snapshot engine which palette slots macros write to.
+    pub fn set_slots_taken(&mut self, slots: crate::console::snapshot_engine::SlotsTaken) {
+        self.slots_taken = Some(slots);
     }
 
     /// Tie macros to the connection, so that Disconnect ends a running one.
@@ -175,12 +183,25 @@ impl MacroEngine {
         // Optimistically reflect our own send into the mirror — the desk doesn't
         // echo OSC-set values back (mirrors the gang engine's mirror update).
         if sent {
-            let old = self.state.write().await.update(addr.clone(), value.clone());
-            if mark_dirty
-                && old.as_ref() != Some(value)
-                && let Some(dirty) = &self.dirty_tracker
-            {
-                dirty.write().await.mark(addr);
+            // Held while marking: whoever reads the state then knows whose the
+            // value is.
+            let mut state = self.state.write().await;
+            let old = state.update(addr.clone(), value.clone());
+            if old.as_ref() != Some(value) {
+                if let Some(dirty) = &self.dirty_tracker {
+                    let mut dirty = dirty.write().await;
+                    if mark_dirty {
+                        dirty.mark(addr);
+                    } else if let Some(old) = old {
+                        dirty.keep_value(addr, old);
+                    }
+                }
+                if let (Some(slots), Some(kind)) =
+                    (&self.slots_taken, addr.parameter.section().palette_kind())
+                {
+                    let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+                    slots.insert((addr.channel.clone(), kind));
+                }
             }
         }
         sent
@@ -1088,6 +1109,55 @@ mod tests {
             assert!(dirty.is_dirty(&ChannelId::Input(8), &ParameterPath::Fader));
             running.abort();
         }
+    }
+
+    /// An untracked macro writes to what the operator has changed: theirs is
+    /// the value to save. A cue must send its palette again over the macro's.
+    #[tokio::test]
+    async fn an_untracked_macro_leaves_the_operators_value_to_save() {
+        let (mut engine, state, _mgr, _rx) = setup_test().await;
+        let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+        engine.set_dirty_tracker(dirty.clone());
+        let slots = crate::console::snapshot_engine::SlotsTaken::default();
+        engine.set_slots_taken(slots.clone());
+        let gain = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::EqBandGain(1),
+        };
+        for (addr, value) in [(&fader(1), -5.0), (&gain, 3.0)] {
+            let value = ParameterValue::Float(value);
+            state.write().await.update(addr.clone(), value);
+            dirty.write().await.mark(addr);
+        }
+        let flat = MacroStep {
+            kind: MacroStepKind::Parameter {
+                address: gain.clone(),
+                mode: MacroStepMode::Fixed(ParameterValue::Float(0.0)),
+            },
+            delay_ms: 0,
+        };
+        let mut def = MacroDef::new("M".into(), vec![set_fader(1, 0), flat]);
+        def.mark_dirty = false;
+        engine.execute(&def).await;
+        engine.execute(&def).await;
+        let mut dirty = dirty.write().await;
+        assert_eq!(
+            dirty.kept_values().get(&fader(1)),
+            Some(&ParameterValue::Float(-5.0))
+        );
+        assert_eq!(
+            dirty.kept_values().get(&gain),
+            Some(&ParameterValue::Float(3.0))
+        );
+        let slot = (
+            ChannelId::Input(1),
+            crate::model::parameter::PaletteKind::Eq,
+        );
+        assert!(slots.lock().unwrap().contains(&slot));
+
+        // The operator moves it again: now the live value counts.
+        dirty.mark(&fader(1));
+        assert_eq!(dirty.kept_values().get(&fader(1)), None);
     }
 
     /// Disconnect ends a running macro, also in the middle of a delay and with

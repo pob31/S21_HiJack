@@ -245,12 +245,21 @@ impl<P: MidiPorts> Worker<P> {
                 self.set_state(None, None);
             }
             MidiCmd::Send(bytes) => {
-                let Some(conn) = self.conn.as_mut() else {
+                if self.conn.is_none() {
                     // `last_error` says why there is none; keep it.
                     warn!("MIDI message not sent: no port connected");
                     return;
-                };
-                if let Err(e) = self.ports.send(conn, &bytes) {
+                }
+                let mut sent = self.send(&bytes);
+                // One failure may be a hiccup: the rest of the cue's messages
+                // are right behind.
+                if sent.is_err() && matches!(self.desired, Some(Desired::Port(_))) {
+                    self.conn = None;
+                    if self.open_desired().is_ok() {
+                        sent = self.send(&bytes);
+                    }
+                }
+                if let Err(e) = sent {
                     warn!("MIDI send failed: {e}");
                     // Opened again by the next scan that lists the port. A
                     // virtual port is the app's own and can't be unplugged.
@@ -264,6 +273,13 @@ impl<P: MidiPorts> Worker<P> {
             }
             // The thread's own loop ends on this.
             MidiCmd::Shutdown => {}
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self.conn.as_mut() {
+            Some(conn) => self.ports.send(conn, bytes),
+            None => Err("no port connected".into()),
         }
     }
 
@@ -371,6 +387,8 @@ mod tests {
         /// `None`: listing fails.
         listed: Option<Vec<String>>,
         send_fails: bool,
+        /// The next send fails, and none after it.
+        hiccup: bool,
         sent: Vec<Vec<u8>>,
     }
 
@@ -388,7 +406,7 @@ mod tests {
             }
         }
         fn send(&mut self, _: &mut (), bytes: &[u8]) -> Result<(), String> {
-            if self.send_fails {
+            if self.send_fails || std::mem::take(&mut self.hiccup) {
                 return Err("gone".into());
             }
             self.sent.push(bytes.to_vec());
@@ -455,6 +473,17 @@ mod tests {
         assert_eq!(connected(&w), None);
         w.ports.send_fails = false;
         w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+    }
+
+    #[test]
+    fn one_failed_send_loses_no_message() {
+        let mut w = worker(&["Synth"]);
+        w.handle(MidiCmd::Connect("Synth".into()));
+        w.ports.hiccup = true;
+        w.handle(MidiCmd::Send(vec![0xB0, 0, 1]));
+        w.handle(MidiCmd::Send(vec![0xC0, 5]));
+        assert_eq!(w.ports.sent, [vec![0xB0, 0, 1], vec![0xC0, 5]]);
         assert_eq!(connected(&w).as_deref(), Some("Synth"));
     }
 

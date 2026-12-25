@@ -490,6 +490,9 @@ async fn run_loop(
                                 set_health(&daemon.state, ConnectionHealth::Lost).await;
                                 resync.desk_lost(&daemon).await;
                             }
+                        } else if recovery_attempted {
+                            // Stale until the desk says something: green again
+                            // here unlocked the monitors of a dead desk.
                         } else if ever_confirmed {
                             // Pinging but threshold not yet hit. Only an
                             // established link earns the optimistic green
@@ -1360,7 +1363,19 @@ mod tests {
 
     /// What the app knows some time after the dot has turned green again.
     async fn state_after_desk_returns(desk: &FakeDesk, daemon: &DaemonState) -> (usize, usize) {
-        wait_health(daemon, ConnectionHealth::Lost, 30).await;
+        // Once in doubt it isn't called live again: that unlocked the monitors
+        // of a dead desk for a few seconds.
+        let (started, mut stale) = (Instant::now(), false);
+        loop {
+            let health = daemon.state.read().await.health;
+            if health == ConnectionHealth::Lost {
+                break;
+            }
+            stale |= health == ConnectionHealth::Stale;
+            assert!(!stale || !health.is_live(), "{health:?} after Stale");
+            assert!(started.elapsed() < Duration::from_secs(30), "never Lost");
+            time::sleep(Duration::from_millis(50)).await;
+        }
         let before = (
             desk.requests("/console/channel/counts"),
             desk.requests("/console/resend"),

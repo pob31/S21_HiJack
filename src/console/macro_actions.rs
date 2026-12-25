@@ -13,9 +13,10 @@ use uuid::Uuid;
 
 use crate::console::cue_manager::CueManager;
 use crate::console::palette_manager::PaletteManager;
-use crate::console::snapshot_engine::SnapshotEngine;
+use crate::console::snapshot_engine::{PaletteTurn, SnapshotEngine};
 use crate::console::trigger_dispatch;
 use crate::model::channel::ChannelId;
+use crate::model::palette::ChannelPalette;
 use crate::model::snapshot::Cue;
 use crate::osc::godot_client::GoDotClient;
 use crate::osc::qlab_client::QLabClient;
@@ -53,37 +54,58 @@ pub async fn recall_snapshot(
     Ok(())
 }
 
-/// "Recall Palette": put the palette on `channel`. The error also names values
-/// that were left out.
-pub async fn recall_palette(
-    engine: Option<Arc<SnapshotEngine>>,
-    palette_manager: &RwLock<PaletteManager>,
-    id: Uuid,
-    channel: &ChannelId,
-) -> Result<(), String> {
-    let palette = palette_manager.read().await.palettes.get(&id).cloned();
-    let problem = match (engine, palette) {
-        (None, _) => "not connected".to_string(),
-        (_, None) => "the palette no longer exists".to_string(),
-        (Some(engine), Some(palette)) => {
-            let name = &palette.name;
-            match engine.apply_palette(&palette, channel).await {
-                (0, _) if engine.is_offline() => {
-                    format!("'{name}' not sent: Offline mode is on")
-                }
-                (0, _) => format!(
-                    "'{name}' not sent: {channel} takes none of its values, \
-                     or the show's safe holds them back"
-                ),
-                (_, 0) => return Ok(()),
-                (_, skipped) => format!(
-                    "'{name}' on {channel}: {skipped} value(s) left out (not \
-                     on this channel, or safed)"
-                ),
+/// "Recall Palette", with its place in the order of GOs. Claimed with the
+/// palettes at hand: waiting for them later could block the recall ahead of it.
+pub struct PaletteRecall {
+    engine: Arc<SnapshotEngine>,
+    palette: ChannelPalette,
+    turn: PaletteTurn,
+}
+
+impl PaletteRecall {
+    pub fn claim(
+        engine: Option<Arc<SnapshotEngine>>,
+        palettes: &PaletteManager,
+        id: Uuid,
+    ) -> Result<Self, String> {
+        let problem = match (engine, palettes.palettes.get(&id)) {
+            (None, _) => "not connected",
+            (_, None) => "the palette no longer exists",
+            (Some(engine), Some(palette)) => {
+                return Ok(Self {
+                    palette: palette.clone(),
+                    turn: engine.claim_palette(),
+                    engine,
+                });
             }
-        }
-    };
-    Err(format!("Recall Palette: {problem}"))
+        };
+        Err(format!("Recall Palette: {problem}"))
+    }
+
+    /// Put the palette on `channel`. The error also names values that were
+    /// left out.
+    pub async fn run(self, channel: &ChannelId) -> Result<(), String> {
+        let (engine, palette) = (&self.engine, &self.palette);
+        let name = &palette.name;
+        let problem = match engine
+            .apply_palette_claimed(self.turn, palette, channel)
+            .await
+        {
+            (0, _) if engine.is_offline() => {
+                format!("'{name}' not sent: Offline mode is on")
+            }
+            (0, _) => format!(
+                "'{name}' not sent: {channel} takes none of its values, \
+                 or the show's safe holds them back"
+            ),
+            (_, 0) => return Ok(()),
+            (_, skipped) => format!(
+                "'{name}' on {channel}: {skipped} value(s) left out (not \
+                 on this channel, or safed)"
+            ),
+        };
+        Err(format!("Recall Palette: {problem}"))
+    }
 }
 
 /// Send one message to QLab. `label` names the step in the error.
@@ -160,11 +182,14 @@ impl HeadlessActions {
                 palette_id,
                 channel,
             } => {
-                let (engine, palettes) = (engine.clone(), palettes.clone());
+                let recall =
+                    PaletteRecall::claim(Some(engine.clone()), &*palettes.read().await, palette_id);
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        recall_palette(Some(engine), &palettes, palette_id, &channel).await
-                    {
+                    let done = match recall {
+                        Ok(recall) => recall.run(&channel).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = done {
                         warn!("{e}");
                     }
                 });
@@ -355,6 +380,31 @@ mod tests {
         })
         .await;
         assert_eq!(hear(&desk).await.addr, "/channel/7/eq/0/gain");
+
+        // A GO right after a palette plays after it.
+        for _ in 0..20 {
+            for (n, parameter) in [(2, ParameterPath::Fader), (7, ParameterPath::EqBandGain(1))] {
+                let channel = ChannelId::Input(n);
+                state.write().await.update(
+                    ParameterAddress { channel, parameter },
+                    ParameterValue::Float(0.0),
+                );
+            }
+            cue_manager.write().await.fire_cue_number(1.0);
+            let steps = [
+                MacroStepKind::RecallPalette {
+                    id: palette_id,
+                    channel: ChannelId::Input(7),
+                },
+                MacroStepKind::GoNextCue,
+            ]
+            .map(|kind| MacroStep { kind, delay_ms: 0 });
+            macros
+                .execute(&MacroDef::new("M".into(), steps.into()))
+                .await;
+            assert_eq!(hear(&desk).await.addr, "/channel/7/eq/0/gain");
+            assert_eq!(hear(&desk).await.addr, "/channel/2/fader");
+        }
 
         run(MacroStepKind::QLabGoCue {
             cue_number: "12".into(),

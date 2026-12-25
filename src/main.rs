@@ -698,6 +698,7 @@ async fn run_headless(args: Args) {
     macro_engine.set_recall_progress(recall_progress.clone());
     macro_engine.set_sent_log(sent_log.clone());
     macro_engine.set_automation_override(automation_override.clone());
+    macro_engine.set_slots_taken(snapshot_engine.slots_taken());
     macro_engine.set_profile(profile.clone());
     macro_engine.set_fixed_connection();
     // Wrapped in `Arc` after the iPad sender is wired in below (see the
