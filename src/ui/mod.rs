@@ -4,6 +4,7 @@ pub mod channel_tile;
 pub mod cue_list_popup;
 pub mod cue_transport;
 pub mod fake_fullscreen;
+pub mod file_dialog;
 pub mod fonts;
 pub mod gang_member_picker;
 pub mod gangs_tab;
@@ -285,6 +286,14 @@ pub enum UiEvent {
         show: u64,
     },
     ShowFileError(String),
+    /// A file dialog was answered; `path` is `None` if it was cancelled.
+    FileDialogDone {
+        purpose: file_dialog::Purpose,
+        path: Option<std::path::PathBuf>,
+    },
+    /// Offline mode kept a cue trigger from going out or coming in; the
+    /// sentence says which, for the banner.
+    OfflineHeldBack(String),
     /// Setup → Session report… finished: the written path, or the error.
     SessionReportDone(Result<String, String>),
     /// New finished clearing the show, so the UI can take a fresh
@@ -342,11 +351,8 @@ pub enum UiEvent {
     /// `/godot/described` answers, or why it failed. Shown as the Setup
     /// status line.
     GoDotNotice(crate::console::godot_link::GoDotNotice),
-    /// A snapshot's cue was made or updated in Go.dot: the app keeps its
-    /// identifier on the snapshot, so the next capture updates the same cue.
+    /// A snapshot's cue was made or updated in Go.dot.
     GoDotCaptured {
-        snapshot_id: uuid::Uuid,
-        cue_id: String,
         /// `created` or `updated`.
         outcome: String,
         /// The cue's number and name in Go.dot, as they now stand.

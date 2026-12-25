@@ -169,6 +169,8 @@ pub struct SnapshotsTabState {
     /// The "ignore scope" box beside "Go.dot recall cue": the cue recalls
     /// with `/s21/snapshot/recall_full`, every stored parameter.
     pub godot_ignore_scope: bool,
+    /// On while an export to QLab or Go.dot runs. See [`start_export`].
+    pub export_running: Arc<AtomicBool>,
 }
 
 /// Where the Snapshots tab sends its exports: the show's cueing system and,
@@ -222,6 +224,7 @@ impl Default for SnapshotsTabState {
             shift_status: None,
             shift_result_rx: None,
             godot_ignore_scope: false,
+            export_running: Arc::default(),
         }
     }
 }
@@ -3366,6 +3369,26 @@ pub fn recall_snapshot_by_id(
     });
 }
 
+/// An export to QLab or Go.dot in progress, until this is dropped.
+struct ExportGuard(Arc<AtomicBool>);
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Start an export, or `None` while another one runs. QLab builds cues
+/// through its one "selected" cue, so two exports would write into each
+/// other's; two first captures of a snapshot would make two Go.dot cues.
+fn start_export(snap_state: &mut SnapshotsTabState) -> Option<ExportGuard> {
+    if snap_state.export_running.swap(true, Ordering::SeqCst) {
+        snap_state.status_message = Some("An export is still running: wait for it to end".into());
+        return None;
+    }
+    Some(ExportGuard(snap_state.export_running.clone()))
+}
+
 /// Phase D: spawn a background task that builds the per-parameter QLab
 /// export (one network cue per stored parameter, all in a group) and fires
 /// it at the configured QLab address. Reports success/failure via
@@ -3385,12 +3408,16 @@ fn qlab_export_full_snapshot(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let pal_mgr = palette_manager.clone();
     let st = console_state.clone();
     let tx = ui_tx.clone();
 
     runtime.spawn(async move {
+        let _running = running;
         // Pull the snapshot under the cue-manager lock.
         let mgr = cue_mgr.read().await;
         let Some(snapshot) = mgr.snapshots.get(&snap_id).cloned() else {
@@ -3454,10 +3481,14 @@ fn qlab_create_trigger_cue(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let tx = ui_tx.clone();
 
     runtime.spawn(async move {
+        let _running = running;
         let mgr = cue_mgr.read().await;
         let Some(snapshot) = mgr.snapshots.get(&snap_id).cloned() else {
             return;
@@ -3517,6 +3548,7 @@ fn draw_qlab_export_buttons(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    let can_export = has_selection && !snap_state.export_running.load(Ordering::SeqCst);
     let target = format!("{}:{}", cueing.qlab_ip, cueing.qlab_port);
 
     // Kept as explicit scoped buttons (not row_action_button) because we need
@@ -3525,7 +3557,7 @@ fn draw_qlab_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "QLab trigger cue",
                     theme::ACCENT_BLUE,
@@ -3551,7 +3583,7 @@ fn draw_qlab_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "QLab export",
                     theme::ACCENT_BLUE,
@@ -3592,6 +3624,7 @@ fn draw_godot_export_buttons(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    let can_export = has_selection && !snap_state.export_running.load(Ordering::SeqCst);
     let target = format!(
         "{}:{}",
         if cueing.godot_ip.trim().is_empty() {
@@ -3606,7 +3639,7 @@ fn draw_godot_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "Go.dot recall cue",
                     theme::ACCENT_BLUE,
@@ -3636,7 +3669,7 @@ fn draw_godot_export_buttons(
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::new(12.0, 4.0);
             ui.add_enabled(
-                has_selection,
+                can_export,
                 theme::action_button(
                     "Go.dot console capture",
                     theme::ACCENT_BLUE,
@@ -3672,9 +3705,11 @@ enum GoDotExport {
 
 /// Spawn a capture of the selected snapshot into Go.dot: build the cue,
 /// give it the snapshot's Go.dot identifier (or a fresh one), capture it
-/// after Go.dot's standby (or update it in place), and report. On success
-/// `UiEvent::GoDotCaptured` lets the app keep the identifier on the
-/// snapshot; a refusal or silence is `UiEvent::GoDotCaptureFailed`.
+/// after Go.dot's standby (or update it in place), and report. The identifier
+/// is kept on the snapshot (an edit: the show then differs from what was
+/// saved) when the cue is in Go.dot or may be, so the next capture updates it.
+/// Reports `UiEvent::GoDotCaptured`, or `GoDotCaptureFailed` on a refusal or
+/// silence.
 #[allow(clippy::too_many_arguments)]
 fn godot_capture(
     snap_state: &mut SnapshotsTabState,
@@ -3689,6 +3724,9 @@ fn godot_capture(
     let Some(snap_id) = snap_state.selected_snapshot_id else {
         return;
     };
+    let Some(running) = start_export(snap_state) else {
+        return;
+    };
     let cue_mgr = cue_manager.clone();
     let pal_mgr = palette_manager.clone();
     let st = console_state.clone();
@@ -3697,6 +3735,7 @@ fn godot_capture(
     let godot_port = cueing.godot_port;
 
     runtime.spawn(async move {
+        let _running = running;
         let Some(snapshot) = cue_mgr.read().await.snapshots.get(&snap_id).cloned() else {
             return;
         };
@@ -3730,6 +3769,18 @@ fn godot_capture(
             }
             Err(e) => Err(e),
         };
+        let may_exist = match &result {
+            Ok(_) => true,
+            Err(e) => e.cue_may_exist(),
+        };
+        if may_exist
+            && !cue_mgr
+                .write()
+                .await
+                .set_godot_cue_id(snap_id, cue.id.clone())
+        {
+            tracing::warn!(%snap_id, cue.id, "Go.dot capture: the snapshot was deleted meanwhile");
+        }
         match result {
             Ok(acks) => {
                 let (outcome, number, name) = match acks.first() {
@@ -3742,8 +3793,6 @@ fn godot_capture(
                     _ => ("created".to_string(), String::new(), cue.name.clone()),
                 };
                 let _ = tx.send(UiEvent::GoDotCaptured {
-                    snapshot_id: snap_id,
-                    cue_id: cue.id.clone(),
                     outcome,
                     number,
                     name,
@@ -3752,8 +3801,14 @@ fn godot_capture(
                 });
             }
             Err(e) => {
+                let incomplete = if may_exist {
+                    " The cue may be in Go.dot, incomplete: capture it again, which updates \
+                     that same cue."
+                } else {
+                    ""
+                };
                 let _ = tx.send(UiEvent::GoDotCaptureFailed(format!(
-                    "Go.dot {what} for '{}' failed: {e}",
+                    "Go.dot {what} for '{}' failed: {e}{incomplete}",
                     snapshot.name
                 )));
             }
@@ -3787,6 +3842,118 @@ mod tests {
         let id = snap.id;
         mgr.add_snapshot(snap);
         id
+    }
+
+    // ── Exports to QLab and Go.dot ──
+
+    /// A second QLab export would send its `/cue/selected/*` messages in
+    /// between the first one's.
+    #[test]
+    fn a_second_export_waits_for_the_first() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let qlab = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        qlab.set_read_timeout(Some(std::time::Duration::from_millis(400)))
+            .unwrap();
+        let port = qlab.local_addr().unwrap().port();
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let id = snapshot(&mut mgr, "Verse", 1);
+        let cues = Arc::new(RwLock::new(mgr));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = SnapshotsTabState {
+            selected_snapshot_id: Some(id),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            qlab_create_trigger_cue(
+                &mut state,
+                &cues,
+                "127.0.0.1".into(),
+                port,
+                1,
+                rt.handle(),
+                &tx,
+            );
+        }
+        let refused = state.status_message.as_ref().unwrap().text.clone();
+        assert!(refused.contains("still running"), "{refused}");
+        let mut buf = [0u8; 1024];
+        let mut groups = 0;
+        while let Ok((n, _)) = qlab.recv_from(&mut buf) {
+            let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+            groups += usize::from(format!("{p:?}").contains("\"/new\""));
+        }
+        assert_eq!(groups, 1);
+
+        // Nobody answers, so the export gives up, and another one may start.
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.export_running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A capture whose answer was lost may have made its cue: the next one
+    /// must name the same cue, not draw a new identifier.
+    #[test]
+    fn a_failed_go_dot_capture_is_retried_on_the_same_cue() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let godot = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        godot
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut mgr = CueManager::new(crate::model::snapshot::CueList::default());
+        let id = snapshot(&mut mgr, "Verse", 1);
+        let cues = Arc::new(RwLock::new(mgr));
+        let console = Arc::new(RwLock::new(ConsoleState::new(
+            crate::model::config::ConsoleConfig::default(),
+        )));
+        let palettes = Arc::new(RwLock::new(PaletteManager::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = SnapshotsTabState {
+            selected_snapshot_id: Some(id),
+            ..Default::default()
+        };
+        let cueing = CueingTarget {
+            system: CueingSystem::GoDot,
+            qlab_ip: "127.0.0.1",
+            qlab_port: 53000,
+            qlab_patch_app: 1,
+            qlab_patch_console: 2,
+            godot_ip: "127.0.0.1",
+            godot_port: godot.local_addr().unwrap().port(),
+        };
+        let mut captured_id = || {
+            state.export_running = Arc::default();
+            godot_capture(
+                &mut state,
+                &console,
+                &cues,
+                &palettes,
+                GoDotExport::Recall {
+                    ignore_scope: false,
+                },
+                &cueing,
+                rt.handle(),
+                &tx,
+            );
+            let mut buf = [0u8; 2048];
+            let (n, _) = godot.recv_from(&mut buf).unwrap();
+            let (_, p) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+            let rosc::OscPacket::Message(m) = p else {
+                panic!("expected a message");
+            };
+            let failure = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(UiEvent::GoDotCaptureFailed(text)) => text,
+                other => panic!("{other:?}"),
+            };
+            assert!(failure.contains("capture it again"), "{failure}");
+            format!("{:?}", m.args[3])
+        };
+        let first = captured_id();
+        assert_eq!(captured_id(), first);
+        let kept = cues.blocking_read().snapshots[&id].godot_cue_id.clone();
+        assert!(first.contains(&kept.unwrap()));
     }
 
     // ── Leaving a cue with unsaved edits, with real input ──

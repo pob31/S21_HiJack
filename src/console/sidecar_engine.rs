@@ -284,16 +284,11 @@ fn run_sidecar_thread(
                 mode,
                 value14,
             })) => {
-                if let Some(bytes) = encode_motor(&control, &mode, value14) {
-                    send_to_port(&mut slots, &state, port, &bytes);
-                }
+                let messages = encode_motor(&control, &mode, value14);
+                send_all_to_port(&mut slots, &state, port, &messages);
             }
             Ok(ThreadMsg::Cmd(SidecarCmd::Send { port, messages })) => {
-                for bytes in &messages {
-                    if !send_to_port(&mut slots, &state, port, bytes) {
-                        break;
-                    }
-                }
+                send_all_to_port(&mut slots, &state, port, &messages);
             }
             Ok(ThreadMsg::Raw(port, bytes, len)) => {
                 if let Some(slot) = slots.get_mut(usize::from(port))
@@ -348,6 +343,20 @@ fn run_sidecar_thread(
                 s.available_inputs = inputs;
                 s.available_outputs = outputs;
             }
+        }
+    }
+}
+
+/// Send messages one at a time, up to the first that fails.
+fn send_all_to_port(
+    slots: &mut [PortSlot],
+    state: &Arc<RwLock<SidecarMidiState>>,
+    port: u8,
+    messages: &[Vec<u8>],
+) {
+    for bytes in messages {
+        if !send_to_port(slots, state, port, bytes) {
+            break;
         }
     }
 }
@@ -550,32 +559,30 @@ fn parse_midi(bytes: &[u8], last_status: &mut Option<u8>) -> Option<HwEvent> {
     }
 }
 
-/// Re-encode a 14-bit position for the wire per the control's mode.
+/// Re-encode a 14-bit position for the wire per the control's mode, as the
+/// messages to send. One list entry per MIDI message: midir takes one per
+/// send (Windows refuses two together, Linux sends only the first).
 /// Relative encoders and note selectors have no position to drive.
-fn encode_motor(control: &ControlSelector, mode: &ControlMode, value14: u16) -> Option<Vec<u8>> {
+fn encode_motor(control: &ControlSelector, mode: &ControlMode, value14: u16) -> Vec<Vec<u8>> {
     let v = value14.min(16383);
     match (control, mode) {
         (ControlSelector::PitchBend { channel }, ControlMode::PitchBend14) => {
             let status = 0xE0 | (channel.saturating_sub(1) & 0x0F);
-            Some(vec![status, (v & 0x7F) as u8, (v >> 7) as u8])
+            vec![vec![status, (v & 0x7F) as u8, (v >> 7) as u8]]
         }
         (ControlSelector::Cc { channel, cc }, ControlMode::Absolute14 { lsb_cc }) => {
             let status = 0xB0 | (channel.saturating_sub(1) & 0x0F);
             // MSB first, then LSB — the standard 14-bit CC order.
-            Some(vec![
-                status,
-                *cc & 0x7F,
-                (v >> 7) as u8,
-                status,
-                *lsb_cc & 0x7F,
-                (v & 0x7F) as u8,
-            ])
+            vec![
+                vec![status, *cc & 0x7F, (v >> 7) as u8],
+                vec![status, *lsb_cc & 0x7F, (v & 0x7F) as u8],
+            ]
         }
         (ControlSelector::Cc { channel, cc }, ControlMode::Absolute7) => {
             let status = 0xB0 | (channel.saturating_sub(1) & 0x0F);
-            Some(vec![status, *cc & 0x7F, (v >> 7) as u8])
+            vec![vec![status, *cc & 0x7F, (v >> 7) as u8]]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -683,20 +690,18 @@ mod tests {
             &ControlSelector::PitchBend { channel: 3 },
             &ControlMode::PitchBend14,
             0x1234,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xE2, 0x34, 0x24]);
+        );
+        assert_eq!(bytes, vec![vec![0xE2, 0x34, 0x24]]);
     }
 
     #[test]
-    fn encode_motor_14bit_cc_msb_then_lsb() {
+    fn encode_motor_14bit_cc_is_two_messages_msb_then_lsb() {
         let bytes = encode_motor(
             &ControlSelector::Cc { channel: 1, cc: 16 },
             &ControlMode::Absolute14 { lsb_cc: 48 },
-            16383,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xB0, 16, 0x7F, 0xB0, 48, 0x7F]);
+            0x1234,
+        );
+        assert_eq!(bytes, vec![vec![0xB0, 16, 0x24], vec![0xB0, 48, 0x34]]);
     }
 
     #[test]
@@ -705,9 +710,8 @@ mod tests {
             &ControlSelector::Cc { channel: 2, cc: 7 },
             &ControlMode::Absolute7,
             8192,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![0xB1, 7, 64]);
+        );
+        assert_eq!(bytes, vec![vec![0xB1, 7, 64]]);
     }
 
     #[test]
@@ -719,7 +723,7 @@ mod tests {
                 &ControlMode::Relative(RelativeMode::TwosComplement),
                 100,
             )
-            .is_none()
+            .is_empty()
         );
         assert!(
             encode_motor(
@@ -730,7 +734,7 @@ mod tests {
                 &ControlMode::Absolute7,
                 100,
             )
-            .is_none()
+            .is_empty()
         );
     }
 }

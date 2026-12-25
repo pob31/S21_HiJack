@@ -11,9 +11,10 @@
 //! reference: they are simply encoded to bytes and pushed onto the command
 //! channel, so firing them from the async recall path never blocks tokio.
 //!
-//! While idle the thread re-enumerates available output ports every ~2 s so the
-//! Setup UI's port combo stays fresh; the UI reads the cached state via
-//! `try_read` each frame.
+//! The thread re-enumerates available output ports every ~2 s so the Setup UI's
+//! port combo stays fresh; the UI reads the cached state via `try_read` each
+//! frame. The same scan notices that the connected port was unplugged, and opens
+//! it again when it is back.
 //!
 //! ## Platform notes
 //! - **macOS / Linux**: can create a *virtual* output port named `S21_HiJack`
@@ -154,114 +155,183 @@ impl Drop for MidiEngine {
 
 // ─── Worker thread ───────────────────────────────────────────────────
 
-fn run_midi_thread(cmd_rx: mpsc::Receiver<MidiCmd>, state: Arc<RwLock<MidiEngineState>>) {
-    let mut conn: Option<MidiOutputConnection> = None;
-    let enum_interval = Duration::from_secs(2);
-    let mut last_enum = Instant::now()
-        .checked_sub(Duration::from_secs(60))
-        .unwrap_or_else(Instant::now);
+/// How often the output ports are listed again.
+const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-    loop {
-        // ── Drain queued commands without blocking ──
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(MidiCmd::Shutdown) => return,
-                Ok(MidiCmd::Connect(name)) => {
-                    conn = None; // drop any existing connection first
-                    match connect_named(&name) {
-                        Ok(c) => {
-                            info!(port = %name, "MIDI output connected");
-                            conn = Some(c);
-                            if let Ok(mut s) = state.write() {
-                                s.connected = Some(name.clone());
-                                s.last_error = None;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(port = %name, "MIDI connect failed: {e}");
-                            if let Ok(mut s) = state.write() {
-                                s.connected = None;
-                                s.last_error = Some(e);
-                            }
-                        }
-                    }
-                }
-                Ok(MidiCmd::CreateVirtual(name)) => {
-                    conn = None;
-                    match create_virtual_conn(&name) {
-                        Ok(c) => {
-                            info!(port = %name, "Virtual MIDI output created");
-                            conn = Some(c);
-                            if let Ok(mut s) = state.write() {
-                                s.connected = Some(format!("{name}{VIRTUAL_SUFFIX}"));
-                                s.last_error = None;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(port = %name, "Virtual MIDI create failed: {e}");
-                            if let Ok(mut s) = state.write() {
-                                s.connected = None;
-                                s.last_error = Some(e);
-                            }
-                        }
-                    }
-                }
-                Ok(MidiCmd::Disconnect) => {
-                    if conn.take().is_some() {
-                        info!("MIDI output disconnected");
-                    }
-                    if let Ok(mut s) = state.write() {
-                        s.connected = None;
-                    }
-                }
-                Ok(MidiCmd::Send(bytes)) => {
-                    if let Some(c) = conn.as_mut() {
-                        if let Err(e) = c.send(&bytes) {
-                            warn!("MIDI send failed: {e}");
-                            if let Ok(mut s) = state.write() {
-                                s.last_error = Some(format!("send failed: {e}"));
-                            }
-                        }
-                    } else {
-                        debug!("MIDI send dropped — no port connected");
-                        if let Ok(mut s) = state.write() {
-                            s.last_error = Some("send dropped — no MIDI port connected".into());
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
+/// The output the operator asked for. Kept while it's unplugged, so it can be
+/// opened again when it is back.
+#[derive(Clone, Debug, PartialEq)]
+enum Desired {
+    Port(String),
+    Virtual(String),
+}
+
+/// The MIDI system as the worker uses it; the tests bring their own.
+trait MidiPorts {
+    type Conn;
+    /// Output port names, or `None` if they can't be listed now.
+    fn list(&mut self) -> Option<Vec<String>>;
+    fn open(&mut self, desired: &Desired) -> Result<Self::Conn, String>;
+    fn send(&mut self, conn: &mut Self::Conn, bytes: &[u8]) -> Result<(), String>;
+}
+
+struct SystemPorts;
+
+impl MidiPorts for SystemPorts {
+    type Conn = MidiOutputConnection;
+
+    fn list(&mut self) -> Option<Vec<String>> {
+        let out = MidiOutput::new(&format!("{CLIENT_NAME} scan"))
+            .inspect_err(|e| debug!("MIDI enumerate: init failed: {e}"))
+            .ok()?;
+        Some(
+            out.ports()
+                .iter()
+                .filter_map(|p| out.port_name(p).ok())
+                .collect(),
+        )
+    }
+
+    fn open(&mut self, desired: &Desired) -> Result<MidiOutputConnection, String> {
+        match desired {
+            Desired::Port(name) => connect_named(name),
+            Desired::Virtual(name) => create_virtual_conn(name),
         }
+    }
 
-        // ── Periodically re-enumerate available output ports ──
-        if last_enum.elapsed() >= enum_interval {
-            last_enum = Instant::now();
-            let ports = enumerate_ports();
-            if let Ok(mut s) = state.write() {
-                s.available = ports;
-            }
-        }
-
-        // Output-only: nothing to poll, so just idle briefly between scans
-        // and command checks.
-        std::thread::sleep(Duration::from_millis(100));
+    fn send(&mut self, conn: &mut MidiOutputConnection, bytes: &[u8]) -> Result<(), String> {
+        conn.send(bytes).map_err(|e| e.to_string())
     }
 }
 
-/// List available output port names (best-effort; empty on init failure).
-fn enumerate_ports() -> Vec<String> {
-    let out = match MidiOutput::new(&format!("{CLIENT_NAME} scan")) {
-        Ok(o) => o,
-        Err(e) => {
-            debug!("MIDI enumerate: init failed: {e}");
-            return Vec::new();
-        }
+struct Worker<P: MidiPorts> {
+    ports: P,
+    conn: Option<P::Conn>,
+    desired: Option<Desired>,
+    state: Arc<RwLock<MidiEngineState>>,
+}
+
+fn run_midi_thread(cmd_rx: mpsc::Receiver<MidiCmd>, state: Arc<RwLock<MidiEngineState>>) {
+    let mut worker = Worker {
+        ports: SystemPorts,
+        conn: None,
+        desired: None,
+        state,
     };
-    out.ports()
-        .iter()
-        .filter_map(|p| out.port_name(p).ok())
-        .collect()
+    let mut next_scan = Instant::now();
+    loop {
+        match cmd_rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+            Ok(MidiCmd::Shutdown) => return,
+            Ok(cmd) => worker.handle(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                worker.scan();
+                next_scan = Instant::now() + SCAN_INTERVAL;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+impl<P: MidiPorts> Worker<P> {
+    fn handle(&mut self, cmd: MidiCmd) {
+        match cmd {
+            MidiCmd::Connect(name) => self.connect(Desired::Port(name)),
+            MidiCmd::CreateVirtual(name) => self.connect(Desired::Virtual(name)),
+            MidiCmd::Disconnect => {
+                self.desired = None;
+                if self.conn.take().is_some() {
+                    info!("MIDI output disconnected");
+                }
+                self.set_state(None, None);
+            }
+            MidiCmd::Send(bytes) => {
+                let Some(conn) = self.conn.as_mut() else {
+                    // `last_error` says why there is none; keep it.
+                    warn!("MIDI message not sent: no port connected");
+                    return;
+                };
+                if let Err(e) = self.ports.send(conn, &bytes) {
+                    warn!("MIDI send failed: {e}");
+                    // Opened again by the next scan that lists the port. A
+                    // virtual port is the app's own and can't be unplugged.
+                    if matches!(self.desired, Some(Desired::Port(_))) {
+                        self.conn = None;
+                        self.set_state(None, Some(format!("send failed: {e}")));
+                    } else if let Ok(mut s) = self.state.write() {
+                        s.last_error = Some(format!("send failed: {e}"));
+                    }
+                }
+            }
+            // The thread's own loop ends on this.
+            MidiCmd::Shutdown => {}
+        }
+    }
+
+    fn connect(&mut self, desired: Desired) {
+        self.conn = None; // drop any existing connection first
+        self.desired = Some(desired);
+        if let Err(e) = self.open_desired() {
+            warn!(desired = ?self.desired, "MIDI connect failed: {e}");
+        }
+    }
+
+    fn open_desired(&mut self) -> Result<(), String> {
+        let Some(desired) = self.desired.clone() else {
+            return Ok(());
+        };
+        match self.ports.open(&desired) {
+            Ok(c) => {
+                self.conn = Some(c);
+                let label = match desired {
+                    Desired::Port(name) => name,
+                    Desired::Virtual(name) => format!("{name}{VIRTUAL_SUFFIX}"),
+                };
+                info!(port = %label, "MIDI output connected");
+                self.set_state(Some(label), None);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_state(None, Some(e.clone()));
+                Err(e)
+            }
+        }
+    }
+
+    /// List the ports, let go of a port that is gone, and open the one the
+    /// operator asked for once it is there.
+    fn scan(&mut self) {
+        // Failing to list them says nothing about the connected one.
+        let Some(listed) = self.ports.list() else {
+            return;
+        };
+        if let Some(Desired::Port(name)) = self.desired.clone() {
+            let there = listed.contains(&name);
+            if self.conn.is_some() && !there {
+                // Sending to it may go on without an error.
+                warn!(port = %name, "MIDI output vanished, disconnecting");
+                self.conn = None;
+                self.set_state(
+                    None,
+                    Some(format!("'{name}' is gone; reconnects when it is back")),
+                );
+            } else if self.conn.is_none()
+                && there
+                && let Err(e) = self.open_desired()
+            {
+                debug!(port = %name, "MIDI reconnect failed: {e}");
+            }
+        }
+        if let Ok(mut s) = self.state.write() {
+            s.available = listed;
+        }
+    }
+
+    fn set_state(&self, connected: Option<String>, last_error: Option<String>) {
+        if let Ok(mut s) = self.state.write() {
+            s.connected = connected;
+            s.last_error = last_error;
+        }
+    }
 }
 
 /// Connect to an existing output port by name.
@@ -289,4 +359,126 @@ fn create_virtual_conn(name: &str) -> Result<MidiOutputConnection, String> {
 #[cfg(not(unix))]
 fn create_virtual_conn(_name: &str) -> Result<MidiOutputConnection, String> {
     Err("Virtual MIDI ports are not supported on this platform; route through an existing port (e.g. loopMIDI)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A MIDI system whose ports the test plugs and unplugs.
+    #[derive(Default)]
+    struct FakePorts {
+        /// `None`: listing fails.
+        listed: Option<Vec<String>>,
+        send_fails: bool,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl MidiPorts for FakePorts {
+        type Conn = ();
+        fn list(&mut self) -> Option<Vec<String>> {
+            self.listed.clone()
+        }
+        fn open(&mut self, desired: &Desired) -> Result<(), String> {
+            match desired {
+                Desired::Port(name) if !self.listed.iter().flatten().any(|p| p == name) => {
+                    Err(format!("MIDI port '{name}' not found"))
+                }
+                _ => Ok(()),
+            }
+        }
+        fn send(&mut self, _: &mut (), bytes: &[u8]) -> Result<(), String> {
+            if self.send_fails {
+                return Err("gone".into());
+            }
+            self.sent.push(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    fn worker(listed: &[&str]) -> Worker<FakePorts> {
+        let mut w = Worker {
+            ports: FakePorts::default(),
+            conn: None,
+            desired: None,
+            state: Arc::default(),
+        };
+        plug(&mut w, listed);
+        w
+    }
+
+    fn plug(w: &mut Worker<FakePorts>, listed: &[&str]) {
+        w.ports.listed = Some(listed.iter().map(|p| p.to_string()).collect());
+    }
+
+    fn connected(w: &Worker<FakePorts>) -> Option<String> {
+        w.state.read().unwrap().connected.clone()
+    }
+
+    #[test]
+    fn an_unplugged_port_is_noticed_and_reconnected() {
+        let mut w = worker(&["Synth"]);
+        w.handle(MidiCmd::Connect("Synth".into()));
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+
+        plug(&mut w, &["Other"]);
+        w.scan();
+        assert_eq!(connected(&w), None);
+        let why = w.state.read().unwrap().last_error.clone().unwrap();
+        assert!(why.contains("Synth"), "{why}");
+
+        plug(&mut w, &["Other", "Synth"]);
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+        assert_eq!(w.state.read().unwrap().last_error, None);
+        w.handle(MidiCmd::Send(vec![0xC0, 5]));
+        assert_eq!(w.ports.sent, [vec![0xC0, 5]]);
+    }
+
+    #[test]
+    fn a_port_missing_at_launch_is_opened_when_it_appears() {
+        let mut w = worker(&[]);
+        w.handle(MidiCmd::Connect("Synth".into()));
+        assert_eq!(connected(&w), None);
+        plug(&mut w, &["Synth"]);
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+    }
+
+    #[test]
+    fn a_failed_send_drops_the_connection_until_the_next_scan() {
+        let mut w = worker(&["Synth"]);
+        w.handle(MidiCmd::Connect("Synth".into()));
+        w.ports.send_fails = true;
+        w.handle(MidiCmd::Send(vec![0xC0, 5]));
+        assert_eq!(connected(&w), None);
+        w.ports.send_fails = false;
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+    }
+
+    #[test]
+    fn a_disconnected_port_stays_disconnected() {
+        let mut w = worker(&["Synth"]);
+        w.handle(MidiCmd::Connect("Synth".into()));
+        w.handle(MidiCmd::Disconnect);
+        w.scan();
+        assert_eq!(connected(&w), None);
+    }
+
+    /// The app's own port may not be in the list, and one failed listing
+    /// doesn't mean the port is gone.
+    #[test]
+    fn a_virtual_port_and_a_failed_listing_change_nothing() {
+        let mut w = worker(&["Synth"]);
+        w.handle(MidiCmd::CreateVirtual("S21_HiJack".into()));
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("S21_HiJack (virtual)"));
+
+        w.handle(MidiCmd::Connect("Synth".into()));
+        w.ports.listed = None;
+        w.scan();
+        assert_eq!(connected(&w).as_deref(), Some("Synth"));
+    }
 }
