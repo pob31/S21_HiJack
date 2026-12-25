@@ -147,9 +147,15 @@ impl MonitorEngine {
                 }
                 // Each heartbeat is a Connect: only a new connection is news
                 // (audit M13: this logged at info every 10 s per phone).
-                let was_connected = manager
-                    .find_by_name(&client_name)
-                    .is_some_and(|c| c.is_connected() && c.endpoint == Some(endpoint));
+                let was_connected =
+                    manager
+                        .find_by_name(&client_name)
+                        .is_some_and(|c| match endpoint {
+                            ClientEndpoint::Udp(addr) => c.live_phones().any(|a| a == addr),
+                            ClientEndpoint::Ws(_) => {
+                                c.is_connected() && c.endpoint == Some(endpoint)
+                            }
+                        });
                 manager.update_last_seen(&client_name, endpoint);
                 if was_connected {
                     debug!(name = %client_name, ?endpoint, "Monitor client heartbeat");
@@ -461,8 +467,8 @@ impl MonitorEngine {
     }
 
     /// Build and publish the full permitted-state snapshot for a client
-    /// (reply to `Connect`/`RequestState`), for the one that asked: a phone and
-    /// a web page may share a profile, and `client.endpoint` is only one of them.
+    /// (reply to `Connect`/`RequestState`), for the one that asked: several
+    /// phones and web pages may share a profile.
     async fn publish_client_state(&self, client: &MonitorClient, endpoint: ClientEndpoint) {
         let state = self.state.read().await;
         let inputs = visible_inputs(client, &state);
@@ -916,6 +922,7 @@ mod tests {
 
         let mut drummer = MonitorClient::new("Drummer".into(), vec![1, 2], vec![]);
         drummer.endpoint = Some(ClientEndpoint::Udp("192.168.1.100:9000".parse().unwrap()));
+        drummer.note_phone("192.168.1.100:9000".parse().unwrap());
         drummer.last_seen = Some(Instant::now());
         mgr.add_client(drummer);
 
@@ -1320,6 +1327,7 @@ mod tests {
         let mut mgr = MonitorManager::new();
         let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
         client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
         client.last_seen = Some(Instant::now());
         mgr.add_client(client);
 
@@ -1587,6 +1595,7 @@ mod tests {
             c.endpoint = Some(ClientEndpoint::Udp(
                 format!("127.0.0.1:{port}").parse().unwrap(),
             ));
+            c.note_phone(format!("127.0.0.1:{port}").parse().unwrap());
             c.last_seen = Some(Instant::now());
             mgr.add_client(c);
         }
@@ -1747,6 +1756,7 @@ mod tests {
         let engine = MonitorEngine::new(state, sender, events);
         let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
         client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
         client.last_seen = Some(Instant::now());
         let mut mgr = MonitorManager::new();
         mgr.add_client(client);
@@ -1795,6 +1805,7 @@ mod tests {
         let engine = MonitorEngine::new(state.clone(), sender, events);
         let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
         client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.note_phone("127.0.0.1:9".parse().unwrap());
         client.last_seen = Some(Instant::now());
 
         // Snapshot: nothing mirrored at all.

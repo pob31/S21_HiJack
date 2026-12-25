@@ -60,14 +60,40 @@ fn env_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER))
 }
 
-/// Initialize logging. Returns the [`WorkerGuard`]s that **must be kept alive**
-/// for the program's lifetime so the non-blocking writers are flushed on exit.
+/// Initialize logging. The returned [`LogFlush`] **must be kept alive** for the
+/// program's lifetime: it flushes the non-blocking writers at the end. To leave
+/// early, use [`exit`].
 ///
 /// Neither writer may hold up the program. A click in a Windows console stops
 /// all output to it until a key is pressed, and with it the next GO that logs.
 ///
 /// Installs the panic hook regardless of whether file logging succeeded.
-pub fn init() -> Vec<WorkerGuard> {
+pub fn init() -> LogFlush {
+    *GUARDS.lock().unwrap_or_else(|e| e.into_inner()) = start();
+    LogFlush
+}
+
+static GUARDS: std::sync::Mutex<Vec<WorkerGuard>> = std::sync::Mutex::new(Vec::new());
+
+/// Writes out what is still queued when dropped.
+pub struct LogFlush;
+
+impl Drop for LogFlush {
+    fn drop(&mut self) {
+        // Each guard waits for its writer, but not for ever.
+        let guards = std::mem::take(&mut *GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(guards);
+    }
+}
+
+/// Leave the program with the log written out: the reason was just logged, and
+/// `std::process::exit` alone would mostly lose it.
+pub fn exit(code: i32) -> ! {
+    drop(LogFlush);
+    std::process::exit(code)
+}
+
+fn start() -> Vec<WorkerGuard> {
     let (stdout, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
     let dir = match log_dir() {
         Some(d) => d,

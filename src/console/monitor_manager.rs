@@ -76,12 +76,9 @@ impl MonitorManager {
     /// Update a client's last-seen timestamp and endpoint (called on each received message).
     pub fn update_last_seen(&mut self, name: &str, endpoint: ClientEndpoint) {
         if let Some(client) = self.find_by_name_mut(name) {
-            let now = Instant::now();
-            client.last_seen = Some(now);
-            match endpoint {
-                ClientEndpoint::Udp(_) => client.udp_seen = Some(now),
-                ClientEndpoint::Ws(_) if client.has_live_phone() => return,
-                ClientEndpoint::Ws(_) => {}
+            client.last_seen = Some(Instant::now());
+            if let ClientEndpoint::Udp(addr) = endpoint {
+                client.note_phone(addr);
             }
             client.endpoint = Some(endpoint);
             debug!(name, ?endpoint, "Monitor client heartbeat");
@@ -196,26 +193,31 @@ mod tests {
         assert!(client.is_connected());
     }
 
-    /// A web page and a phone on one profile: the page's heartbeats don't take
-    /// the pushes away from the phone, until it is gone.
+    /// Two phones and a web page on one profile: neither the other phone nor
+    /// the page takes the pushes away from a phone, until it is gone.
     #[test]
-    fn a_web_page_leaves_the_phone_its_endpoint() {
+    fn every_phone_on_a_profile_is_kept() {
         let mut mgr = MonitorManager::new();
         mgr.add_client(make_client("Drummer"));
-        let phone = ClientEndpoint::Udp("192.168.1.100:9000".parse().unwrap());
-        let page = ClientEndpoint::Ws(1);
-        let endpoint = |mgr: &MonitorManager| mgr.find_by_name("Drummer").unwrap().endpoint;
-
-        mgr.update_last_seen("Drummer", page);
-        assert_eq!(endpoint(&mgr), Some(page));
-        mgr.update_last_seen("Drummer", phone);
-        mgr.update_last_seen("Drummer", page);
-        assert_eq!(endpoint(&mgr), Some(phone));
+        let a: SocketAddr = "192.168.1.100:9000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.101:9000".parse().unwrap();
+        let phones = |mgr: &MonitorManager| {
+            let client = mgr.find_by_name("Drummer").unwrap();
+            client.live_phones().collect::<Vec<_>>()
+        };
+        for endpoint in [
+            ClientEndpoint::Udp(a),
+            ClientEndpoint::Udp(b),
+            ClientEndpoint::Ws(1),
+            ClientEndpoint::Udp(a),
+        ] {
+            mgr.update_last_seen("Drummer", endpoint);
+        }
+        assert_eq!(phones(&mgr), [b, a]);
 
         let long_ago = Instant::now() - std::time::Duration::from_secs(60);
-        mgr.find_by_name_mut("Drummer").unwrap().udp_seen = Some(long_ago);
-        mgr.update_last_seen("Drummer", page);
-        assert_eq!(endpoint(&mgr), Some(page));
+        mgr.find_by_name_mut("Drummer").unwrap().phones[0].1 = long_ago;
+        assert_eq!(phones(&mgr), [a]);
     }
 
     #[test]

@@ -147,6 +147,16 @@ pub async fn run_udp_fanout(
     }
 }
 
+/// The phones on `client`'s profile, less the one an event came from.
+fn phones_but(
+    client: &crate::model::monitor::MonitorClient,
+    source: Option<ClientEndpoint>,
+) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+    client
+        .live_phones()
+        .filter(move |addr| source != Some(ClientEndpoint::Udp(*addr)))
+}
+
 /// Reproduce one event as UDP/OSC, byte-identical to the pre-bridge engine.
 async fn dispatch_udp(
     event: MonitorStateEvent,
@@ -227,16 +237,12 @@ async fn dispatch_udp(
             // neighbour's input (audit A1).
             let mgr = manager.read().await;
             for client in mgr.clients.values() {
-                let Some(ClientEndpoint::Udp(addr)) = client.endpoint else {
-                    continue;
-                };
-                if client.endpoint == Some(source) {
+                if !client.is_permitted(input, aux) {
                     continue;
                 }
-                if !client.is_connected() || !client.is_permitted(input, aux) {
-                    continue;
+                for addr in phones_but(client, Some(source)) {
+                    let _ = sender.send_to(addr, &path, args.clone()).await;
                 }
-                let _ = sender.send_to(addr, &path, args.clone()).await;
             }
         }
         MonitorStateEvent::SendState {
@@ -250,13 +256,7 @@ async fn dispatch_udp(
             let path = format!("/monitor/state/send/{input}/{aux}");
             let mgr = manager.read().await;
             for client in mgr.clients.values() {
-                let Some(ClientEndpoint::Udp(addr)) = client.endpoint else {
-                    continue;
-                };
-                if skip.is_some() && client.endpoint == skip {
-                    continue;
-                }
-                if !client.is_connected() || !client.permitted_auxes.contains(&aux) {
+                if !client.permitted_auxes.contains(&aux) {
                     continue;
                 }
                 let input_visible =
@@ -264,36 +264,37 @@ async fn dispatch_udp(
                 if !input_visible {
                     continue;
                 }
-                let _ = sender
-                    .send_to(
-                        addr,
-                        &path,
-                        vec![
-                            OscType::Float(level),
-                            OscType::Float(pan),
-                            OscType::Bool(on),
-                        ],
-                    )
-                    .await;
+                for addr in phones_but(client, skip) {
+                    let _ = sender
+                        .send_to(
+                            addr,
+                            &path,
+                            vec![
+                                OscType::Float(level),
+                                OscType::Float(pan),
+                                OscType::Bool(on),
+                            ],
+                        )
+                        .await;
+                }
             }
         }
         MonitorStateEvent::AuxState { aux, fader, mute } => {
             let path = format!("/monitor/state/aux/{aux}");
             let mgr = manager.read().await;
             for client in mgr.clients.values() {
-                let Some(ClientEndpoint::Udp(addr)) = client.endpoint else {
-                    continue;
-                };
-                if !client.is_connected() || !client.permitted_auxes.contains(&aux) {
+                if !client.permitted_auxes.contains(&aux) {
                     continue;
                 }
-                let _ = sender
-                    .send_to(
-                        addr,
-                        &path,
-                        vec![OscType::Float(fader), OscType::Bool(mute)],
-                    )
-                    .await;
+                for addr in phones_but(client, None) {
+                    let _ = sender
+                        .send_to(
+                            addr,
+                            &path,
+                            vec![OscType::Float(fader), OscType::Bool(mute)],
+                        )
+                        .await;
+                }
             }
         }
         MonitorStateEvent::Discovered {
@@ -336,15 +337,14 @@ async fn dispatch_udp(
             };
             let mgr = manager.read().await;
             for client in mgr.clients.values() {
-                let Some(ClientEndpoint::Udp(addr)) = client.endpoint else {
-                    continue;
-                };
-                if !client.is_connected() || !client.sees_channel(&channel) {
+                if !client.sees_channel(&channel) {
                     continue;
                 }
-                let _ = sender
-                    .send_to(addr, &path, vec![OscType::String(name.clone())])
-                    .await;
+                for addr in phones_but(client, None) {
+                    let _ = sender
+                        .send_to(addr, &path, vec![OscType::String(name.clone())])
+                        .await;
+                }
             }
         }
         MonitorStateEvent::ClientCount { endpoint, count } => {
@@ -382,6 +382,19 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::net::UdpSocket;
 
+    /// Two phones share a profile: a move on one is news to the other.
+    #[test]
+    fn only_the_phone_that_moved_is_left_out() {
+        let mut client = MonitorClient::new("A".into(), vec![1], vec![]);
+        let [a, b] = ["127.0.0.1:1", "127.0.0.1:2"].map(|a| a.parse().unwrap());
+        client.note_phone(a);
+        client.note_phone(b);
+        let to = |source| phones_but(&client, source).collect::<Vec<_>>();
+        assert_eq!(to(Some(ClientEndpoint::Udp(a))), [b]);
+        assert_eq!(to(Some(ClientEndpoint::Ws(1))), [a, b]);
+        assert_eq!(to(None), [a, b]);
+    }
+
     /// Receive one OSC message on `sock`, or `None` if nothing arrives within
     /// 200 ms (long enough on loopback to be a reliable "nothing was sent").
     async fn recv_osc(sock: &UdpSocket) -> Option<OscPacket> {
@@ -414,9 +427,11 @@ mod tests {
         let mut mgr = MonitorManager::new();
         let mut a = MonitorClient::new("A".into(), vec![1, 2], vec![]);
         a.endpoint = Some(ClientEndpoint::Udp(addr_a));
+        a.note_phone(addr_a);
         a.last_seen = Some(Instant::now());
         let mut b = MonitorClient::new("B".into(), vec![1], vec![]);
         b.endpoint = Some(ClientEndpoint::Udp(addr_b));
+        b.note_phone(addr_b);
         b.last_seen = Some(Instant::now());
         mgr.add_client(a);
         mgr.add_client(b);
@@ -544,6 +559,7 @@ mod tests {
         ] {
             let mut c = MonitorClient::new(name.into(), auxes, inputs);
             c.endpoint = Some(ClientEndpoint::Udp(sock.local_addr().unwrap()));
+            c.note_phone(sock.local_addr().unwrap());
             c.last_seen = Some(Instant::now());
             mgr.add_client(c);
         }
@@ -617,6 +633,7 @@ mod tests {
         ] {
             let mut c = MonitorClient::new(name.into(), vec![1], inputs);
             c.endpoint = Some(ClientEndpoint::Udp(sock.local_addr().unwrap()));
+            c.note_phone(sock.local_addr().unwrap());
             c.last_seen = Some(Instant::now());
             mgr.add_client(c);
         }

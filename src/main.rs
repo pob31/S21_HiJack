@@ -259,7 +259,7 @@ fn main() {
     // panic hook. The returned guard flushes the async file writer on exit, so
     // it must stay alive for the whole program — hold it across both the
     // headless and UI branches below.
-    let _log_guards = logging::init();
+    let _log_flush = logging::init();
     info!(
         "S21 HiJack v{} on {}/{} — logs at {}",
         env!("CARGO_PKG_VERSION"),
@@ -351,7 +351,7 @@ async fn load_headless_show(
         }
         Err(e) => {
             error!(path = %path.display(), "Failed to load show file: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     }
 }
@@ -362,7 +362,7 @@ async fn load_headless_show(
 fn ip_arg(what: &str, ip: &str) -> IpAddr {
     ip.trim().parse().unwrap_or_else(|e| {
         error!("Invalid {what} {ip:?}: {e}");
-        std::process::exit(1);
+        logging::exit(1);
     })
 }
 
@@ -373,7 +373,7 @@ fn ip_arg(what: &str, ip: &str) -> IpAddr {
 fn allowlist_arg(flag: &str, raw: &[String]) -> Vec<model::cidr::Ipv4Cidr> {
     persistence::show_file::parse_cidr_allowlist(raw).unwrap_or_else(|e| {
         error!("Invalid {flag}: {e}");
-        std::process::exit(1);
+        logging::exit(1);
     })
 }
 
@@ -533,7 +533,7 @@ async fn run_headless(args: Args) {
     if let Some(show) = &show {
         if let Some(refusal) = headless_refusal(show) {
             error!("{refusal}");
-            std::process::exit(1);
+            logging::exit(1);
         }
         for limit in headless_limits(show) {
             warn!("{limit}");
@@ -577,7 +577,7 @@ async fn run_headless(args: Args) {
         Ok(c) => c,
         Err(e) => {
             error!("Failed to create OSC client: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     };
     let (sender, rx) = client.into_parts();
@@ -969,7 +969,7 @@ async fn run_headless(args: Args) {
         Ok(rx) => rx,
         Err(e) => {
             error!("Failed to start trigger listener: {e}");
-            std::process::exit(1);
+            logging::exit(1);
         }
     };
 
