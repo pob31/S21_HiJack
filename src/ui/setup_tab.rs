@@ -5364,7 +5364,9 @@ mod tests {
             setup.interface_name = Some(nic.name.clone());
             setup.console_ip = nic.ip.to_string();
         }
-        connect_and_go(setup, Default::default(), cue_dest).await.0
+        connect_and_go(setup, Default::default(), cue_dest, offline)
+            .await
+            .0
     }
 
     /// The same for any Setup, with the show's console `config`. Also returns
@@ -5373,6 +5375,7 @@ mod tests {
         mut setup: SetupTabState,
         config: crate::model::config::ConsoleConfig,
         cue_dest: IpAddr,
+        offline: bool,
     ) -> (bool, Option<crate::ui::PendingEngines>) {
         use crate::console::midi_engine::MidiEngine;
         use crate::console::trigger_dispatcher::TriggerDispatcher;
@@ -5457,7 +5460,7 @@ mod tests {
     async fn mode_2_takes_cues_before_the_ipad_handshake_is_over() {
         let setup = deskless_setup(OperatingMode::Mode2).await;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let (moved, engines) = connect_and_go(setup, Default::default(), local).await;
+        let (moved, engines) = connect_and_go(setup, Default::default(), local, false).await;
         assert!(moved);
         assert!(engines.unwrap().ipad_sender.is_some());
     }
@@ -5474,7 +5477,7 @@ mod tests {
             ..Default::default()
         };
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let (_, engines) = connect_and_go(setup, config, local).await;
+        let (_, engines) = connect_and_go(setup, config, local, false).await;
         let engines = engines.unwrap();
         assert!(engines.console_tx.has_gp());
         assert_eq!(
