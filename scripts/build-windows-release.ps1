@@ -69,7 +69,7 @@ if (-not $SkipBuild) {
         throw 'cargo not found — install the Rust toolchain (https://rustup.rs)'
     }
     # --bin s21_hijack so the dev-only mock_console isn't built/shipped.
-    & cargo build --release --bin s21_hijack
+    & cargo build --release --locked --bin s21_hijack
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 }
 

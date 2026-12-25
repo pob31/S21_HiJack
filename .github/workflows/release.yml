@@ -15,9 +15,11 @@ on:
         description: "Release tag, e.g. v0.3.1. Created at the run's commit if it does not exist yet"
         required: true
 
-# Let the Release jobs upload assets with the default GITHUB_TOKEN.
+# The package jobs run third-party build code, so their token can only read.
+# Two jobs may write: verify-version, which creates the release, and publish,
+# which attaches the packages. Neither builds anything.
 permissions:
-  contents: write
+  contents: read
 
 # One release build per tag at a time; a re-publish supersedes an in-flight run.
 concurrency:
@@ -48,6 +50,8 @@ jobs:
   verify-version:
     name: verify tag == Cargo.toml version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -72,6 +76,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.tag.outputs.ref }}
+          persist-credentials: false
       - name: Check tag matches Cargo.toml version
         run: |
           VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
@@ -140,18 +145,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Build Linux release
         run: scripts/build-linux-release.sh
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-linux-${{ matrix.arch }}.tar.gz
             dist/*-linux-${{ matrix.arch }}.tar.gz.sha256
 
@@ -173,6 +180,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
@@ -184,19 +192,22 @@ jobs:
           p12-file-base64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           p12-password: ${{ secrets.MACOS_CERT_PASSWORD }}
       - name: Materialize App Store Connect API key
+        env:
+          NOTARY_API_KEY_BASE64: ${{ secrets.NOTARY_API_KEY_BASE64 }}
         run: |
           mkdir -p "$RUNNER_TEMP/notary"
           KEY="$RUNNER_TEMP/notary/AuthKey.p8"
-          echo "${{ secrets.NOTARY_API_KEY_BASE64 }}" | base64 --decode > "$KEY"
+          printf '%s\n' "$NOTARY_API_KEY_BASE64" | base64 --decode > "$KEY"
           echo "NOTARY_API_KEY=$KEY" >> "$GITHUB_ENV"
       - name: Build, sign, notarize, staple
         run: scripts/build-macos-release.sh
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-macos
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-macos-universal.dmg
             dist/*-macos-universal.dmg.sha256
 
@@ -209,22 +220,55 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # Not pinned to a version: packaging/windows/s21_hijack.iss needs 6.3 or
+      # newer.
       - name: Install Inno Setup (for the installer)
         run: choco install innosetup -y --no-progress
       - name: Build Windows release
         shell: pwsh
         run: ./scripts/build-windows-release.ps1
-      - name: Attach artifacts to release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - name: Hand the packages to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          fail_on_unmatched_files: true
-          files: |
+          name: package-windows
+          if-no-files-found: error
+          overwrite: true
+          path: |
             dist/*-windows-x64.zip
             dist/*-windows-x64.zip.sha256
             dist/*-windows-x64-setup.exe
             dist/*-windows-x64-setup.exe.sha256
+
+  # ── Attach the packages to the release ────────────────────────────────────
+  # Runs once every package job has ended, and attaches what they built: one
+  # that failed doesn't hold back the others. "Re-run failed jobs" runs the
+  # failed ones and this one again.
+  publish:
+    name: attach packages to the release
+    needs: [verify-version, linux, macos, windows]
+    if: ${{ !cancelled() && needs.verify-version.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Upload to the release
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no package was built"
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

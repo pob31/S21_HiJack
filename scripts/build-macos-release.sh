@@ -77,8 +77,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         echo "error: cargo not found — install the Rust toolchain (https://rustup.rs)" >&2
         exit 1
     fi
-    cargo build --release --target aarch64-apple-darwin
-    cargo build --release --target x86_64-apple-darwin
+    cargo build --release --locked --target aarch64-apple-darwin
+    cargo build --release --locked --target x86_64-apple-darwin
 fi
 
 ARM_BIN="target/aarch64-apple-darwin/release/${BIN_NAME}"
