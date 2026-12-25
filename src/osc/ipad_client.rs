@@ -7,7 +7,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use super::client::{ReceivedOscMessage, SendSocket, disconnected_error, format_osc_args};
+use super::client::{
+    ReceivedOscMessage, SendSocket, bounded_send, disconnected_error, format_osc_args,
+};
 use crate::model::osc_log::OscLog;
 
 /// Async iPad protocol UDP client (connects to console's iPad remote port).
@@ -142,7 +144,8 @@ impl IpadSender {
             trace!("iPad raw send dropped (offline mode)");
             return Ok(());
         }
-        self.socket.get()?.send_to(data, self.console_addr).await?;
+        let socket = self.socket.get()?;
+        bounded_send(socket.send_to(data, self.console_addr)).await?;
         debug!("Sent raw iPad packet ({} bytes)", data.len());
         Ok(())
     }
@@ -171,7 +174,7 @@ impl IpadSender {
                 format!("OSC encode error: {e}"),
             )
         })?;
-        socket.send_to(&buf, self.console_addr).await?;
+        bounded_send(socket.send_to(&buf, self.console_addr)).await?;
         debug!(path, "Sent iPad OSC message");
         Ok(())
     }

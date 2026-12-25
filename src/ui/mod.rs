@@ -180,6 +180,12 @@ pub enum UiEvent {
     ConnectionEstablished {
         token: tokio_util::sync::CancellationToken,
     },
+    /// What a connection's own tasks report (its iPad link, its servers),
+    /// ignored in the same way.
+    OfConnection {
+        token: tokio_util::sync::CancellationToken,
+        event: Box<UiEvent>,
+    },
     /// As `ConnectionEstablished`, ignored once its connection is cancelled.
     ConnectionFailed {
         token: tokio_util::sync::CancellationToken,
@@ -451,6 +457,10 @@ pub enum UiEvent {
         port: u8,
         input: String,
         output: Option<String>,
+    },
+    /// A port slot's feedback output came up after its input.
+    SidecarOutputConnected {
+        port: u8,
     },
     /// A sidecar port slot dropped (unplugged or operator disconnect).
     SidecarMidiDisconnected {

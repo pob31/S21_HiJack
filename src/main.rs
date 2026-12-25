@@ -968,7 +968,6 @@ async fn run_headless(args: Args) {
         cueing: headless_cueing_target(&args, show.as_ref()),
     }
     .spawn(macro_action_rx);
-    let reply_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok();
 
     tokio::spawn(async move {
         while let Some(event) = trigger_rx.recv().await {
@@ -979,7 +978,6 @@ async fn run_headless(args: Args) {
                 &trigger_macro_mgr,
                 &trigger_macro_eng,
                 &trigger_engine,
-                reply_socket.as_ref(),
             )
             .await;
         }

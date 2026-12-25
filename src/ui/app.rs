@@ -1213,7 +1213,13 @@ impl HiJackApp {
     fn drain_events(&mut self) {
         self.pickup_pending_engines();
         while let Ok(event) = self.ui_rx.try_recv() {
+            let event = match event {
+                UiEvent::OfConnection { token, .. } if token.is_cancelled() => continue,
+                UiEvent::OfConnection { event, .. } => *event,
+                event => event,
+            };
             match event {
+                UiEvent::OfConnection { .. } => {}
                 // Both are ignored once their connection has been cancelled:
                 // Disconnect was pressed meanwhile (audit M1/M2).
                 UiEvent::ConnectionEstablished { token } => {
@@ -1945,6 +1951,13 @@ impl HiJackApp {
                         .send(crate::console::sidecar_service::SvcCmd::SurfaceReconnected { port });
                     self.sidecar_tab.status_message =
                         Some(format!("Port {}: connected to {input}", port + 1));
+                }
+                UiEvent::SidecarOutputConnected { port } => {
+                    let _ = self
+                        .sidecar_svc_tx
+                        .send(crate::console::sidecar_service::SvcCmd::OutputConnected { port });
+                    self.sidecar_tab.status_message =
+                        Some(format!("Port {}: feedback output connected", port + 1));
                 }
                 UiEvent::SidecarMidiDisconnected { port } => {
                     tracing::info!(port = port + 1, "Sidecar MIDI disconnected");
@@ -2950,6 +2963,7 @@ impl HiJackApp {
             &self.pan_link_bindings,
             &self.stream_deck_config,
             &self.sidecar_config,
+            &self.parameter_safe,
             &self.connected,
             path,
             save_path,
@@ -2983,6 +2997,7 @@ impl HiJackApp {
                 &self.pan_link_bindings,
                 &self.stream_deck_config,
                 &self.sidecar_config,
+                &self.parameter_safe,
                 &self.runtime,
                 &self.ui_tx,
             ),
@@ -4422,7 +4437,11 @@ impl eframe::App for HiJackApp {
 
         // The safe acts as it is edited: hand the recall engine every change
         // made in the scope window or with the Snapshots tab's SAFE switch.
-        self.publish_parameter_safe();
+        // Not while a show is being replaced: the editor still has the safe of
+        // the one before.
+        if !super::show_switch::replacing() {
+            self.publish_parameter_safe();
+        }
 
         // A show double-clicked in Finder (macOS) opens like Open… does.
         if let Some(path) = super::open_documents::take() {
@@ -5044,6 +5063,29 @@ mod macro_step_tests {
         app.drain_events();
         let toast = &app.setup.show_file_toast.as_ref().unwrap().text;
         assert!(toast.contains("still connecting"), "{toast}");
+    }
+
+    /// Audit console-link-6: what a connection reports after Disconnect is
+    /// not shown.
+    #[test]
+    fn a_cancelled_connections_reports_are_ignored() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let mut report = |token: &CancellationToken| {
+            for event in [UiEvent::IpadConnected, UiEvent::WebServerStarted] {
+                let event = UiEvent::OfConnection {
+                    token: token.clone(),
+                    event: Box::new(event),
+                };
+                app.ui_tx.send(event).unwrap();
+            }
+            app.drain_events();
+            (app.setup.ipad_connected, app.monitor.web_server_running)
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        assert_eq!(report(&token), (false, false));
+        assert_eq!(report(&CancellationToken::new()), (true, true));
     }
 
     /// "Connected" used to wipe a listener's failure off the status line.

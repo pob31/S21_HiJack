@@ -10,14 +10,12 @@
 //! Behavior contract:
 //! - Missing-snapshot lookup logs at `warn!`. Silent-fail in the UI copy was
 //!   not load-bearing.
-//! - `/cue/current` replies via `reply_socket` when `Some`; otherwise just
-//!   logs the query (matches the UI copy's pre-consolidation behavior).
+//! - `/cue/current` is answered from the trigger listener's own socket.
 //! - Log messages use the `"Trigger {KIND} …"` prefix uniformly.
 
 use std::sync::Arc;
 
 use rosc::OscType;
-use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -44,10 +42,6 @@ pub fn describe(event: &TriggerEvent) -> Option<String> {
 }
 
 /// Run a single `TriggerEvent` against the shared manager handles.
-///
-/// `reply_socket` is optional: when `Some`, `/cue/current` writes a reply to
-/// the requester; when `None`, the query is just logged (UI default — the
-/// setup tab doesn't bind a reply socket).
 pub async fn handle_trigger_event(
     event: TriggerEvent,
     cue_manager: &Arc<RwLock<CueManager>>,
@@ -55,7 +49,6 @@ pub async fn handle_trigger_event(
     macro_manager: &Arc<RwLock<MacroManager>>,
     macro_engine: &Arc<MacroEngine>,
     snapshot_engine: &Arc<SnapshotEngine>,
-    reply_socket: Option<&UdpSocket>,
 ) {
     match event {
         TriggerEvent::GoNext => {
@@ -70,21 +63,23 @@ pub async fn handle_trigger_event(
             })
             .await;
         }
-        TriggerEvent::QueryCurrent { reply_addr } => {
+        TriggerEvent::QueryCurrent { reply_addr, socket } => {
             let mgr = cue_manager.read().await;
             let current = mgr.current_cue_number().unwrap_or(-1.0);
             drop(mgr);
-            if let Some(sock) = reply_socket {
-                info!(current, %reply_addr, "Trigger /cue/current → reply");
-                let _ = trigger_listener::send_reply(
-                    sock,
-                    reply_addr,
-                    "/cue/current",
-                    vec![OscType::Float(current)],
-                )
-                .await;
-            } else {
-                info!(current, %reply_addr, "Trigger /cue/current query (no reply socket)");
+            let Some(socket) = socket else {
+                return;
+            };
+            info!(current, %reply_addr, "Trigger /cue/current → reply");
+            if let Err(e) = trigger_listener::send_reply(
+                &socket,
+                reply_addr,
+                "/cue/current",
+                vec![OscType::Float(current)],
+            )
+            .await
+            {
+                warn!(%reply_addr, "Trigger /cue/current: reply not sent: {e}");
             }
         }
         TriggerEvent::MacroFire(name) => {
@@ -326,13 +321,60 @@ mod tests {
                 &empty_macro_manager(),
                 &empty_macro_engine().await,
                 &engine,
-                None,
             )
             .await;
         }
 
         assert_eq!(count_packets_on_sink(&sink).await, 0);
         assert_eq!(state.read().await.get(&addr), None);
+    }
+
+    /// Audit osc-integration-6: `/cue/current` had no answer in the app, and
+    /// headless one from another port than the one asked.
+    #[tokio::test]
+    async fn a_cue_query_is_answered_from_the_trigger_port() {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap();
+        drop(probe);
+        let mut events = crate::osc::trigger_listener::TriggerListener::start(port)
+            .await
+            .unwrap();
+        let asker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: "/cue/current".into(),
+            args: vec![],
+        }))
+        .unwrap();
+        asker.send_to(&query, port).await.unwrap();
+        let wait = Duration::from_secs(2);
+        let event = tokio::time::timeout(wait, events.recv()).await.unwrap();
+
+        let mut cues = CueManager::new(CueList::default());
+        cues.add_cue(Cue::new(2.5, "two and a half".into()));
+        cues.go_next();
+        let (engine, _state, _sink) = setup_engine_with_sink().await;
+        handle_trigger_event(
+            event.unwrap(),
+            &Arc::new(RwLock::new(cues)),
+            &empty_palette_manager(),
+            &empty_macro_manager(),
+            &empty_macro_engine().await,
+            &engine,
+        )
+        .await;
+
+        let mut buf = [0u8; 256];
+        let (n, from) = tokio::time::timeout(wait, asker.recv_from(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert_eq!(from, port);
+        let (_, packet) = rosc::decoder::decode_udp(&buf[..n]).unwrap();
+        let rosc::OscPacket::Message(answer) = packet else {
+            panic!("{packet:?}")
+        };
+        assert_eq!(answer.addr, "/cue/current");
+        assert_eq!(answer.args, vec![OscType::Float(2.5)]);
     }
 
     async fn count_packets_on_sink(sink: &UdpSocket) -> usize {
@@ -411,7 +453,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None, // no reply socket needed
         )
         .await;
 
@@ -452,7 +493,6 @@ mod tests {
                 &macros,
                 &empty_macro_engine().await,
                 &engine,
-                None,
             ),
         )
         .await;
@@ -500,7 +540,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None,
         )
         .await;
 
@@ -529,7 +568,6 @@ mod tests {
             &empty_macro_manager(),
             &empty_macro_engine().await,
             &engine,
-            None,
         )
         .await;
 
