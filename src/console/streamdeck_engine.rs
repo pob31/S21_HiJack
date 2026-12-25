@@ -188,6 +188,13 @@ fn run_device_thread(
     ui_tx: mpsc::Sender<UiEvent>,
     state: Arc<RwLock<EngineState>>,
 ) {
+    // Tests that build the app run side by side, each with this thread. On
+    // macOS hidapi has one device manager for the whole process, tied to the
+    // thread that used it first, and several at once probably crashed the test
+    // run. Nor should tests take over a Stream Deck that is plugged in.
+    if cfg!(test) {
+        return;
+    }
     let font = FontRef::try_from_slice(NOTO_SANS_REGULAR).ok();
     if font.is_none() {
         warn!("Stream Deck: failed to parse embedded NotoSans font; LCDs will render blank");
