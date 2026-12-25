@@ -93,6 +93,7 @@ impl OscClient {
             log: log.clone(),
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: cancel.clone(),
         };
 
         // Spawn the receive loop with cancellation support
@@ -154,6 +155,14 @@ pub struct OscSender {
     offline_mode: Option<Arc<AtomicBool>>,
     /// The bus split outbound parameter writes are numbered with.
     bus_layout: GpBusLayout,
+    /// Cancelled by Disconnect: whatever still holds a clone then sends
+    /// nothing more.
+    connection: CancellationToken,
+}
+
+/// The error a send gives once its connection has been closed.
+pub(crate) fn disconnected_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "disconnected")
 }
 
 impl OscSender {
@@ -165,6 +174,7 @@ impl OscSender {
             log: None,
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: CancellationToken::new(),
         }
     }
 
@@ -180,6 +190,7 @@ impl OscSender {
             log: Some(log),
             offline_mode: None,
             bus_layout: GpBusLayout::default(),
+            connection: CancellationToken::new(),
         }
     }
 
@@ -203,6 +214,9 @@ impl OscSender {
 
     /// Send an OSC message to the console.
     pub async fn send(&self, path: &str, args: Vec<OscType>) -> std::io::Result<()> {
+        if self.connection.is_cancelled() {
+            return Err(disconnected_error());
+        }
         // Offline gate: drop without touching the socket or the OSC log.
         if self.is_offline() {
             trace!(path, "OSC send dropped (offline mode)");

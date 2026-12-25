@@ -15,12 +15,13 @@ pub struct MacroDef {
     pub id: Uuid,
     pub name: String,
     pub steps: Vec<MacroStep>,
-    /// When true (default), executing this macro lets the dirty tracker
-    /// record which parameters changed — useful for preset-style macros
-    /// where the operator wants to see what was modified. When false,
-    /// execution suppresses dirty tracking and clears the dirty set
-    /// afterward — useful for temporary actions (e.g. soundcheck solos)
-    /// that shouldn't pollute the "modified since last recall" view.
+    /// When true (default), the parameters this macro changes are marked
+    /// as modified — useful for preset-style macros where the operator
+    /// wants to see what was modified. When false they are not — useful
+    /// for temporary actions (e.g. soundcheck solos) that shouldn't
+    /// pollute the "modified since last recall" view. The operator's own
+    /// changes stay marked either way. A macro run by another one is
+    /// tracked only if both are.
     #[serde(default = "default_true")]
     pub mark_dirty: bool,
     pub created_at: DateTime<Utc>,
@@ -116,7 +117,8 @@ pub enum MacroStepKind {
     Connect,
     /// Disconnect from the console. **Caveat:** this tears down the
     /// connection that's running the macro — subsequent steps in the
-    /// same macro will not execute.
+    /// same macro will not execute, except a `Connect`, so that a macro
+    /// can reconnect.
     Disconnect,
     /// Fire another macro. Recursion is guarded at runtime by a
     /// depth counter; a macro that calls itself (directly or

@@ -44,16 +44,10 @@ pub async fn handle_trigger_event(
 ) {
     match event {
         TriggerEvent::GoNext => {
-            recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "GO", |m| {
-                m.go_next().cloned()
-            })
-            .await;
+            fire_go(cue_manager, palette_manager, snapshot_engine).await;
         }
         TriggerEvent::GoPrevious => {
-            recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "PREV", |m| {
-                m.go_previous().cloned()
-            })
-            .await;
+            fire_prev(cue_manager, palette_manager, snapshot_engine).await;
         }
         TriggerEvent::FireCue(number) => {
             recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "FIRE", |m| {
@@ -133,6 +127,30 @@ pub async fn handle_trigger_event(
             });
         }
     }
+}
+
+/// GO: advance to the next cue and recall it.
+pub async fn fire_go(
+    cue_manager: &Arc<RwLock<CueManager>>,
+    palette_manager: &Arc<RwLock<PaletteManager>>,
+    snapshot_engine: &Arc<SnapshotEngine>,
+) {
+    recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "GO", |m| {
+        m.go_next().cloned()
+    })
+    .await;
+}
+
+/// Go back to the previous cue and recall it.
+pub async fn fire_prev(
+    cue_manager: &Arc<RwLock<CueManager>>,
+    palette_manager: &Arc<RwLock<PaletteManager>>,
+    snapshot_engine: &Arc<SnapshotEngine>,
+) {
+    recall_cue_with_label(cue_manager, palette_manager, snapshot_engine, "PREV", |m| {
+        m.go_previous().cloned()
+    })
+    .await;
 }
 
 /// Common cue-recall path used by `GoNext` / `GoPrevious` / `FireCue`. The
