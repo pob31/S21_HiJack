@@ -1229,6 +1229,48 @@ mod tests {
         (daemon, sender, cancel)
     }
 
+    /// Audit console-link-12: until the counts reply, a known bus layout is
+    /// used and not the default one of 8 auxes.
+    #[tokio::test]
+    async fn buses_heard_before_the_counts_follow_the_known_layout() {
+        let config = ConsoleConfig {
+            mix_output_types: (0..24).map(|i| i < 10).collect(),
+            ..Default::default()
+        };
+        let state = Arc::new(RwLock::new(ConsoleState::new(config)));
+        let daemon = test_support::daemon_with_state(state).await;
+        // A desk that never gives its counts.
+        let desk = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            desk.local_addr().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (sender, rx) = client.into_parts_with_log(None, cancel.clone());
+        ConnectionManager::connect_from_parts(sender, rx, daemon.clone(), cancel.clone());
+
+        let (_, app) = desk.recv_from(&mut [0u8; 256]).await.unwrap();
+        let aux9 = ChannelId::from_gp_osc_number_with_config(78, None);
+        assert_ne!(aux9, Some(ChannelId::Aux(9)), "the default split");
+        let packet = OscPacket::Message(OscMessage {
+            addr: "/channel/78/fader".into(),
+            args: vec![OscType::Float(-7.0)],
+        });
+        desk.send_to(&rosc::encoder::encode(&packet).unwrap(), app)
+            .await
+            .unwrap();
+        wait_health(&daemon, ConnectionHealth::Connected, 2).await;
+        let addr = ParameterAddress {
+            channel: ChannelId::Aux(9),
+            parameter: ParameterPath::Fader,
+        };
+        assert_eq!(mirrored(&daemon, &addr).await, Some(-7.0));
+        cancel.cancel();
+    }
+
     async fn mirrored(daemon: &DaemonState, addr: &ParameterAddress) -> Option<f32> {
         match daemon.state.read().await.get(addr) {
             Some(ParameterValue::Float(v)) => Some(*v),

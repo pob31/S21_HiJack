@@ -3942,6 +3942,8 @@ mod tests {
     #[test]
     fn a_second_export_waits_for_the_first() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        // As when connected: an export needs the trigger listener.
+        let _listening = crate::osc::qlab_reply::global().listening();
         let qlab = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         qlab.set_read_timeout(Some(std::time::Duration::from_millis(400)))
             .unwrap();

@@ -137,6 +137,10 @@ pub enum SvcCmd {
     /// to be (audit M19). The other port's state stays: forgetting it
     /// would ramp its faders from mid-travel.
     SurfaceReconnected { port: u8 },
+    /// A port's output came up after its input. As `SurfaceReconnected`, since
+    /// the commands sent meanwhile moved nothing, but its input never went
+    /// away, so the touches held there still hold.
+    OutputConnected { port: u8 },
 }
 
 /// The live console connection as the sidecar sees it.
@@ -188,12 +192,14 @@ pub fn spawn(deps: SidecarDeps) -> tokio::task::JoinHandle<()> {
 #[derive(Default)]
 struct Runtime {
     decode: HashMap<Uuid, DecodeState>,
-    /// Console-echo suppression: what we sent, consumed on match.
-    sent_to_console: HashMap<ParameterAddress, (f32, Instant)>,
+    /// Console-echo suppression: what we sent and which binding it came from,
+    /// consumed on match.
+    sent_to_console: HashMap<ParameterAddress, (f32, Instant, Uuid)>,
     /// Hardware-echo suppression: the positions we just drove each motor
     /// (port, control) through.
     motor_echo: HashMap<(u8, ControlSelector), MotorEcho>,
-    /// Touch selectors currently held down, with their port.
+    /// Notes currently held down, with their port: the touched faders are
+    /// those whose touch selector is among them.
     touched: HashSet<(u8, ControlSelector)>,
     /// Where each binding's fader is, as far as we know: the last position
     /// its hardware reported, or the last we commanded. The motor poll
@@ -284,7 +290,10 @@ pub async fn run(mut deps: SidecarDeps) {
             cmd = deps.svc_rx.recv() => {
                 match cmd {
                     Some(SvcCmd::SyncSurface) => sync_surface(&deps, &mut rt).await,
-                    Some(SvcCmd::SurfaceReconnected { port }) => {
+                    Some(
+                        cmd @ (SvcCmd::SurfaceReconnected { port }
+                        | SvcCmd::OutputConnected { port }),
+                    ) => {
                         let on_port: HashSet<Uuid> = deps
                             .config
                             .read()
@@ -297,7 +306,9 @@ pub async fn run(mut deps: SidecarDeps) {
                         rt.fader_pos.retain(|id, _| !on_port.contains(id));
                         rt.ramps.retain(|_, r| r.port != port);
                         rt.motor_echo.retain(|(p, _), _| *p != port);
-                        rt.touched.retain(|(p, _)| *p != port);
+                        if matches!(cmd, SvcCmd::SurfaceReconnected { .. }) {
+                            rt.touched.retain(|(p, _)| *p != port);
+                        }
                         sync_surface(&deps, &mut rt).await;
                     }
                     None => {
@@ -339,12 +350,17 @@ pub async fn run(mut deps: SidecarDeps) {
 async fn handle_hw_event(deps: &SidecarDeps, rt: &mut Runtime, sev: &SurfaceEvent) {
     let port = sev.port;
     let ev = &sev.ev;
-    // A touch release always lets go, even while learning or switched off:
-    // dropped there, the fader stayed "touched" and its motor never
-    // followed the console again.
-    if let HwEvent::Note { on: false, .. } = ev {
-        rt.touched
-            .retain(|(p, t)| !(*p == port && event_matches(t, ev)));
+    // Touches are followed even while learning or switched off. A release
+    // dropped there left the fader "touched" and its motor never followed the
+    // console again; a touch dropped there let the sync that comes with a new
+    // binding, or with switching on, drive the motor under the hand.
+    if let HwEvent::Note { channel, note, on } = *ev {
+        let held = (port, ControlSelector::Note { channel, note });
+        if on {
+            rt.touched.insert(held);
+        } else {
+            rt.touched.remove(&held);
+        }
     }
 
     // Learn swallows everything while armed (it lets go on detection or
@@ -372,11 +388,15 @@ async fn handle_hw_event(deps: &SidecarDeps, rt: &mut Runtime, sev: &SurfaceEven
                 matched = true;
                 if *on {
                     // The hand has it: stop moving the motor under it.
-                    rt.touched.insert((port, *touch));
                     rt.ramps.remove(&b.id);
                     rt.motor_echo.remove(&(port, b.control));
                 } else {
-                    rt.touched.remove(&(port, *touch));
+                    // The end of a fast move may still wait for its turn: sent
+                    // first, or the motor would go back to the value before.
+                    if let Some(norm) = rt.pending_console.remove(&b.id) {
+                        rt.last_console_send.insert(b.id, Instant::now());
+                        send_console_value(deps, rt, b, norm).await;
+                    }
                     push_binding_to_motor(deps, rt, b).await;
                 }
             }
@@ -450,6 +470,12 @@ fn hand_moved(rt: &mut Runtime, b: &SidecarBinding, v14: u16) {
     rt.ramps.remove(&b.id);
 }
 
+/// Is a hand on `b`'s fader?
+fn is_touched(rt: &Runtime, b: &SidecarBinding) -> bool {
+    b.touch
+        .is_some_and(|touch| rt.touched.contains(&(b.port, touch)))
+}
+
 /// Is `v14`, reported by `b`'s control, our own motor movement coming back?
 fn is_motor_echo(rt: &Runtime, b: &SidecarBinding, v14: u16, now: Instant) -> bool {
     rt.motor_echo
@@ -504,7 +530,7 @@ async fn send_console_value(deps: &SidecarDeps, rt: &mut Runtime, b: &SidecarBin
     };
 
     rt.sent_to_console
-        .insert(address.clone(), (v, Instant::now()));
+        .insert(address.clone(), (v, Instant::now(), b.id));
     rt.last_sent_norm.insert(b.id, taper_to_norm(&b.taper, v));
     if link.tx.send_parameter(address, &value).await.is_sent() {
         // An operator change: updates the mirror (so the UI reflects the
@@ -680,10 +706,14 @@ async fn motor_poll(deps: &SidecarDeps, rt: &mut Runtime) {
         let Some(ParameterValue::Float(v)) = deps.state.read().await.get(address).cloned() else {
             continue;
         };
-        // Our own send (or its echo): consume the suppression entry
-        // instead of bouncing it back to the motor.
-        if let Some((sent, at)) = rt.sent_to_console.get(address).copied() {
-            if at.elapsed() <= SUPPRESSION_WINDOW && (v - sent).abs() <= FLOAT_TOLERANCE {
+        // This fader's own send (or its echo): consume the suppression entry
+        // instead of bouncing it back to the motor. Another fader on the same
+        // parameter has to follow.
+        if let Some((sent, at, from)) = rt.sent_to_console.get(address).copied() {
+            if from == b.id
+                && at.elapsed() <= SUPPRESSION_WINDOW
+                && (v - sent).abs() <= FLOAT_TOLERANCE
+            {
                 rt.sent_to_console.remove(address);
                 continue;
             }
@@ -692,9 +722,7 @@ async fn motor_poll(deps: &SidecarDeps, rt: &mut Runtime) {
             }
         }
         // Never fight the operator's hand.
-        if let Some(touch) = &b.touch
-            && rt.touched.contains(&(b.port, *touch))
-        {
+        if is_touched(rt, b) {
             continue;
         }
         let v14 = (taper_to_norm(&b.taper, v) * 16383.0).round() as u16;
@@ -849,7 +877,8 @@ async fn push_binding_to_motor(deps: &SidecarDeps, rt: &mut Runtime, b: &Sidecar
 /// Console-wins sweep: push mirror values to every feedback-capable
 /// motor, bypassing dedup, and reset decode state so edited bindings
 /// restart clean. Parameters the mirror has never seen are skipped —
-/// we don't guess.
+/// we don't guess — and so are faders under a hand, whose release pushes
+/// the console's value.
 async fn sync_surface(deps: &SidecarDeps, rt: &mut Runtime) {
     let config = deps.config.read().await.clone();
     rt.decode.clear();
@@ -864,7 +893,7 @@ async fn sync_surface(deps: &SidecarDeps, rt: &mut Runtime) {
     }
     let mut pushed = 0usize;
     for b in &config.bindings {
-        if !b.enabled || !b.wants_motor_feedback() {
+        if !b.enabled || !b.wants_motor_feedback() || is_touched(rt, b) {
             continue;
         }
         let BindingTarget::ConsoleParameter { address } = &b.target else {
@@ -1658,6 +1687,115 @@ mod tests {
         })
         .await
         .expect("motor snapped on release");
+    }
+
+    /// Audit surfaces-sessions-8: a sync moved a touched fader when the way
+    /// was short.
+    #[tokio::test]
+    async fn a_sync_leaves_a_touched_fader_alone() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        let set = async |db| {
+            h.state
+                .write()
+                .await
+                .update(fader_addr(12), ParameterValue::Float(db));
+        };
+        set(0.0).await;
+        await_motor_at(&h, "the motor at unity", 0.75).await;
+
+        // Touched while the sidecar is off, and still held when it goes on.
+        h.config.write().await.enabled = false;
+        h.hw_tx.send(touch_1(true)).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.motor_log.lock().unwrap().clear();
+        set(-0.5).await;
+        h.config.write().await.enabled = true;
+        for cmd in [SvcCmd::SyncSurface, SvcCmd::OutputConnected { port: 0 }] {
+            h.svc_tx.send(cmd).unwrap();
+            let moves = motor_moves_within(&h, 100).await;
+            assert!(moves.is_empty(), "{cmd:?} moved it: {moves:?}");
+        }
+
+        h.hw_tx.send(touch_1(false)).unwrap();
+        await_motor(&h, "the release", |log| !log.is_empty()).await;
+    }
+
+    /// Audit surfaces-sessions-9: letting go right after a fast move sent the
+    /// motor back to the value before the last.
+    #[tokio::test]
+    async fn a_release_right_after_a_fast_move_keeps_the_last_position() {
+        let h = harness(SidecarConfig {
+            enabled: true,
+            bindings: vec![pb_binding(1, 12)],
+            ..Default::default()
+        })
+        .await;
+        h.hw_tx.send(touch_1(true)).unwrap();
+        // The second one comes too soon after the first and has to wait.
+        for value in [12000, 12600] {
+            h.hw_tx
+                .send(HwEvent::PitchBend { channel: 1, value })
+                .unwrap();
+        }
+        h.hw_tx.send(touch_1(false)).unwrap();
+
+        let moves = motor_moves_within(&h, 150).await;
+        assert!(!moves.is_empty());
+        assert!(
+            moves.iter().all(|(_, v)| v.abs_diff(12600) < 20),
+            "{moves:?}"
+        );
+        let _ = recv_osc(&h.console_sock).await.expect("the first value");
+        let (_, args) = recv_osc(&h.console_sock).await.expect("the last value");
+        let rosc::OscType::Float(db) = args[0] else {
+            panic!("{args:?}")
+        };
+        let last = taper_to_value(&Taper::FaderDb { max_db: 10.0 }, 12600.0 / 16383.0);
+        assert!((db - last).abs() < 0.1, "{db} is not {last}");
+    }
+
+    /// Audit surfaces-sessions-10: of two faders on one parameter, the one
+    /// listed first stayed behind when the other was moved.
+    #[tokio::test]
+    async fn two_faders_on_one_parameter_follow_each_other() {
+        for (moved, other) in [(1, 2), (2, 1)] {
+            let h = harness(SidecarConfig {
+                enabled: true,
+                bindings: vec![pb_binding(1, 12), pb_binding(2, 12)],
+                ..Default::default()
+            })
+            .await;
+            h.hw_tx
+                .send(HwEvent::PitchBend {
+                    channel: moved,
+                    value: 12287,
+                })
+                .unwrap();
+            let moves = motor_moves_within(&h, 400).await;
+            let of = |channel| {
+                moves
+                    .iter()
+                    .filter(move |(c, _)| *c == ControlSelector::PitchBend { channel })
+            };
+            assert_eq!(of(moved).count(), 0, "the moved one: {moves:?}");
+            let end = of(other).next_back().expect("the other one follows").1;
+            assert!(end.abs_diff(12287) < 20, "{moves:?}");
+        }
+    }
+
+    /// Touch or let go of the fader of `pb_binding(1, _)`.
+    fn touch_1(on: bool) -> HwEvent {
+        let Some(ControlSelector::Note { channel, note }) =
+            crate::model::sidecar::mcu_default_touch_note(1)
+        else {
+            panic!()
+        };
+        HwEvent::Note { channel, note, on }
     }
 
     #[tokio::test]

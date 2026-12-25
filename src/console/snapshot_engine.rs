@@ -2961,6 +2961,9 @@ mod tests {
     #[tokio::test]
     async fn a_change_on_the_desk_forgets_the_palettes_sent() {
         let (mut engine, _state) = setup_test().await;
+        // A mark is 1 ms ahead in the first millisecond of the process clock.
+        note_desk_changed(&AtomicU64::new(0));
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let handle: ConsoleLoadSuppression = Arc::new(AtomicU64::new(0));
         engine.set_console_load_suppression(handle.clone());
         let channel = ChannelId::Input(5);

@@ -1020,6 +1020,7 @@ pub fn draw_setup_tab(
             pan_link_bindings,
             stream_deck_config,
             sidecar_config,
+            parameter_safe,
             connected,
             path,
             save_path,
@@ -2705,6 +2706,16 @@ pub(crate) fn start_connection(
     let trigger_dispatcher = trigger_dispatcher.clone();
     let console_family = setup.console_family;
     setup.live_connection = Some(live);
+    // For what a cancelled connection must not report any more.
+    let report = {
+        let (tx, token) = (tx.clone(), token.clone());
+        move |event| {
+            let _ = tx.send(UiEvent::OfConnection {
+                token: token.clone(),
+                event: Box::new(event),
+            });
+        }
+    };
     runtime.spawn(async move {
         // Create OscClient manually so we can build GangEngine with the sender
         let client = match OscClient::new(local_addr, console_addr, iface_name.as_deref()).await {
@@ -2877,13 +2888,9 @@ pub(crate) fn start_connection(
 
             match operating_mode {
                 OperatingMode::Mode2 => {
-                    let (report_tx, report_ctx, report_token) =
-                        (tx.clone(), ctx.clone(), token.clone());
-                    let report = move |link| {
-                        if report_token.is_cancelled() {
-                            return;
-                        }
-                        let _ = report_tx.send(match link {
+                    let (report_link, report_ctx) = (report.clone(), ctx.clone());
+                    let link_report = move |link| {
+                        report_link(match link {
                             IpadLinkState::Answering => UiEvent::IpadConnected,
                             IpadLinkState::NoReply => UiEvent::IpadSilent { lost: false },
                             IpadLinkState::Lost => UiEvent::IpadSilent { lost: true },
@@ -2901,7 +2908,7 @@ pub(crate) fn start_connection(
                         token.clone(),
                         iface_name.as_deref(),
                         Some(ipad_log.clone()),
-                        Box::new(report),
+                        Box::new(link_report),
                     )
                     .await
                     {
@@ -2919,7 +2926,7 @@ pub(crate) fn start_connection(
                         }
                         Err(e) => {
                             error!("UI Mode 2: iPad connection failed: {e}");
-                            let _ = tx.send(UiEvent::IpadConnectionFailed(e.to_string()));
+                            report(UiEvent::IpadConnectionFailed(e.to_string()));
                         }
                     }
                 }
@@ -2957,11 +2964,11 @@ pub(crate) fn start_connection(
                                 .await
                                 .set_ipad_sender(Some(ipad_sender.clone()));
                             app_ipad_sender = Some(ipad_sender);
-                            let _ = tx.send(UiEvent::IpadConnected);
+                            report(UiEvent::IpadConnected);
                         }
                         Err(e) => {
                             error!("UI Mode 3: iPad proxy setup failed: {e}");
-                            let _ = tx.send(UiEvent::IpadConnectionFailed(e.to_string()));
+                            report(UiEvent::IpadConnectionFailed(e.to_string()));
                         }
                     }
                 }
@@ -3028,6 +3035,12 @@ pub(crate) fn start_connection(
                 daemon: daemon.clone(),
                 token: token.clone(),
             });
+        }
+
+        // Its listeners would only be in the way of the next connection's ports.
+        if token.is_cancelled() {
+            info!("Connection cancelled while it was coming up");
+            return;
         }
 
         // Spawn the follow-mode dispatcher: when the iPad inbound dispatch
@@ -3226,7 +3239,6 @@ pub(crate) fn start_connection(
                                     &trigger_macro_mgr,
                                     &trigger_macro_eng,
                                     &trigger_engine,
-                                    None, // UI path doesn't bind a reply socket
                                 )
                                 .await;
                             }
@@ -3237,7 +3249,7 @@ pub(crate) fn start_connection(
             }
             Err(e) => {
                 error!("Failed to start trigger listener: {e}");
-                let _ = tx.send(UiEvent::TriggerListenerFailed(e.to_string()));
+                report(UiEvent::TriggerListenerFailed(e.to_string()));
             }
         }
 
@@ -3272,7 +3284,7 @@ pub(crate) fn start_connection(
             {
                 Ok(monitor_sender) => {
                     info!(port = monitor_port, "Monitor server started via UI");
-                    let _ = tx.send(UiEvent::MonitorServerStarted);
+                    report(UiEvent::MonitorServerStarted);
                     tokio::spawn(crate::console::monitor_event::run_udp_fanout(
                         events_tx.subscribe(),
                         monitor_sender,
@@ -3281,7 +3293,7 @@ pub(crate) fn start_connection(
                 }
                 Err(e) => {
                     error!("Failed to start monitor server: {e}");
-                    let _ = tx.send(UiEvent::MonitorServerFailed(e.to_string()));
+                    report(UiEvent::MonitorServerFailed(e.to_string()));
                 }
             }
         }
@@ -3312,11 +3324,11 @@ pub(crate) fn start_connection(
                 Ok(()) => {
                     info!(port = web_port, "Web server started via UI");
                     web_ok = true;
-                    let _ = tx.send(UiEvent::WebServerStarted);
+                    report(UiEvent::WebServerStarted);
                 }
                 Err(e) => {
                     error!("Failed to start web server: {e}");
-                    let _ = tx.send(UiEvent::WebServerFailed(e.to_string()));
+                    report(UiEvent::WebServerFailed(e.to_string()));
                 }
             }
         }
@@ -3330,7 +3342,7 @@ pub(crate) fn start_connection(
                 link.query_port = 0;
             }
             if listener_ok {
-                let notify_tx = tx.clone();
+                let notify = report.clone();
                 let notify_ctx = ctx.clone();
                 tokio::spawn(crate::console::godot_link::run_declare_loop(
                     link,
@@ -3338,14 +3350,14 @@ pub(crate) fn start_connection(
                     macro_mgr.clone(),
                     token.clone(),
                     move |notice| {
-                        let _ = notify_tx.send(UiEvent::GoDotNotice(notice));
+                        notify(UiEvent::GoDotNotice(notice));
                         if let Some(ctx) = notify_ctx.get() {
                             ctx.request_repaint();
                         }
                     },
                 ));
             } else {
-                let _ = tx.send(UiEvent::GoDotNotice(
+                report(UiEvent::GoDotNotice(
                     crate::console::godot_link::GoDotNotice::Failed(
                         "the trigger listener did not start, and Go.dot answers on it".into(),
                     ),
@@ -4018,6 +4030,7 @@ struct ShowTargets {
     pan_link_bindings: Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: SharedParameterSafe,
 }
 
 /// Replace every manager's content with `show`'s, so nothing of the previous
@@ -4038,6 +4051,9 @@ async fn apply_show(
     Option<WindowPlacement>,
 ) {
     let mut mgr = t.cue_manager.write().await;
+    // With the cues, not when the UI gets to it: a GO right after them would
+    // run the new show's snapshot under the old show's safe.
+    t.parameter_safe.set(show.parameter_safe.clone());
     mgr.replace_cue_list(show.cue_list);
     mgr.snapshots.clear();
     for snap in show.snapshots {
@@ -4190,6 +4206,7 @@ pub(crate) fn load_show_file(
     pan_link_bindings: &Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: &Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: &SharedParameterSafe,
     connected: &Arc<AtomicBool>,
     path: std::path::PathBuf,
     save_path: String,
@@ -4206,6 +4223,7 @@ pub(crate) fn load_show_file(
         pan_link_bindings: pan_link_bindings.clone(),
         stream_deck_config: stream_deck_config.clone(),
         sidecar_config: sidecar_config.clone(),
+        parameter_safe: parameter_safe.clone(),
     };
     let conn_flag = connected.clone();
     let tx = ui_tx.clone();
@@ -4213,15 +4231,29 @@ pub(crate) fn load_show_file(
     let switch = crate::ui::show_switch::begin();
 
     runtime.spawn(async move {
-        load_and_apply(
+        let on_disk = load_and_apply(
             &path, path_str, save_path, &targets, &conn_flag, &tx, &switch,
         )
         .await;
         let _ = tx.send(UiEvent::ShowSwitchDone(switch));
+        // Backup-on-load: copy the exact on-disk bytes into the
+        // `.s21backups/` subfolder (keep the last few). Best-effort, and last:
+        // a slow disk must not hold up the show.
+        if let Some(bytes) = on_disk
+            && let Err(e) = crate::persistence::backup::write_and_rotate(
+                &path,
+                crate::persistence::backup::BackupKind::Backup,
+                &bytes,
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "Backup-on-load failed");
+        }
     });
 }
 
-/// The body of [`load_show_file`]'s task: load, apply, back up, report.
+/// The body of [`load_show_file`]'s task: load, apply, report. Returns the
+/// file's bytes to back up.
 async fn load_and_apply(
     path: &std::path::Path,
     path_str: String,
@@ -4230,37 +4262,26 @@ async fn load_and_apply(
     conn_flag: &AtomicBool,
     tx: &std::sync::mpsc::Sender<UiEvent>,
     switch: &crate::ui::show_switch::ShowSwitch,
-) {
+) -> Option<Vec<u8>> {
     match ShowFile::load(path).await {
         Ok(show) => {
+            // Read before the UI hears of the show: a Save may follow. Not for
+            // a recovery: the file is already a copy inside `.s21backups/`,
+            // and backing it up made `.s21backups/.s21backups/`.
+            let on_disk = if path_str == save_path {
+                tokio::fs::read(path)
+                    .await
+                    .inspect_err(|e| tracing::warn!(error = %e, "Backup-on-load: re-read failed"))
+                    .ok()
+            } else {
+                None
+            };
             let family = show.console_config.family;
             switch.replacing_show();
             let (conn, recall, parameter_safe, cue_list_window) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
 
             info!("Show file loaded: {path_str}");
-            // Backup-on-load: copy the exact on-disk bytes into the
-            // `.s21backups/` subfolder (keep the last few). Best-effort —
-            // a failure here must never block a successful load. Not for a
-            // recovery: the file is already a copy inside `.s21backups/`,
-            // and backing it up made `.s21backups/.s21backups/`.
-            let recovering = path_str != save_path;
-            if !recovering {
-                match tokio::fs::read(path).await {
-                    Ok(bytes) => {
-                        if let Err(e) = crate::persistence::backup::write_and_rotate(
-                            path,
-                            crate::persistence::backup::BackupKind::Backup,
-                            &bytes,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %e, "Backup-on-load failed");
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "Backup-on-load: re-read failed"),
-                }
-            }
 
             let _ = tx.send(UiEvent::ShowFileLoaded {
                 from: path_str,
@@ -4271,6 +4292,7 @@ async fn load_and_apply(
                 parameter_safe,
                 cue_list_window,
             });
+            on_disk
         }
         Err(e) => {
             error!("Load failed for {path_str}: {e}");
@@ -4285,6 +4307,7 @@ async fn load_and_apply(
             } else {
                 let _ = tx.send(UiEvent::ShowFileError(format!("Load failed: {e}")));
             }
+            None
         }
     }
 }
@@ -4304,6 +4327,7 @@ pub(crate) fn new_show(
     pan_link_bindings: &Arc<RwLock<PanLinkBindings>>,
     stream_deck_config: &Arc<RwLock<crate::model::streamdeck::StreamDeckConfig>>,
     sidecar_config: &Arc<RwLock<crate::model::sidecar::SidecarConfig>>,
+    parameter_safe: &SharedParameterSafe,
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
@@ -4317,6 +4341,7 @@ pub(crate) fn new_show(
         pan_link_bindings: pan_link_bindings.clone(),
         stream_deck_config: stream_deck_config.clone(),
         sidecar_config: sidecar_config.clone(),
+        parameter_safe: parameter_safe.clone(),
     };
     let tx = ui_tx.clone();
     let switch = crate::ui::show_switch::begin();
@@ -4710,6 +4735,10 @@ mod tests {
         pan_link.write().await.active.insert((1, 2));
         stream_deck.write().await.enabled = true;
         sidecar.write().await.enabled = true;
+        let safe = SharedParameterSafe::new(ParameterSafe {
+            enabled: false,
+            ..Default::default()
+        });
 
         let mut setup = SetupTabState::new(
             "192.168.1.1",
@@ -4736,6 +4765,7 @@ mod tests {
             &pan_link,
             &stream_deck,
             &sidecar,
+            &safe,
             &tokio::runtime::Handle::current(),
             &tx,
         );
@@ -4761,6 +4791,61 @@ mod tests {
         assert_eq!(*pan_link.read().await, PanLinkBindings::default());
         assert!(!stream_deck.read().await.enabled);
         assert!(!sidecar.read().await.enabled);
+        assert_eq!(*safe.get(), ParameterSafe::default());
+    }
+
+    /// Audit model-persistence-3: an opened show's safe holds from the moment
+    /// its cues can be fired, and neither the UI nor the backup delays it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opened_shows_safe_comes_with_its_cues() {
+        let dir = std::env::temp_dir().join(format!("s21_safe_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.s21show");
+        let mut show = ShowFile::new(crate::model::config::ConsoleConfig::default());
+        show.parameter_safe.channel_paths.insert(
+            crate::model::channel::ChannelId::Input(1),
+            [crate::model::parameter::ParameterPath::Fader].into(),
+        );
+        let safe_of_show = show.parameter_safe.clone();
+        show.save(&path).await.unwrap();
+
+        let cues = Arc::new(RwLock::new(CueManager::new(CueList::default())));
+        let safe = SharedParameterSafe::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        load_show_file(
+            &Arc::new(RwLock::new(ConsoleState::new(Default::default()))),
+            &cues,
+            &Arc::new(RwLock::new(MacroManager::new())),
+            &Arc::new(RwLock::new(MonitorManager::new())),
+            &Arc::new(RwLock::new(PaletteManager::new())),
+            &Arc::new(RwLock::new(GangManager::new())),
+            &Arc::new(RwLock::new(PanLinkBindings::default())),
+            &Default::default(),
+            &Default::default(),
+            &safe,
+            &Arc::new(AtomicBool::new(true)),
+            path.clone(),
+            path.display().to_string(),
+            &tokio::runtime::Handle::current(),
+            &tx,
+        );
+        let backups = dir.join(".s21backups");
+        tokio::task::spawn_blocking(move || {
+            let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(matches!(next(), UiEvent::ShowFileLoaded { .. }));
+            // No UI has handled that event here.
+            assert_eq!(*safe.get(), safe_of_show);
+            assert!(matches!(next(), UiEvent::ShowSwitchDone(_)));
+            // The backup still gets written.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::fs::read_dir(&backups).map_or(0, |d| d.count()) == 0 {
+                assert!(std::time::Instant::now() < deadline, "no backup");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Audit M3: the local IP field is trimmed and validated instead of
@@ -5481,7 +5566,11 @@ mod tests {
         // Up, and without an error about the listener.
         tokio::task::spawn_blocking(move || {
             loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                let event = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(UiEvent::OfConnection { event, .. }) => Ok(*event),
+                    event => event,
+                };
+                match event {
                     Ok(UiEvent::ConnectionEstablished { .. }) => break,
                     Ok(
                         e @ (UiEvent::TriggerListenerFailed(_) | UiEvent::ConnectionFailed { .. }),
