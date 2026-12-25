@@ -128,6 +128,19 @@ fn reset_gang_form(tab: &mut GangsTabState) {
     tab.new_gang_pan_mode = GangPanMode::On;
 }
 
+/// If the gang being edited is gone (deleted, or another show was opened),
+/// keeps the edit as a new gang, as saving it would change nothing.
+fn keep_orphaned_edit(tab: &mut GangsTabState) {
+    let groups = tab.groups_cache.as_deref().unwrap_or_default();
+    if let Some(id) = tab.editing_gang_id
+        && !groups.iter().any(|g| g.id == id)
+    {
+        tab.editing_gang_id = None;
+        tab.status_message =
+            Some("The gang being edited no longer exists; Add Gang saves it as a new one".into());
+    }
+}
+
 /// Validate the staged gang and, if it passes, create or update it (async) and
 /// reset the form. Sets `tab.status_message` either way. Validation: non-empty
 /// name, ≥2 members, ≥1 linked section, and Reversed pan only for an exact pair.
@@ -412,6 +425,7 @@ pub fn draw_gangs_tab(
     // GO included, under load (audit M8). A busy frame shows the last copy.
     if let Ok(mgr) = gang_manager.try_read() {
         tab.groups_cache = Some(mgr.sorted_groups().into_iter().cloned().collect());
+        keep_orphaned_edit(tab);
     }
     let groups: Vec<GangGroup> = tab.groups_cache.clone().unwrap_or_default();
     let active_count = groups.iter().filter(|g| g.enabled).count();
@@ -1141,6 +1155,34 @@ fn format_ranges(numbers: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Save on a gang that is gone used to report "Gang updated" and store
+    /// nothing.
+    #[test]
+    fn an_edit_of_a_deleted_gang_becomes_a_new_one() {
+        let gang = GangGroup::new(
+            "Toms".into(),
+            vec![ChannelId::Input(1), ChannelId::Input(2)],
+            HashSet::from([ParameterSection::Eq]),
+        );
+        let mut tab = GangsTabState {
+            new_gang_name: "Toms".into(),
+            new_gang_members: gang.members.clone(),
+            editing_gang_id: Some(gang.id),
+            groups_cache: Some(vec![gang.clone()]),
+            ..Default::default()
+        };
+        keep_orphaned_edit(&mut tab);
+        assert_eq!(tab.editing_gang_id, Some(gang.id));
+        assert!(tab.status_message.is_none());
+
+        tab.groups_cache = Some(vec![]);
+        keep_orphaned_edit(&mut tab);
+        assert_eq!(tab.editing_gang_id, None);
+        assert_eq!(tab.new_gang_name, "Toms");
+        assert_eq!(tab.new_gang_members, gang.members);
+        assert!(tab.status_message.is_some());
+    }
 
     #[test]
     fn format_ranges_compresses() {

@@ -42,6 +42,31 @@ class ControlHoldsTest {
     }
 
     @Test
+    fun aValueMissedWhileHeldIsAskedForOnceTheHoldEnds() {
+        val h = ControlHolds(holdMs = 300)
+        h.touch(level, down = true, nowMs = 0)
+        h.pick(level, 100, local = -20f, incoming = -35f)
+        assertFalse(h.takeMissed(5_000))
+
+        h.touch(level, down = false, nowMs = 5_000)
+        assertFalse(h.takeMissed(5_299))
+        assertTrue(h.takeMissed(5_300))
+        assertFalse(h.takeMissed(5_400))
+    }
+
+    @Test
+    fun nothingIsMissedIfTheMusicianMovesOnOrTheValueIsTheSame() {
+        val h = ControlHolds(holdMs = 300)
+        h.touch(level, down = true, nowMs = 0)
+        h.pick(level, 100, local = -20f, incoming = -35f)
+        h.changed(level, nowMs = 200)
+        h.pick(level, 250, local = -18f, incoming = -18f)
+        h.touch(level, down = false, nowMs = 300)
+
+        assertFalse(h.takeMissed(1_000))
+    }
+
+    @Test
     fun otherControlsAreNotHeld() {
         val h = ControlHolds(holdMs = 300)
         h.touch(level, down = true, nowMs = 0)

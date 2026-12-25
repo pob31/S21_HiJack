@@ -239,6 +239,8 @@ The **native** app connects to the UDP monitor port (`--monitor-port`) with thes
 
 A `connect` naming no monitor profile gets `/monitor/error` `["unknown_client", name]` back instead of state, so a client can report a mistyped name.
 
+The state a client gets back starts with `/monitor/state/auxes` and `/monitor/state/inputs` (int list each): the profile's channels in the operator's order. A channel not listed is no longer part of the profile. After the operator changes a profile, its next `connect` brings the new state.
+
 Permission validation: each client can only touch the auxes assigned to its profile and the inputs the profile makes visible.
 
 ## Project Structure

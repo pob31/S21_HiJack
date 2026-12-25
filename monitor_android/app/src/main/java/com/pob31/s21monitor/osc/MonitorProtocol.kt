@@ -33,6 +33,10 @@ object MonitorProtocol {
         data class NameInput(val input: Int, val name: String) : Inbound
         /** `/monitor/state/name/aux/{aux}`. */
         data class NameAux(val aux: Int, val name: String) : Inbound
+        /** `/monitor/state/auxes` `i…`: the profile's auxes, in its order. */
+        data class Auxes(val auxes: List<Int>) : Inbound
+        /** `/monitor/state/inputs` `i…`: the profile's inputs, in its order. */
+        data class Inputs(val inputs: List<Int>) : Inbound
         /** `/monitor/discovered` `s i` — console name + daemon port. */
         data class Discovered(val console: String, val port: Int) : Inbound
         /** `/monitor/error` `s s` — e.g. `unknown_client` + the name sent. */
@@ -77,6 +81,8 @@ object MonitorProtocol {
                 if (a.size < 2) return null
                 Inbound.AuxStrip(aux, asFloat(a[0]), asBool(a[1]))
             }
+            "auxes" -> Inbound.Auxes(a.mapNotNull { (it as? OscInt)?.value })
+            "inputs" -> Inbound.Inputs(a.mapNotNull { (it as? OscInt)?.value })
             "name" -> {
                 val kind = p.getOrNull(4) ?: return null
                 val ch = p.getOrNull(5)?.toIntOrNull() ?: return null
