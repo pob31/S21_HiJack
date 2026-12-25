@@ -12,7 +12,10 @@ without conversion.
 
 ## Linux
 
-The repo's `assets/` directory has the two files needed:
+`install-linux.sh`, in the release tarball and the repo, does all of this
+system-wide (`sudo ./install-linux.sh`; `uninstall-linux.sh` removes it).
+
+By hand, the repo's `assets/` directory has the two files needed:
 
 - `assets/s21_hijack.desktop` — desktop entry advertising the MIME type.
 - `assets/s21_hijack-mime.xml` — MIME-info package mapping `*.s21show` →
@@ -23,6 +26,10 @@ Per-user install (no root):
 ```bash
 # Install the binary somewhere on PATH.
 cargo install --path . --bin s21_hijack
+
+# The help-bubble translations.
+mkdir -p ~/.config/s21_hijack/locales
+cp assets/locales/*.json ~/.config/s21_hijack/locales/
 
 # Register the MIME type.
 mkdir -p ~/.local/share/mime/packages
@@ -106,54 +113,25 @@ ready-made `.reg` template:
 
 ## macOS
 
-There's no `.app` bundle build today. When packaging lands, the
-relevant `Info.plist` fragment for `CFBundleDocumentTypes` is:
+Each release has a disk image, `s21_hijack-v<version>-macos-universal.dmg`:
+open it and drag **S21 HiJack** to Applications. The app is signed and
+notarized, runs on Apple Silicon and Intel Macs (macOS 11 or newer), and
+registers the `.s21show` association, so double-clicking a show opens it.
 
-```xml
-<key>CFBundleDocumentTypes</key>
-<array>
-    <dict>
-        <key>CFBundleTypeName</key>
-        <string>S21 HiJack Show</string>
-        <key>CFBundleTypeRole</key>
-        <string>Editor</string>
-        <key>LSItemContentTypes</key>
-        <array>
-            <string>com.s21hijack.show</string>
-        </array>
-        <key>LSHandlerRank</key>
-        <string>Owner</string>
-    </dict>
-</array>
-<key>UTExportedTypeDeclarations</key>
-<array>
-    <dict>
-        <key>UTTypeIdentifier</key>
-        <string>com.s21hijack.show</string>
-        <key>UTTypeDescription</key>
-        <string>S21 HiJack show file</string>
-        <key>UTTypeConformsTo</key>
-        <array>
-            <string>public.json</string>
-        </array>
-        <key>UTTypeTagSpecification</key>
-        <dict>
-            <key>public.filename-extension</key>
-            <array>
-                <string>s21show</string>
-            </array>
-            <key>public.mime-type</key>
-            <array>
-                <string>application/x-s21show</string>
-            </array>
-        </dict>
-    </dict>
-</array>
+To build it yourself (Xcode command line tools, both Rust targets, and a
+Developer ID signing certificate):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+SKIP_NOTARIZE=1 scripts/build-macos-release.sh
 ```
 
-Until the bundle exists, `cargo run -- path/to/show.s21show` still
-auto-loads the show; the file-manager double-click flow needs the
-`.app`.
+Without `SKIP_NOTARIZE=1` it is also sent to Apple's notary service; the
+script's header lists the credentials that needs. The bundle's `Info.plist`,
+with the document type, comes from `packaging/macos/Info.plist.in`.
+
+Without a certificate, `cargo run --release -- path/to/show.s21show` runs the
+app from the source tree and opens the show.
 
 ---
 
@@ -174,11 +152,14 @@ s21_hijack --console-ip 192.168.1.10 --mode mode2 my_gig.s21show
 ```
 
 The connection flags you give (console IP and port, local port, trigger
-port, mode, iPad address and ports, monitor port) win over the settings
-saved in that show; the rest come from the show. The Setup tab's status
-line names them. They hold for that show only, not for one opened later,
-and saving the show saves them in it. With `--headless`, the network
-settings come from the command line alone (except Go.dot's address).
+port, mode, iPad address and ports, monitor and web port, Go.dot address and
+port) win over the settings saved in that show; the rest come from the show.
+The Setup tab's status line names them. They hold for that show only, not for
+one opened later, and saving the show saves them in it. The allowlists
+(`--monitor-allow-cidr`, `--web-allow-cidr`, `--trigger-allow-cidr`) are
+different: they hold for every show opened in that run, over the show's own,
+and are not saved in it. With `--headless`, the network settings come from the
+command line alone (except Go.dot's address).
 
 ---
 
@@ -193,8 +174,9 @@ Translations are plain JSON files, one per language. At startup the app scans
 these locations, with later ones overriding earlier (so a machine-specific file
 can override a shipped translation):
 
-1. **Beside the binary** — a `locales/` folder next to the executable. This is
-   where translations ship for distribution.
+1. **Shipped with the app** — a `locales/` folder next to the executable, or
+   `share/s21_hijack/locales/` under the prefix `install-linux.sh` installed to
+   (`/usr/local` by default).
 2. **Project tree** — `assets/locales/` (relative to the working directory),
    used when running from source with `cargo run`. The repo ships
    `template.json` (the English reference) and an example `fr.json` here.
@@ -206,7 +188,7 @@ can override a shipped translation):
 
 Each file is named with a language code (e.g. `fr.json`) and maps help keys to
 translated text. Start from the reference template — copy `template.json` (the
-full English key list, in `assets/locales/` and shipped beside the binary) to a
+full English key list, in `assets/locales/` and shipped with the app) to a
 new `<code>.json`, or regenerate it from the app:
 
 ```

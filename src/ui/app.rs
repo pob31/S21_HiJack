@@ -450,6 +450,7 @@ impl HiJackApp {
         runtime: tokio::runtime::Handle,
         show_file: Option<std::path::PathBuf>,
         cli_overrides: super::setup_tab::CliOverrides,
+        cli_allowlists: super::setup_tab::CliAllowlists,
     ) -> Self {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
 
@@ -465,6 +466,8 @@ impl HiJackApp {
             monitor_port,
             &prefs,
         );
+        super::setup_tab::apply_cli_overrides(&mut setup, cli_overrides.clone());
+        setup.cli_allowlists = cli_allowlists;
         if let Some(path) = show_file {
             // Queue an auto-load on the first frame the Setup tab draws. The
             // path field is filled once the load succeeds (audit M6).
@@ -1440,11 +1443,15 @@ impl HiJackApp {
                     };
                     // Flags given with the show on the command line win over
                     // what it holds, but not over the next show opened.
-                    if let Some((path, flags)) = self.setup.cli_overrides.take()
-                        && path == save_path
-                        && let Some(conn) = &mut conn
-                    {
-                        let names = flags.apply(conn);
+                    let flags = self.setup.cli_overrides.take();
+                    if let Some(conn) = &mut conn {
+                        let mut names = match flags {
+                            Some((path, flags)) if path == save_path => flags.apply(conn),
+                            _ => Vec::new(),
+                        };
+                        // The allowlists hold for every show; the show keeps
+                        // its own (see `CliAllowlists`).
+                        names.extend(self.setup.cli_allowlists.apply(&mut (**conn).clone()));
                         if !names.is_empty() {
                             status += &format!(". From the command line: {}", names.join(", "));
                         }
@@ -4684,6 +4691,7 @@ mod macro_step_tests {
             AppPreferences::default(),
             launch.handle().clone(),
             None,
+            Default::default(),
             Default::default(),
         );
         launch.shutdown_background();

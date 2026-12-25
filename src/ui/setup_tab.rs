@@ -137,7 +137,8 @@ pub struct SetupTabState {
     pub new_osc_target_port: String,
     /// Source-IP CIDR allowlist for the monitor server (audit C2). Round-trips
     /// through the show file. UI editor is a follow-up; for now operators
-    /// edit the JSON directly or use the `--monitor-allow-cidr` CLI flag.
+    /// edit the JSON directly or use the `--monitor-allow-cidr` CLI flag
+    /// (`cli_allowlists`, which wins over this).
     pub monitor_allow_cidrs: Vec<String>,
     /// Source-IP CIDR allowlist for the trigger listener (audit H5). Same
     /// semantics as `monitor_allow_cidrs`.
@@ -196,6 +197,8 @@ pub struct SetupTabState {
     /// The connection flags given with the show file on the command line, and
     /// that file: they win over what it holds, for that one load.
     pub cli_overrides: Option<(String, CliOverrides)>,
+    /// The allowlists given on the command line.
+    pub cli_allowlists: CliAllowlists,
     /// Latest result of the GitHub release check, shown in the Setup-tab
     /// version footer. Updated by `UiEvent::UpdateCheckResult`. Runtime-only;
     /// starts `Unknown`, flips to `Checking` while a lookup is in flight.
@@ -220,6 +223,47 @@ pub struct CliOverrides {
     pub ipad_send_port: Option<u16>,
     pub ipad_receive_port: Option<u16>,
     pub monitor_port: Option<u16>,
+    pub web_port: Option<u16>,
+    pub godot_ip: Option<String>,
+    pub godot_port: Option<u16>,
+}
+
+/// The source allowlists given on the command line; empty = not given. Unlike
+/// [`CliOverrides`] they hold for every show opened in this run, so that
+/// opening one without an allowlist doesn't let everyone in, and they aren't
+/// saved in the show, which may next be used on another network.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CliAllowlists {
+    pub monitor: Vec<String>,
+    pub trigger: Vec<String>,
+    pub web: Vec<String>,
+}
+
+impl CliAllowlists {
+    /// Put them over the lists in `conn`. Returns their names, for the status
+    /// line.
+    pub(crate) fn apply(&self, conn: &mut ConnectionSettings) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for (given, field, name) in [
+            (
+                &self.monitor,
+                &mut conn.monitor_allow_cidrs,
+                "monitor allowlist",
+            ),
+            (
+                &self.trigger,
+                &mut conn.trigger_allow_cidrs,
+                "trigger allowlist",
+            ),
+            (&self.web, &mut conn.web_allow_cidrs, "web allowlist"),
+        ] {
+            if !given.is_empty() {
+                field.clone_from(given);
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 impl CliOverrides {
@@ -263,6 +307,9 @@ impl CliOverrides {
             n,
         );
         set(self.monitor_port, &mut conn.monitor_port, "monitor port", n);
+        set(self.web_port, &mut conn.web_port, "web port", n);
+        set(self.godot_ip, &mut conn.godot_ip, "Go.dot IP", n);
+        set(self.godot_port, &mut conn.godot_port, "Go.dot port", n);
         names
     }
 }
@@ -365,6 +412,7 @@ impl SetupTabState {
             console_ip_warning_dismissed: false,
             pending_initial_load: None,
             cli_overrides: None,
+            cli_allowlists: Default::default(),
             update_status: crate::version::UpdateStatus::Unknown,
             pending_show_action: None,
             save_tasks: Vec::new(),
@@ -2645,9 +2693,10 @@ pub(crate) fn start_connection(
     let ctx = egui_ctx.clone();
     let send_pace_us = send_pace_us.clone();
     let progress = progress.clone();
-    let monitor_allow_cidrs = setup.monitor_allow_cidrs.clone();
-    let trigger_allow_cidrs = setup.trigger_allow_cidrs.clone();
-    let web_allow_cidrs = setup.web_allow_cidrs.clone();
+    let live = connection_in_effect(setup);
+    let monitor_allow_cidrs = live.monitor_allow_cidrs.clone();
+    let trigger_allow_cidrs = live.trigger_allow_cidrs.clone();
+    let web_allow_cidrs = live.web_allow_cidrs.clone();
     let log = osc_log.clone();
     // Separate clone for the iPad connection (the GP OSC `log` above is moved
     // into `into_parts_with_log`). Lets iPad traffic appear in the OSC Log.
@@ -2655,11 +2704,7 @@ pub(crate) fn start_connection(
     let pending = pending_engines.clone();
     let trigger_dispatcher = trigger_dispatcher.clone();
     let console_family = setup.console_family;
-    setup.live_connection = Some(connection_settings_from_setup(
-        setup,
-        false,
-        Default::default(),
-    ));
+    setup.live_connection = Some(live);
     runtime.spawn(async move {
         // Create OscClient manually so we can build GangEngine with the sender
         let client = match OscClient::new(local_addr, console_addr, iface_name.as_deref()).await {
@@ -3757,6 +3802,22 @@ pub(crate) fn connection_settings_from_setup(
     }
 }
 
+/// What a Connect would use now: the Setup fields, with the allowlists given
+/// on the command line.
+fn connection_in_effect(setup: &SetupTabState) -> ConnectionSettings {
+    let mut conn = connection_settings_from_setup(setup, false, Default::default());
+    setup.cli_allowlists.apply(&mut conn);
+    conn
+}
+
+/// Put the command line's flags in the Setup fields, for a start without a
+/// show or one whose show fails to load.
+pub(crate) fn apply_cli_overrides(setup: &mut SetupTabState, flags: CliOverrides) {
+    let mut conn = connection_settings_from_setup(setup, false, Default::default());
+    flags.apply(&mut conn);
+    apply_connection_settings(setup, &conn);
+}
+
 /// Put a loaded show's network settings in the Setup fields.
 ///
 /// Blank and 0 mean something in most of them: the monitor port off, QLab or
@@ -3822,7 +3883,7 @@ pub(crate) fn needs_reconnect(setup: &SetupTabState) -> bool {
     let Some(live) = &setup.live_connection else {
         return false;
     };
-    let now = connection_settings_from_setup(setup, false, Default::default());
+    let now = connection_in_effect(setup);
     let uses_gp =
         crate::model::family::ConnectionScheme::resolve(setup.console_family, setup.operating_mode)
             .uses_gp();
@@ -5454,6 +5515,42 @@ mod tests {
         cancel.unwrap().cancel();
         let engines = pending.lock().unwrap().take();
         (moved, engines)
+    }
+
+    /// Audit x-gaps-2: the GUI ignored the allowlist, web port and Go.dot
+    /// flags. An allowlist must restrict also once a show without one is open,
+    /// and isn't saved in that show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_flags_count_in_the_gui() {
+        let mut setup = deskless_setup(OperatingMode::Mode1).await;
+        let flags = CliOverrides {
+            web_port: Some(0),
+            godot_ip: Some("10.0.0.9".into()),
+            godot_port: Some(9011),
+            ..Default::default()
+        };
+        setup.web_port = "8080".into();
+        apply_cli_overrides(&mut setup, flags);
+        assert_eq!(setup.web_port, "");
+        assert_eq!((&*setup.godot_ip, &*setup.godot_port), ("10.0.0.9", "9011"));
+
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (allowed, moves) in [("127.0.0.0/8", true), ("10.255.0.0/16", false)] {
+            let mut setup = deskless_setup(OperatingMode::Mode1).await;
+            setup.cli_allowlists = CliAllowlists {
+                trigger: vec![allowed.into()],
+                ..Default::default()
+            };
+            let mut show = connection_settings_from_setup(&setup, false, Default::default());
+            show.trigger_allow_cidrs = vec!["192.0.2.0/24".into()];
+            apply_connection_settings(&mut setup, &show);
+            let saved = connection_settings_from_setup(&setup, false, Default::default());
+            assert_eq!(saved.trigger_allow_cidrs, show.trigger_allow_cidrs);
+            show.trigger_allow_cidrs.clear();
+            apply_connection_settings(&mut setup, &show);
+            let (moved, _) = connect_and_go(setup, Default::default(), local, false).await;
+            assert_eq!(moved, moves, "{allowed}");
+        }
     }
 
     /// Audit console-link-5: in Mode 2, GO and the trigger port waited ten

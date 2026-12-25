@@ -8,9 +8,10 @@
 // On Windows, a Rust binary defaults to the "console" subsystem, so launching
 // the GUI also pops a terminal window. Mark RELEASE builds as the "windows"
 // (GUI) subsystem so no console appears — logs already go to a rotating file
-// (see `logging`), not the console, so nothing is lost. Debug builds keep the
-// console so `cargo run` still shows stdout/tracing during development. No-op on
-// macOS / Linux, which have no such subsystem concept.
+// (see `logging`), not the console, so nothing is lost; the command-line modes
+// get one from `win_console`. Debug builds keep the console so `cargo run`
+// still shows stdout/tracing during development. No-op on macOS / Linux, which
+// have no such subsystem concept.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod console;
@@ -23,6 +24,8 @@ mod session;
 mod ui;
 mod version;
 mod web;
+#[cfg(windows)]
+mod win_console;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -119,13 +122,12 @@ struct Args {
     monitor_port: u16,
 
     /// Repeatable: source-IP CIDR allowed to talk to the monitor server
-    /// (e.g. `192.168.10.0/24`). Empty = accept all (current behavior).
-    /// See audit C2 for the closed-LAN deployment rationale.
+    /// (e.g. `192.168.10.0/24`). Empty = accept all.
     #[arg(long = "monitor-allow-cidr")]
     monitor_allow_cidrs: Vec<String>,
 
     /// Repeatable: source-IP CIDR allowed to talk to the trigger listener.
-    /// Empty = accept all. See audit H5.
+    /// Empty = accept all.
     #[arg(long = "trigger-allow-cidr")]
     trigger_allow_cidrs: Vec<String>,
 
@@ -140,12 +142,12 @@ struct Args {
     web_allow_cidrs: Vec<String>,
 
     /// Go.dot's IP, when the show's cueing system is Go.dot. Overrides the
-    /// one saved in the show (headless only).
+    /// one saved in the show.
     #[arg(long)]
     godot_ip: Option<String>,
 
     /// Go.dot's OSC port, when the show's cueing system is Go.dot.
-    /// Overrides the one saved in the show (headless only).
+    /// Overrides the one saved in the show.
     #[arg(long)]
     godot_port: Option<u16>,
 
@@ -172,11 +174,41 @@ impl Args {
     fn effective_ipad_receive_port(&self) -> u16 {
         self.ipad_receive_port.unwrap_or(self.ipad_port)
     }
+
+    /// Whether this run talks to the terminal rather than opening the window.
+    fn uses_console(&self) -> bool {
+        self.headless
+            || self.dump_help_template
+            || self.dump_session.is_some()
+            || self.session_report.is_some()
+    }
+
+    /// The source allowlists for the GUI. Headless reads the flags itself.
+    fn cli_allowlists(&self) -> ui::setup_tab::CliAllowlists {
+        ui::setup_tab::CliAllowlists {
+            monitor: self.monitor_allow_cidrs.clone(),
+            trigger: self.trigger_allow_cidrs.clone(),
+            web: self.web_allow_cidrs.clone(),
+        }
+    }
+}
+
+/// Print a command-line error, `--help` or `--version`, and exit.
+fn exit_with(e: clap::Error) -> ! {
+    #[cfg(windows)]
+    win_console::attach(false);
+    e.exit()
 }
 
 fn main() {
-    let matches = Args::command().get_matches();
-    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let matches = Args::command()
+        .try_get_matches()
+        .unwrap_or_else(|e| exit_with(e));
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| exit_with(e));
+    #[cfg(windows)]
+    if args.uses_console() {
+        win_console::attach(args.headless);
+    }
     let cli_overrides = cli_overrides(&args, &matches);
 
     // Translator helper: print the English help-bubble template as JSON and
@@ -280,6 +312,9 @@ fn cli_overrides(args: &Args, matches: &clap::ArgMatches) -> ui::setup_tab::CliO
         ipad_send_port: args.ipad_send_port.or(ipad_port),
         ipad_receive_port: args.ipad_receive_port.or(ipad_port),
         monitor_port: given("monitor_port").then_some(args.monitor_port),
+        web_port: given("web_port").then_some(args.web_port),
+        godot_ip: args.godot_ip.clone(),
+        godot_port: args.godot_port,
     }
 }
 
@@ -1053,6 +1088,7 @@ fn run_ui(args: Args, cli_overrides: ui::setup_tab::CliOverrides) {
         runtime.handle().clone(),
         args.show_file.clone(),
         cli_overrides,
+        args.cli_allowlists(),
     );
 
     // Load the app icon. Embedded at compile time so the binary is
@@ -1179,6 +1215,12 @@ mod tests {
             "0",
             "--ipad-port",
             "8030",
+            "--web-port",
+            "8090",
+            "--godot-ip",
+            "10.0.0.9",
+            "--godot-port",
+            "9011",
             // Typed, though it is the default.
             "--trigger-port",
             "53001",
@@ -1187,12 +1229,30 @@ mod tests {
         let mut conn = show();
         conn.trigger_port = 53005;
         let names = overrides(&argv).apply(&mut conn);
-        assert_eq!(names.len(), 6, "{names:?}");
+        assert_eq!(names.len(), 9, "{names:?}");
         assert_eq!(conn.console_ip, "192.168.1.10");
         assert_eq!(conn.operating_mode, OperatingMode::Mode2);
         assert_eq!((conn.monitor_port, conn.trigger_port), (0, 53001));
         assert_eq!((conn.ipad_send_port, conn.ipad_receive_port), (8030, 8030));
+        assert_eq!(conn.web_port, 8090);
+        assert_eq!(
+            (conn.godot_ip.as_str(), conn.godot_port),
+            ("10.0.0.9", 9011)
+        );
         assert_eq!(conn.console_gp_port, 8024, "not on the command line");
+    }
+
+    /// Audit x-gaps-8: on Windows only these get the terminal's console. The
+    /// GUI must not: a Ctrl+C typed there would end the show.
+    #[test]
+    fn only_the_command_line_modes_use_the_console() {
+        let uses = |argv: &[&str]| Args::parse_from(argv).uses_console();
+        assert!(!uses(&["s21_hijack"]));
+        assert!(!uses(&["s21_hijack", "--mode", "mode2", "gig.s21show"]));
+        assert!(uses(&["s21_hijack", "--headless"]));
+        assert!(uses(&["s21_hijack", "--dump-session", "a.session"]));
+        assert!(uses(&["s21_hijack", "--session-report", "a.session"]));
+        assert!(uses(&["s21_hijack", "--dump-help-template"]));
     }
 
     /// Headless declares only for a Go.dot show, with the show's address

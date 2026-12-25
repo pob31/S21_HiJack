@@ -6,6 +6,7 @@ set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local}"
 BIN_DIR="$PREFIX/bin"
+SHARE_DIR="$PREFIX/share/s21_hijack"
 ICON_DIR="/usr/share/icons/hicolor/256x256/apps"
 DESKTOP_DIR="/usr/share/applications"
 MIME_DIR="/usr/share/mime/packages"
@@ -14,6 +15,7 @@ UDEV_DIR="/etc/udev/rules.d"
 echo "Removing S21 HiJack..."
 
 rm -f "$BIN_DIR/s21_hijack"
+rm -rf "$SHARE_DIR"
 rm -f "$ICON_DIR/s21_hijack.png"
 rm -f "$DESKTOP_DIR/s21_hijack.desktop"
 rm -f "$MIME_DIR/s21_hijack.xml"

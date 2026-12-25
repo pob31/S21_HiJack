@@ -2609,8 +2609,9 @@ fn active_locale() -> Option<Arc<Locale>> {
 /// priority — a language present in a later directory overrides the same code
 /// from an earlier one:
 ///
-/// 1. `locales/` beside the executable — translations shipped with a build
-///    (the distribution location).
+/// 1. The translations shipped with a build: `../share/s21_hijack/locales/`
+///    from the executable, where `install-linux.sh` puts them, then `locales/`
+///    beside it (every other package).
 /// 2. `assets/locales/` under the working directory — the project tree when
 ///    running from source (`cargo run`).
 /// 3. `<config>/s21_hijack/locales/` beside `preferences.json` — per-machine
@@ -2619,13 +2620,23 @@ fn locale_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("locales"));
+            dirs.extend(shipped_locale_dirs(parent));
         }
     }
     dirs.push(PathBuf::from("assets").join("locales"));
     if let Some(cfg) = dirs::config_dir() {
         dirs.push(cfg.join("s21_hijack").join("locales"));
     }
+    dirs
+}
+
+/// Where a build's own translations are, for an executable in `bin_dir`.
+fn shipped_locale_dirs(bin_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = bin_dir.parent() {
+        dirs.push(prefix.join("share").join("s21_hijack").join("locales"));
+    }
+    dirs.push(bin_dir.join("locales"));
     dirs
 }
 
@@ -2895,6 +2906,20 @@ mod tests {
         assert_eq!(
             on_disk, generated,
             "template.json is stale — regenerate with `--dump-help-template`"
+        );
+    }
+
+    /// Audit surfaces-sessions-6: an installed Linux copy looked nowhere for
+    /// the translations. `install-linux.sh` puts the binary in `$PREFIX/bin`.
+    #[test]
+    fn an_installed_copy_finds_its_translations() {
+        let dirs = shipped_locale_dirs(Path::new("/usr/local/bin"));
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/usr/local/share/s21_hijack/locales"),
+                PathBuf::from("/usr/local/bin/locales"),
+            ]
         );
     }
 

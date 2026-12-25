@@ -3,6 +3,8 @@ set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local}"
 BIN_DIR="$PREFIX/bin"
+# The app looks here from its own path (../share/s21_hijack/locales).
+LOCALE_DIR="$PREFIX/share/s21_hijack/locales"
 ICON_DIR="/usr/share/icons/hicolor/256x256/apps"
 DESKTOP_DIR="/usr/share/applications"
 MIME_DIR="/usr/share/mime/packages"
@@ -30,6 +32,12 @@ echo "Installing S21 HiJack..."
 install -Dm755 "$BINARY"                    "$BIN_DIR/s21_hijack"
 install -Dm644 "$ASSETS/icon.png"           "$ICON_DIR/s21_hijack.png"
 install -Dm644 "$ASSETS/s21_hijack.desktop" "$DESKTOP_DIR/s21_hijack.desktop"
+
+# Help-bubble translations: beside the binary in the tarball, under assets/ in
+# the repo.
+LOCALES="$SCRIPT_DIR/locales"
+[ -d "$LOCALES" ] || LOCALES="$ASSETS/locales"
+install -Dm644 -t "$LOCALE_DIR" "$LOCALES"/*.json
 
 # MIME type for .s21show show files (enables double-click-to-open).
 if [ -f "$ASSETS/s21_hijack-mime.xml" ]; then
