@@ -69,7 +69,7 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - Permission validation — each client can only touch the auxes they're assigned to and the inputs the profile makes visible (re-checked server-side on every command)
 - FOH changes automatically echo to connected clients, **across transports** — a move on a phone shows up on the desk app and on other performers' devices, and vice-versa
 - **Two ways for performers to connect:**
-  - **Browser — no install:** open `http://<daemon-ip>:8080` on a phone or tablet, pick your profile (and PIN, if the operator set one), and get a touch fader surface for your permitted sends — wide relative faders, pan, on/off, and an aux-master strip. The desktop UI's Monitor tab shows the per-interface URLs and a **per-profile QR code** that deep-links the name (and PIN), so a musician just scans it to connect. Served over HTTP + WebSocket with the web UI embedded in the binary — nothing extra to deploy (no Node, no separate web server)
+  - **Browser — no install:** open `http://<daemon-ip>:8080` on a phone or tablet, pick your profile (and PIN, if the operator set one), and get a touch fader surface for your permitted sends — wide relative faders, pan, on/off, and an aux-master strip. The desktop UI's Monitor tab shows the per-interface URLs and a **per-profile QR code** that deep-links the name (and PIN), so a musician just scans it to connect. The faders lock, with a notice, while the daemon or the desk can't be reached (or the operator is in offline mode). Served over HTTP + WebSocket with the web UI embedded in the binary — nothing extra to deploy (no Node, no separate web server)
   - **Native app:** a companion **Flutter monitor app** (`monitor_app/`) for Android/iOS performers over OSC/UDP — see its own README for build instructions
 - **Optional per-profile PIN** hardens the browser login; the native UDP path stays name-only
 - **LAN use only** (plain HTTP). Optional source-IP CIDR allowlists gate both the UDP (`--monitor-allow-cidr`) and web (`--web-allow-cidr`) servers
@@ -221,7 +221,7 @@ The **native** app connects to the UDP monitor port (`--monitor-port`) with thes
 | `/monitor/{name}/send/{input}/{aux}/on` | bool / int (0/1) | Set send on/off |
 | `/monitor/{name}/aux/{n}/fader` | float | Set the aux master fader |
 | `/monitor/{name}/aux/{n}/mute` | bool / int (0/1) | Mute/unmute the aux master |
-| `/status/console` | — | Query console connection status (replies to sender) |
+| `/status/console` | — | Query console connection status (replies to sender: 1 when the desk is answering and the daemon is not in offline mode, else 0) |
 | `/status/clients` | — | Query connected client count (replies to sender) |
 
 A `connect` naming no monitor profile gets `/monitor/error` `["unknown_client", name]` back instead of state, so a client can report a mistyped name.

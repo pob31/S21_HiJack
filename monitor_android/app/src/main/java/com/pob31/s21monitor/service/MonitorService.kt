@@ -451,6 +451,7 @@ class MonitorService : Service() {
             },
             now,
         )
+        if (ev is Inbound.Pong) tracker.deskReported(ev.desk)
         refreshLink(now)
 
         // A control the musician is using keeps its own value (audit A5).
@@ -497,7 +498,7 @@ class MonitorService : Service() {
 
             is Inbound.Discovered -> _state.update { it.copy(console = ev.console) }
 
-            is Inbound.Error, Inbound.Pong, null -> {}
+            is Inbound.Error, is Inbound.Pong, null -> {}
         }
     }
 
@@ -640,6 +641,7 @@ class MonitorService : Service() {
             s.problem == LinkProblem.UNKNOWN_NAME -> "The daemon doesn't know the name \u201c$name\u201d"
             s.problem == LinkProblem.NO_REPLY -> "No reply from the daemon"
             s.problem == LinkProblem.LOST -> "Connection lost, retrying…"
+            s.problem == LinkProblem.NO_DESK -> "The daemon can't reach the desk"
             s.problem == LinkProblem.OTHER_ADDRESS -> "The daemon answers from ${s.replyFrom}"
             s.problem == LinkProblem.STOPPED -> "Android stopped the monitor link"
             else -> "Connecting to $label…"

@@ -24,6 +24,7 @@ use rosc::OscType;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, warn};
 
+use crate::model::channel::ChannelId;
 use crate::model::monitor::ClientEndpoint;
 use crate::model::parameter::ParameterValue;
 use crate::osc::monitor_server::MonitorSender;
@@ -92,6 +93,13 @@ pub enum MonitorStateEvent {
         endpoint: ClientEndpoint,
         connected: bool,
     },
+    /// The desk link came up or went down, or offline mode changed. For every
+    /// WebSocket; UDP clients poll `/status/console` instead.
+    ConsoleLink { connected: bool },
+    /// An input's or aux's name changed. Sent to every connected client that
+    /// can see the channel. UDP path: `/monitor/state/name/{input|aux}/{n}`
+    /// `[name]`, as in the snapshot.
+    NameState { channel: ChannelId, name: String },
     /// Client-count reply to a pull query. Path: `/status/clients` `[count]`.
     ClientCount {
         endpoint: ClientEndpoint,
@@ -302,6 +310,26 @@ async fn dispatch_udp(
                 )
                 .await;
         }
+        MonitorStateEvent::ConsoleLink { .. } => {}
+        MonitorStateEvent::NameState { channel, name } => {
+            let path = match channel {
+                ChannelId::Input(n) => format!("/monitor/state/name/input/{n}"),
+                ChannelId::Aux(n) => format!("/monitor/state/name/aux/{n}"),
+                _ => return,
+            };
+            let mgr = manager.read().await;
+            for client in mgr.clients.values() {
+                let Some(ClientEndpoint::Udp(addr)) = client.endpoint else {
+                    continue;
+                };
+                if !client.is_connected() || !client.sees_channel(&channel) {
+                    continue;
+                }
+                let _ = sender
+                    .send_to(addr, &path, vec![OscType::String(name.clone())])
+                    .await;
+            }
+        }
         MonitorStateEvent::ClientCount { endpoint, count } => {
             let ClientEndpoint::Udp(addr) = endpoint else {
                 return;
@@ -445,6 +473,47 @@ mod tests {
             msg(&recv_osc(&sock_b).await.unwrap()).0,
             "/monitor/state/send/7/1"
         );
+    }
+
+    /// A name change reaches the clients that see the channel, on the path the
+    /// snapshot uses.
+    #[tokio::test]
+    async fn udp_name_change_reaches_clients_that_see_the_channel() {
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut mgr = MonitorManager::new();
+        for (name, sock, auxes, inputs) in [
+            ("A", &sock_a, vec![1], vec![]),
+            ("B", &sock_b, vec![2], vec![1, 2]),
+        ] {
+            let mut c = MonitorClient::new(name.into(), auxes, inputs);
+            c.endpoint = Some(ClientEndpoint::Udp(sock.local_addr().unwrap()));
+            c.last_seen = Some(Instant::now());
+            mgr.add_client(c);
+        }
+        let (sender, _rx) = MonitorServer::start("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        tokio::spawn(run_udp_fanout(rx, sender, Arc::new(RwLock::new(mgr))));
+
+        for (channel, name) in [(ChannelId::Input(5), "Kick"), (ChannelId::Aux(1), "Drums")] {
+            tx.send(MonitorStateEvent::NameState {
+                channel,
+                name: name.into(),
+            })
+            .unwrap();
+        }
+        for (path, name) in [
+            ("/monitor/state/name/input/5", "Kick"),
+            ("/monitor/state/name/aux/1", "Drums"),
+        ] {
+            let got = recv_osc(&sock_a).await.expect("A sees both channels");
+            let (got_path, args) = msg(&got);
+            assert_eq!(got_path, path);
+            assert!(matches!(args, [OscType::String(s)] if s == name));
+        }
+        assert!(recv_osc(&sock_b).await.is_none(), "B sees neither");
     }
 
     /// Audit A7. The unknown-name reply reaches the client that asked.

@@ -229,7 +229,21 @@ impl ChannelPickerState {
     }
 
     fn save_enabled(&self) -> bool {
-        !self.name.trim().is_empty() && !self.selected_auxes.is_empty()
+        self.save_blocker().is_none()
+    }
+
+    /// What is still missing before the profile can be saved. No inputs is
+    /// refused: the profile stores an empty list as "all inputs".
+    fn save_blocker(&self) -> Option<&'static str> {
+        if self.name.trim().is_empty() {
+            Some("Enter a profile name.")
+        } else if self.selected_auxes.is_empty() {
+            Some("Select at least one aux.")
+        } else if self.selected_inputs.is_empty() {
+            Some("Select at least one input.")
+        } else {
+            None
+        }
     }
 }
 
@@ -468,7 +482,9 @@ pub fn draw_channel_picker(
                         ui.colored_label(theme::ACCENT_ORANGE, msg);
                     }
                     RippleState::Off => {
-                        if state.save_enabled() {
+                        if let Some(reason) = state.save_blocker() {
+                            ui.colored_label(theme::TEXT_WARNING, reason);
+                        } else {
                             ui.colored_label(
                                 theme::label_weak(),
                                 format!(
@@ -477,13 +493,6 @@ pub fn draw_channel_picker(
                                     state.selected_auxes.len(),
                                 ),
                             );
-                        } else {
-                            let reason = if state.name.trim().is_empty() {
-                                "Enter a profile name."
-                            } else {
-                                "Select at least one aux."
-                            };
-                            ui.colored_label(theme::TEXT_WARNING, reason);
                         }
                     }
                 },
@@ -1016,6 +1025,21 @@ mod tests {
 
         picker.name = "   ".into();
         assert!(!picker.save_enabled(), "whitespace-only name doesn't count");
+    }
+
+    /// With every input deselected, Save stored the empty list that means
+    /// "all inputs".
+    #[test]
+    fn save_disabled_with_no_inputs_selected() {
+        let state = ConsoleState::new(config_with_inputs_and_auxes(48, 8));
+        let mut picker = ChannelPickerState::for_new_client(&state);
+        picker.name = "Keys".into();
+        picker.toggle_aux(1);
+        picker.selected_inputs.clear();
+        assert_eq!(picker.save_blocker(), Some("Select at least one input."));
+
+        picker.toggle_input(3);
+        assert!(picker.save_enabled());
     }
 
     #[test]

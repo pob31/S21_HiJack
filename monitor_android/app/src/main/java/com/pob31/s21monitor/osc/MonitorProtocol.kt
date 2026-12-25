@@ -37,8 +37,9 @@ object MonitorProtocol {
         data class Discovered(val console: String, val port: Int) : Inbound
         /** `/monitor/error` `s s` — e.g. `unknown_client` + the name sent. */
         data class Error(val kind: String, val name: String) : Inbound
-        /** `/status/console` `i` — the reply to [PING]. */
-        data object Pong : Inbound
+        /** `/status/console` `i` — the reply to [PING]: whether the daemon
+         *  reaches the desk. */
+        data class Pong(val desk: Boolean) : Inbound
     }
 
     fun parse(msg: OscMessage): Inbound? {
@@ -54,7 +55,9 @@ object MonitorProtocol {
             val kind = (a.getOrNull(0) as? OscString)?.value ?: return null
             return Inbound.Error(kind, (a.getOrNull(1) as? OscString)?.value.orEmpty())
         }
-        if (msg.address == PING) return Inbound.Pong
+        if (msg.address == PING) {
+            return Inbound.Pong(desk = a.getOrNull(0)?.let { asBool(it) } ?: true)
+        }
         if (p.size < 4 || p[1] != "monitor" || p[2] != "state") return null
 
         return when (p[3]) {

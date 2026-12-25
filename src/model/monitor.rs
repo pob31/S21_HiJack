@@ -4,6 +4,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::channel::ChannelId;
+
 /// Connection timeout: a client is considered disconnected after this duration of silence.
 const CONNECTION_TIMEOUT_SECS: u64 = 30;
 
@@ -65,6 +67,17 @@ impl MonitorClient {
         let aux_ok = self.permitted_auxes.contains(&aux_ch);
         let input_ok = self.visible_inputs.is_empty() || self.visible_inputs.contains(&input_ch);
         aux_ok && input_ok
+    }
+
+    /// Whether this input or aux is part of the client's view.
+    pub fn sees_channel(&self, channel: &ChannelId) -> bool {
+        match channel {
+            ChannelId::Input(n) => {
+                self.visible_inputs.is_empty() || self.visible_inputs.contains(n)
+            }
+            ChannelId::Aux(n) => self.permitted_auxes.contains(n),
+            _ => false,
+        }
     }
 
     /// Whether the client is currently connected (has been seen within the timeout window).

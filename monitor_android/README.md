@@ -39,7 +39,7 @@ they contend on the Gradle lock.
   coroutine processing loop, one sender coroutine draining an `OutboundQueue`
   (in order, latest value per address, final value resent after 250 ms), a 10 s
   heartbeat, a 2 s ping (`/status/console`) feeding a `LinkTracker` that locks
-  the controls while the link is down, a partial wake lock + Wi-Fi lock, the
+  the controls while the link is down or the daemon can't reach the desk, a partial wake lock + Wi-Fi lock, the
   socket bound to the network that reaches the daemon, and state as a
   `StateFlow` the UI collects. Modeled on the WFS-DIY remote's `OscService`.
 - `discovery/Discovery` — broadcast `/monitor/discover`, collect
