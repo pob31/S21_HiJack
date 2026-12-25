@@ -266,7 +266,9 @@ async fn apply_parameter_change(
     // copy of the relevant gangs, with the manager's lock already released:
     // holding it across the propagation's state locks and sends deadlocked
     // against autosave plus a queued gang edit (audit H4).
+    let changed = std::sync::Mutex::new(Vec::new());
     let held = Held {
+        changed: Some(&changed),
         sync: daemon.mirror_sync(),
         automation: daemon.automation_override.as_deref(),
     };
@@ -292,6 +294,14 @@ async fn apply_parameter_change(
     if moved && !in_console_load && !is_own_echo {
         let engine = daemon.pan_link_engine.read().await;
         engine.process_pan_update(addr, value, held).await;
+    }
+
+    let changed = std::mem::take(&mut *changed.lock().unwrap());
+    if !changed.is_empty() {
+        let mut dirty = daemon.dirty_tracker.write().await;
+        for followed in &changed {
+            dirty.mark(followed);
+        }
     }
 
     // Feed into macro learn mode if recording. Checked under a read lock so

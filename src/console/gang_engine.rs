@@ -252,6 +252,7 @@ impl GangEngine {
         let held = Held {
             sync: &sync,
             automation: None,
+            changed: None,
         };
         self.process_gang_update_with(addr, new_value, old_value, manager, held)
             .await;
@@ -394,7 +395,12 @@ impl GangEngine {
         if self.send_to_console(&target_addr, &target_value).await {
             self.suppression_set
                 .insert(target_addr.clone(), (target_value.clone(), Instant::now()));
-            self.state.write().await.update(target_addr, target_value);
+            let old = self
+                .state
+                .write()
+                .await
+                .update(target_addr.clone(), target_value.clone());
+            held.note_set(&target_addr, old.as_ref(), &target_value);
         }
     }
 

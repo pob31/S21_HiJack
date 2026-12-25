@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::console::automation_registry::AutomationRegistry;
-use crate::model::parameter::ParameterAddress;
+use crate::model::parameter::{ParameterAddress, ParameterValue};
 
 /// Shared by the links and the inbound chain of one connection.
 #[derive(Clone, Default)]
@@ -31,6 +31,8 @@ struct Inner {
     /// No mirrored value counts: a full dump is on its way, or the desk could
     /// not be heard (Offline mode, no answer) and one has to follow.
     unsettled: AtomicBool,
+    /// The desk went silent and has not been read since.
+    out_of_touch: AtomicBool,
     values: Mutex<Values>,
 }
 
@@ -73,6 +75,16 @@ impl MirrorSync {
     pub fn set_unsettled(&self, unsettled: bool) {
         self.values().arrived.clear();
         self.0.unsettled.store(unsettled, Ordering::Release);
+    }
+
+    /// The desk has gone silent, or is being read again. Not for one that is
+    /// known to leave queries unanswered: its silence says nothing.
+    pub fn set_out_of_touch(&self, out_of_touch: bool) {
+        self.0.out_of_touch.store(out_of_touch, Ordering::Release);
+    }
+
+    pub fn is_out_of_touch(&self) -> bool {
+        self.0.out_of_touch.load(Ordering::Acquire)
     }
 
     pub fn is_unsettled(&self) -> bool {
@@ -177,6 +189,8 @@ pub struct Held<'a> {
     /// over from its fade, and the controls that follow it with it: a fade
     /// left running put them back within 50 ms.
     pub automation: Option<&'a AutomationRegistry>,
+    /// Collects the controls that were changed, for the dirty tracker.
+    pub changed: Option<&'a Mutex<Vec<ParameterAddress>>>,
 }
 
 impl Held<'_> {
@@ -184,6 +198,26 @@ impl Held<'_> {
     pub fn release(&self, address: &ParameterAddress) {
         if let Some(automation) = self.automation {
             automation.release(address);
+        }
+    }
+
+    /// `address` was set to `new`. The change is the operator's as much as the
+    /// move it follows, and has to be saved with it.
+    pub fn note_set(
+        &self,
+        address: &ParameterAddress,
+        old: Option<&ParameterValue>,
+        new: &ParameterValue,
+    ) {
+        if let Some(changed) = self.changed
+            && old.is_some_and(|old| {
+                crate::console::inbound::is_meaningful_change(&address.parameter, old, new)
+            })
+        {
+            changed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(address.clone());
         }
     }
 }

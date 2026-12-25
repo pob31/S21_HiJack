@@ -254,6 +254,44 @@ fn chosen_scope_override(
         .ok_or_else(|| "Cue not saved: pick a scope template, or untick Scope Override".into())
 }
 
+/// Another show has been opened or created: nothing picked or typed in this
+/// tab belongs to it. With a version of the same show, whose cues have the
+/// same ids, the form would pass off the old values as edits.
+pub fn forget_show(snap_state: &mut SnapshotsTabState) {
+    snap_state.selected_cue_id = None;
+    snap_state.last_edited_cue_id = None;
+    snap_state.pending_cue_selection = None;
+    snap_state.cue_edit_dirty = false;
+    clear_cue_editor(snap_state);
+    snap_state.selected_snapshot_id = None;
+    if snap_state.scope_editor.window_open {
+        // Its Cancel would bring the old show's fades back.
+        snap_state.scope_editor.cancel();
+    }
+    snap_state.scope_editor.reset_timings();
+}
+
+/// Why the desk's state can't be captured at the moment, if it can't: a
+/// snapshot would be empty, have gaps, or hold values from before a break.
+fn capture_blocked(
+    console_state: &Arc<RwLock<ConsoleState>>,
+    engine: &Option<Arc<SnapshotEngine>>,
+) -> Option<&'static str> {
+    use crate::model::state::ConnectionHealth;
+    let engine = engine.as_ref()?;
+    if engine.is_offline() {
+        return Some("Offline mode: the app doesn't know where the desk is now");
+    }
+    // Busy for a frame: go by the rest.
+    let health = console_state.try_read().ok().map(|s| s.health);
+    if health == Some(ConnectionHealth::Connecting) || engine.has_lost_desk() {
+        return Some("The desk isn't answering");
+    }
+    engine
+        .is_reading_desk()
+        .then_some("Still reading the desk's values: a few seconds more")
+}
+
 /// Blank the cue-editor form buffers so the form is ready to compose a new cue.
 /// Called when the cue selection clears and after a cue is added.
 fn clear_cue_editor(snap_state: &mut SnapshotsTabState) {
@@ -308,6 +346,7 @@ fn follow_recalled_snapshot(
     let editor = &mut snap_state.scope_editor;
     if !editor.window_open && !editor.auto_preselect_modified {
         editor.load_template(&snap.scope, aux_count, group_count, matrix_count);
+        editor.set_timings_of(snap.id, false);
     }
 }
 
@@ -326,13 +365,17 @@ fn try_open_scope_editor(
     group_count: u16,
     matrix_count: u16,
 ) -> bool {
+    let mut seeded_from = None;
     let seed = match snap_state.selected_snapshot_id {
         Some(id) => {
             let Ok(mgr) = cue_manager.try_read() else {
                 return false; // contended — caller retries next frame
             };
             match mgr.get_snapshot(&id) {
-                Some(s) => s.scope.clone(),
+                Some(s) => {
+                    seeded_from = Some(id);
+                    s.scope.clone()
+                }
                 None => {
                     // Selected snapshot vanished — seed from the working scope.
                     drop(mgr);
@@ -345,6 +388,10 @@ fn try_open_scope_editor(
     snap_state
         .scope_editor
         .open(&seed, aux_count, group_count, matrix_count);
+    match seeded_from {
+        Some(id) => snap_state.scope_editor.set_timings_of(id, false),
+        None => snap_state.scope_editor.set_timings_own(),
+    }
     true
 }
 
@@ -504,6 +551,13 @@ fn draw_cue_discard_prompt(
             snap_state.cue_edit_dirty = false;
             snap_state.selected_cue_id = target;
         }
+    }
+}
+
+impl SnapshotsTabState {
+    /// Whether the Cue Editor holds edits that aren't in the cue yet.
+    pub fn has_cue_edits(&self) -> bool {
+        self.cue_edit_dirty
     }
 }
 
@@ -806,7 +860,9 @@ pub fn draw_snapshots_tab(
                             );
                             let scope_ok = !scope_required
                                 || snap_state.scope_editor.selection_count() > 0;
+                            let blocked = capture_blocked(console_state, snapshot_engine);
                             let can_capture = is_connected
+                                && blocked.is_none()
                                 && !snap_state.new_snapshot_name.is_empty()
                                 && scope_ok;
 
@@ -816,7 +872,7 @@ pub fn draw_snapshots_tab(
                                 theme::ACCENT_GREEN,
                                 110.0,
                                 can_capture,
-                                help(HelpKey::SnapshotCaptureNow),
+                                blocked.map_or_else(|| help(HelpKey::SnapshotCaptureNow), Into::into),
                             ) {
                                 capture_snapshot(
                                     snap_state,
@@ -834,8 +890,14 @@ pub fn draw_snapshots_tab(
                                 "Re-capture",
                                 theme::ACCENT_BLUE,
                                 85.0,
-                                has_selection && is_connected && !recapture_blocked,
-                                theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
+                                has_selection
+                                    && is_connected
+                                    && blocked.is_none()
+                                    && !recapture_blocked,
+                                match blocked {
+                                    Some(reason) => reason.to_string(),
+                                    None => theme::long_press_hover(help(HelpKey::SnapshotRecapture)),
+                                },
                             ) {
                                 recapture_snapshot(snap_state, console_state, cue_manager, dirty_tracker, runtime, ui_tx);
                             }
@@ -3065,6 +3127,9 @@ fn capture_snapshot(
     runtime: &tokio::runtime::Handle,
     ui_tx: &std::sync::mpsc::Sender<UiEvent>,
 ) {
+    if snap_state.scope_editor.timings_are_stored() {
+        snap_state.scope_editor.reset_timings();
+    }
     let scope = snap_state
         .scope_editor
         .to_scope_template(snap_state.new_snapshot_name.clone());
@@ -3129,13 +3194,17 @@ fn recapture_snapshot(
     // between On save and On recall (the radio is seeded from the snapshot's
     // own kind on selection, so an untouched radio keeps the kind as is).
     let kind = snap_state.pending_kind;
-    let working_scope = snap_state.scope_editor.to_scope_template(
+    let mut working_scope = snap_state.scope_editor.to_scope_template(
         cue_manager
             .try_read()
             .ok()
             .and_then(|m| m.get_snapshot(&snap_id).map(|s| s.name.clone()))
             .unwrap_or_default(),
     );
+
+    // Pre-waits and fades that are another snapshot's, or none at all, say
+    // nothing about this one: it keeps its own.
+    let keep_timings = snap_state.scope_editor.timings_are_not_for(snap_id);
 
     let st = console_state.clone();
     let cue_mgr = cue_manager.clone();
@@ -3148,15 +3217,29 @@ fn recapture_snapshot(
             let Some(existing) = mgr.snapshots.get(&snap_id) else {
                 return;
             };
+            if keep_timings {
+                working_scope.take_timings_from(&existing.scope);
+            }
             (existing.name.clone(), existing.kind)
         };
 
         // Capture the live mirror directly with the working scope (no
         // /console/resend — see `capture_snapshot`).
-        let data = {
+        let mut data = {
             let state_guard = st.read().await;
             state_guard.capture(&working_scope, kind)
         };
+        // What the app hasn't read from the desk yet keeps its stored value: a
+        // Re-capture updates a snapshot, it doesn't punch holes in it.
+        if let Some(existing) = cue_mgr.read().await.snapshots.get(&snap_id) {
+            for (addr, value) in &existing.data.values {
+                if (kind == SnapshotKind::ApplyOnRecall || working_scope.contains(addr))
+                    && !data.values.contains_key(addr)
+                {
+                    data.values.insert(addr.clone(), value.clone());
+                }
+            }
+        }
 
         // Format for the confirmation popup before `data` moves into the store.
         let params = format_captured_params(&data.values);
@@ -3180,8 +3263,14 @@ fn recapture_snapshot(
     });
 
     snap_state.status_message = Some("Re-capturing (scope + data)...".into());
-    // Timings are stored on the snapshot now — see `capture_snapshot`.
-    snap_state.scope_editor.reset_timings();
+    // The editor goes on holding this snapshot's timings, or a second
+    // Re-capture would store a scope without any. Those of another snapshot
+    // must go: they are not what was stored here.
+    if keep_timings {
+        snap_state.scope_editor.reset_timings();
+    } else {
+        snap_state.scope_editor.set_timings_of(snap_id, true);
+    }
 }
 
 /// Recall the currently-selected snapshot, optionally bypassing the scope.
@@ -4151,5 +4240,141 @@ mod tests {
         assert_eq!(out[0].1, "0.0");
         assert_eq!(out[1].1, "false");
         assert_eq!(out[2].1, "-10.0");
+    }
+
+    /// Audit ui-main-5: Re-capturing the recalled snapshot twice keeps its fade.
+    #[test]
+    fn a_second_recapture_keeps_the_fades() {
+        use crate::model::parameter::{ParameterAddress, ParameterValue, TimingCategory};
+        use crate::model::snapshot::CategoryTiming;
+
+        let mut rig = CueRig::new();
+        rig.state.select_recalled = true;
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::Fader,
+        };
+        let id = {
+            let mut mgr = rig.cue_manager.blocking_write();
+            let id = snapshot(&mut mgr, "Verse", 1);
+            let mut scope = mgr.get_snapshot(&id).unwrap().scope.clone();
+            scope.channel_scopes[0].category_timings.insert(
+                TimingCategory::all_variants()[0],
+                CategoryTiming {
+                    fade_time_secs: 5.0,
+                    ..Default::default()
+                },
+            );
+            assert!(mgr.update_snapshot_scope(id, scope));
+            mgr.set_last_recalled(id);
+            id
+        };
+        // The tab follows the recall: selection, scope and timings.
+        rig.frame(vec![]);
+        assert_eq!(rig.state.selected_snapshot_id, Some(id));
+
+        // What the desk holds, one Re-capture, and what is stored after it.
+        let mut recapture = |db: f32| {
+            rig.console
+                .blocking_write()
+                .update(addr.clone(), ParameterValue::Float(db));
+            recapture_snapshot(
+                &mut rig.state,
+                &rig.console,
+                &rig.cue_manager,
+                &rig.dirty_tracker,
+                rig.runtime.handle(),
+                &rig.ui_tx,
+            );
+            rig._ui_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the capture confirmation");
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+            assert_eq!(rig.state.selected_snapshot_id, Some(id), "still selected");
+            let mgr = rig.cue_manager.blocking_read();
+            let snap = mgr.get_snapshot(&id).unwrap();
+            let ch = &snap.scope.channel_scopes[0];
+            assert!(ch.paths.contains(&ParameterPath::Fader), "scope kept");
+            assert_eq!(
+                snap.data.values.get(&addr),
+                Some(&ParameterValue::Float(db)),
+                "re-captured"
+            );
+            ch.category_timings
+                .values()
+                .map(|t| t.fade_time_secs)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recapture(-3.0), [5.0], "control: the first keeps the fade");
+        assert_eq!(recapture(-4.0), [5.0], "fades after the second Re-capture");
+    }
+
+    /// Pre-waits and fades stay with their snapshot: a Re-capture of another
+    /// one keeps its own, and the next new one doesn't take them along.
+    #[test]
+    fn timings_do_not_move_to_another_snapshot() {
+        use crate::model::parameter::TimingCategory;
+        use crate::model::snapshot::CategoryTiming;
+        let mut rig = CueRig::new();
+        rig.state.select_recalled = true;
+        let (a, b) = {
+            let mut mgr = rig.cue_manager.blocking_write();
+            let ids = [("A", 5.0), ("B", 7.0)].map(|(name, fade)| {
+                let id = snapshot(&mut mgr, name, 1);
+                let mut scope = mgr.get_snapshot(&id).unwrap().scope.clone();
+                scope.channel_scopes[0].category_timings.insert(
+                    TimingCategory::all_variants()[0],
+                    CategoryTiming {
+                        fade_time_secs: fade,
+                        ..Default::default()
+                    },
+                );
+                assert!(mgr.update_snapshot_scope(id, scope));
+                id
+            });
+            mgr.set_last_recalled(ids[0]);
+            (ids[0], ids[1])
+        };
+        rig.frame(vec![]);
+        let fades = |rig: &CueRig, id: &Uuid| -> Vec<f32> {
+            let mgr = rig.cue_manager.blocking_read();
+            mgr.get_snapshot(id).unwrap().scope.channel_scopes[0]
+                .category_timings
+                .values()
+                .map(|t| t.fade_time_secs)
+                .collect()
+        };
+        let store = |rig: &mut CueRig, new: Option<&str>| {
+            let act = match new {
+                Some(name) => {
+                    rig.state.new_snapshot_name = name.into();
+                    capture_snapshot
+                }
+                None => recapture_snapshot,
+            };
+            act(
+                &mut rig.state,
+                &rig.console,
+                &rig.cue_manager,
+                &rig.dirty_tracker,
+                rig.runtime.handle(),
+                &rig.ui_tx,
+            );
+            match rig._ui_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(UiEvent::SnapshotCaptureConfirm { snapshot_id, .. }) => snapshot_id,
+                other => panic!("{other:?}"),
+            }
+        };
+        store(&mut rig, None);
+        assert_eq!(fades(&rig, &a), [5.0]);
+        let new = store(&mut rig, Some("New"));
+        assert!(fades(&rig, &new).is_empty());
+
+        rig.state.selected_snapshot_id = Some(b);
+        store(&mut rig, None);
+        assert_eq!(fades(&rig, &b), [7.0]);
+        assert_eq!(fades(&rig, &a), [5.0]);
     }
 }

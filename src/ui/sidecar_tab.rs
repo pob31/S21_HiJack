@@ -23,8 +23,8 @@ use crate::console::sidecar_service::SvcCmd;
 use crate::model::parameter::{ParameterAddress, ParameterValue};
 use crate::model::sidecar::{
     BindingTarget, ControlMode, ControlSelector, RelativeMode, SIDECAR_PORTS, SidecarBinding,
-    SidecarConfig, SurfaceDisplay, TAPER_LIMIT, Taper, default_taper_for, is_valid_console_target,
-    mcu_default_touch_note,
+    SidecarConfig, SurfaceDisplay, TAPER_LIMIT, Taper, default_taper_for, has_default_taper,
+    is_valid_console_target, mcu_default_touch_note,
 };
 use crate::model::state::ConsoleState;
 use crate::ui::help::{HelpKey, help};
@@ -519,8 +519,16 @@ fn draw_learn_card(
                 {
                     let replace = tab.relearn_id.or(duplicate.map(|(id, _)| id));
                     let binding = build_binding(&target, port, control, mode, tab.relearn_id, cfg);
+                    tab.status_message = Some(
+                        if binding.enabled {
+                            "Binding saved"
+                        } else {
+                            "Binding saved, switched off: set its Min and Max below, then \
+                             switch it on"
+                        }
+                        .into(),
+                    );
                     actions.push(Action::AddBinding { binding, replace });
-                    tab.status_message = Some("Binding saved".into());
                     cancel_learn(tab, learn_shared);
                 }
             }
@@ -663,7 +671,7 @@ fn describe_target(target: &BindingTarget, state: &Arc<RwLock<ConsoleState>>) ->
 /// Assemble a binding with sensible defaults from the learned halves.
 /// For a re-learn (`relearn_id`), settings from the existing binding
 /// carry over; only the control/mode (and derived touch) change.
-fn build_binding(
+pub(crate) fn build_binding(
     target: &BindingTarget,
     port: u8,
     control: ControlSelector,
@@ -698,7 +706,10 @@ fn build_binding(
         motor_feedback: existing.map(|b| b.motor_feedback).unwrap_or(true),
         touch,
         relative_step: existing.map(|b| b.relative_step).unwrap_or(1.0 / 300.0),
-        enabled: existing.map(|b| b.enabled).unwrap_or(true),
+        // Off until the operator has set a range, if none is known.
+        enabled: existing
+            .map(|b| b.enabled)
+            .unwrap_or_else(|| target.console_address().is_none_or(has_default_taper)),
         port,
         color: existing.and_then(|b| b.color),
     }

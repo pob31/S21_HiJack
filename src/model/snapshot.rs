@@ -20,6 +20,19 @@ pub struct ScopeTemplate {
 }
 
 impl ScopeTemplate {
+    /// Take over the pre-waits and fades of `other` for the channels both
+    /// have, in place of the ones here.
+    pub fn take_timings_from(&mut self, other: &ScopeTemplate) {
+        for scope in &mut self.channel_scopes {
+            scope.category_timings = other
+                .channel_scopes
+                .iter()
+                .find(|o| o.channel == scope.channel)
+                .map(|o| o.category_timings.clone())
+                .unwrap_or_default();
+        }
+    }
+
     /// Create a new scope template with a generated ID.
     pub fn new(name: String, channel_scopes: Vec<ChannelScope>) -> Self {
         Self {

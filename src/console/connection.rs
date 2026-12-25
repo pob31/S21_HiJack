@@ -205,6 +205,7 @@ impl Resync {
         self.counts_known = false;
         self.drop_gap_check(daemon);
         self.phase = SyncPhase::Counts;
+        daemon.mirror_sync().set_out_of_touch(false);
         daemon.mirror_sync().set_unsettled(true);
         // What only the iPad link carries is not in the dump and can't be read
         // again.
@@ -285,6 +286,7 @@ impl Resync {
     /// the values are in doubt one by one, not the mirror as a whole.
     async fn desk_lost(&mut self, daemon: &DaemonState) {
         self.stop(daemon);
+        daemon.mirror_sync().set_out_of_touch(true);
         if !std::mem::replace(&mut self.behind, true) {
             doubt_mirrored(daemon, |_| true).await;
         }

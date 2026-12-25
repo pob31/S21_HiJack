@@ -1954,4 +1954,93 @@ mod tests {
         let blank = text(0, 0, 0, "");
         await_surface(&h, "the blanked strip", |log| has(log, 0, &blank)).await;
     }
+
+    /// Audit ui-editors-3: the first encoder click on a freshly learned
+    /// binding nudges the value; it doesn't throw it across its range.
+    #[tokio::test]
+    async fn first_click_after_learn_is_a_nudge() {
+        use crate::model::sidecar::{RelativeMode, is_valid_console_target};
+        use ParameterPath as P;
+        // Parameter, desk value, and how far one click may move it.
+        let cases = [
+            (P::EqBandGain(1), -5.0_f32, 1.0_f32), // control
+            (P::AnalogGain, 45.0, 3.0),
+            (P::Trim, -10.0, 3.0),
+            (P::HighpassFrequency, 200.0, 150.0),
+            (P::Dyn1Threshold(1), -30.0, 3.0),
+        ];
+        let mut out = Vec::new();
+        for (parameter, before, tolerance) in cases {
+            let address = ParameterAddress {
+                channel: ChannelId::Input(1),
+                parameter,
+            };
+            assert!(is_valid_console_target(&address), "Learn accepts it");
+            // What the Learn card's Confirm adds.
+            let binding = crate::ui::sidecar_tab::build_binding(
+                &BindingTarget::ConsoleParameter {
+                    address: address.clone(),
+                },
+                0,
+                ControlSelector::Cc { channel: 1, cc: 16 },
+                ControlMode::Relative(RelativeMode::TwosComplement),
+                None,
+                &SidecarConfig::default(),
+            );
+            let taper = binding.taper;
+            let h = harness(SidecarConfig {
+                enabled: true,
+                bindings: vec![binding],
+                ..Default::default()
+            })
+            .await;
+            // Analog gain only exists on the Pad link: add one, same desk.
+            {
+                let mut link = h.senders_tx.borrow().clone().unwrap();
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                link.tx
+                    .set_pad_sender(Some(crate::osc::ipad_client::IpadSender::from_socket(
+                        sock,
+                        h.console_sock.local_addr().unwrap(),
+                    )));
+                h.senders_tx.send(Some(link)).unwrap();
+            }
+            h.state
+                .write()
+                .await
+                .update(address.clone(), ParameterValue::Float(before));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // One click up.
+            h.hw_tx
+                .send(HwEvent::Cc {
+                    channel: 1,
+                    cc: 16,
+                    value: 1,
+                })
+                .unwrap();
+            // Nothing sent (a parked binding) would be fine too.
+            let sent = recv_osc(&h.console_sock).await;
+            let after = match &sent {
+                Some((_, args)) => match args.last() {
+                    Some(rosc::OscType::Float(v)) => *v,
+                    other => panic!("{other:?}"),
+                },
+                None => before,
+            };
+            out.push((
+                (after - before).abs() <= tolerance,
+                format!(
+                    "{:?} {before} -> {sent:?} with {taper:?}",
+                    address.parameter
+                ),
+            ));
+        }
+        assert!(
+            out[0].0 && !out[0].1.contains("None"),
+            "control: {}",
+            out[0].1
+        );
+        let jumps: Vec<_> = out.iter().filter(|o| !o.0).map(|o| &o.1).collect();
+        assert!(jumps.is_empty(), "one click up jumped: {jumps:#?}");
+    }
 }

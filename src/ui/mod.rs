@@ -76,33 +76,70 @@ pub struct PendingEngines {
 /// whichever path the Setup tab had at the time. There is one show per
 /// process, so this is process-wide.
 pub mod show_switch {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     static PENDING: AtomicUsize = AtomicUsize::new(0);
     static EPOCH: AtomicU64 = AtomicU64::new(0);
+    static REPLACING: AtomicUsize = AtomicUsize::new(0);
+    static APPLIED: AtomicU64 = AtomicU64::new(0);
 
     /// One Open or New, pending until this is dropped. The task hands it
     /// back to the UI in [`UiEvent::ShowSwitchDone`](super::UiEvent), after
     /// its result, so it lasts until the UI has applied that result too.
     #[derive(Debug)]
-    pub struct ShowSwitch(());
+    pub struct ShowSwitch {
+        replacing: AtomicBool,
+    }
 
     /// Start a switch. Call on the UI thread, before spawning its task.
     pub fn begin() -> ShowSwitch {
         EPOCH.fetch_add(1, Ordering::SeqCst);
         PENDING.fetch_add(1, Ordering::SeqCst);
-        ShowSwitch(())
+        ShowSwitch {
+            replacing: AtomicBool::new(false),
+        }
+    }
+
+    impl ShowSwitch {
+        /// The file has been read, and the show in memory is about to be
+        /// replaced. Until here it can still be saved, which matters when an
+        /// Open hangs on a dead network share.
+        pub fn replacing_show(&self) {
+            if !self.replacing.swap(true, Ordering::SeqCst) {
+                REPLACING.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     impl Drop for ShowSwitch {
         fn drop(&mut self) {
             PENDING.fetch_sub(1, Ordering::SeqCst);
+            if self.replacing.load(Ordering::SeqCst) {
+                REPLACING.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 
     /// True while any Open or New is under way.
     pub fn in_progress() -> bool {
         PENDING.load(Ordering::SeqCst) > 0
+    }
+
+    /// True while the show in memory may be part one show, part another, or not
+    /// belong to the path the UI has for it.
+    pub fn replacing() -> bool {
+        REPLACING.load(Ordering::SeqCst) > 0
+    }
+
+    /// The UI has gone over to another show. An Open that fails never gets here.
+    pub fn applied() {
+        APPLIED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Changes each time the UI goes over to another show: a save that sees it
+    /// change was of the show before.
+    pub fn current_show() -> u64 {
+        APPLIED.load(Ordering::SeqCst)
     }
 
     /// Changes each time a switch starts: an autosave that sees it change
@@ -239,9 +276,11 @@ pub enum UiEvent {
     },
     /// A save finished. `fingerprint` is the edit fingerprint of what was
     /// written, which becomes the "no unsaved changes" baseline.
+    /// `show` is [`show_switch::current_show`] as it was when the save started.
     ShowFileSaved {
         path: String,
         fingerprint: u64,
+        show: u64,
     },
     ShowFileError(String),
     /// Setup → Session report… finished: the written path, or the error.

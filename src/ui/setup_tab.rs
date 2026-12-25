@@ -204,6 +204,11 @@ pub struct SetupTabState {
 pub enum ShowAction {
     /// Load this file.
     Open(std::path::PathBuf),
+    /// Load a backup of a damaged show; saves then go to `save_path`.
+    Recover {
+        path: std::path::PathBuf,
+        save_path: String,
+    },
     /// Start an empty show.
     New,
 }
@@ -3855,7 +3860,10 @@ pub(crate) fn load_show_file(
     let switch = crate::ui::show_switch::begin();
 
     runtime.spawn(async move {
-        load_and_apply(&path, path_str, save_path, &targets, &conn_flag, &tx).await;
+        load_and_apply(
+            &path, path_str, save_path, &targets, &conn_flag, &tx, &switch,
+        )
+        .await;
         let _ = tx.send(UiEvent::ShowSwitchDone(switch));
     });
 }
@@ -3868,9 +3876,11 @@ async fn load_and_apply(
     targets: &ShowTargets,
     conn_flag: &AtomicBool,
     tx: &std::sync::mpsc::Sender<UiEvent>,
+    switch: &crate::ui::show_switch::ShowSwitch,
 ) {
     match ShowFile::load(path).await {
         Ok(show) => {
+            switch.replacing_show();
             let (conn, recall, parameter_safe, cue_list_window) =
                 apply_show(show, targets, !conn_flag.load(Ordering::Relaxed)).await;
 
@@ -3957,6 +3967,7 @@ pub(crate) fn new_show(
     let switch = crate::ui::show_switch::begin();
     runtime.spawn(async move {
         let empty = ShowFile::new(crate::model::config::ConsoleConfig::default());
+        switch.replacing_show();
         apply_show(empty, &targets, false).await;
         let _ = tx.send(UiEvent::NewShowCreated);
         let _ = tx.send(UiEvent::ShowSwitchDone(switch));
@@ -3996,6 +4007,12 @@ pub(crate) fn save_show_file(
         return;
     }
 
+    // The show's content may be the new one's already, and the path not yet.
+    if super::show_switch::replacing() {
+        setup.status_message = Some("Not saved: another show is being opened. Try again".into());
+        return;
+    }
+
     let path = std::path::PathBuf::from(&target);
     let st = state.clone();
     let cue_mgr = cue_manager.clone();
@@ -4014,6 +4031,7 @@ pub(crate) fn save_show_file(
         connection_settings_from_setup(setup, auto_update_on_recall, sync_direction);
     let cue_list_window = setup.cue_list_window.placement();
     setup.show_file_toast = Some(ShowFileToast::busy(format!("Saving {path_str}…")));
+    let show_id = super::show_switch::current_show();
 
     let task = runtime.spawn(async move {
         let show = build_show_file(
@@ -4040,6 +4058,7 @@ pub(crate) fn save_show_file(
                 let _ = tx.send(UiEvent::ShowFileSaved {
                     path: path_str,
                     fingerprint,
+                    show: show_id,
                 });
             }
             Err(e) => {

@@ -228,6 +228,12 @@ impl ConsoleTx {
         self.sent_log = Some(log);
     }
 
+    /// The connection's record of which mirrored values can be trusted, once
+    /// the sent-value log is attached.
+    pub fn mirror_sync(&self) -> Option<&MirrorSync> {
+        self.sent_log.as_ref().map(SentLog::mirror_sync)
+    }
+
     /// Point this handle at the connected console's profile, so writes use
     /// that family's Pad wire quirks.
     pub fn set_profile(&mut self, profile: Arc<ConsoleProfile>) {

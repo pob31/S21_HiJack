@@ -401,7 +401,9 @@ impl MacroEngine {
         mode: &MacroStepMode,
     ) -> Option<ParameterValue> {
         match mode {
-            MacroStepMode::Fixed(value) => Some(value.clone()),
+            MacroStepMode::Fixed(value) => {
+                crate::model::value_text::coerce_kind(&address.parameter, value)
+            }
 
             MacroStepMode::Toggle => {
                 let state = self.state.read().await;

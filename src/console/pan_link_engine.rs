@@ -130,7 +130,7 @@ impl PanLinkEngine {
         }
         for (target, value) in writes {
             held.release(&target);
-            self.send_to_console(&target, &value).await;
+            self.send_to_console(&target, &value, held).await;
         }
     }
 
@@ -331,18 +331,25 @@ impl PanLinkEngine {
         let held = Held {
             sync: &sync,
             automation: None,
+            changed: None,
         };
         self.compute_pan_writes_with(addr, new_value, held).await
     }
 
-    async fn send_to_console(&self, addr: &ParameterAddress, value: &ParameterValue) {
+    async fn send_to_console(
+        &self,
+        addr: &ParameterAddress,
+        value: &ParameterValue,
+        held: Held<'_>,
+    ) {
         // Gate the optimistic mirror update on success so a failed send
         // doesn't leave the mirror ahead of the desk.
         let sent = self.tx.send_parameter_logged("PanLink", addr, value).await;
         // Optimistically reflect our own send into the mirror — the desk doesn't
         // echo OSC-set values back (mirrors the gang engine's mirror update).
         if sent {
-            self.state.write().await.update(addr.clone(), value.clone());
+            let old = self.state.write().await.update(addr.clone(), value.clone());
+            held.note_set(addr, old.as_ref(), value);
         }
     }
 }

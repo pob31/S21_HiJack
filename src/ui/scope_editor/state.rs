@@ -171,6 +171,12 @@ pub struct ScopeEditorState {
     backup: Option<HashMap<ChannelId, HashSet<ParameterPath>>>,
     /// Backup of timings for Cancel.
     timing_backup: Option<HashMap<(ChannelId, TimingCategory), CategoryTiming>>,
+    /// The snapshot whose timings were last loaded into the working scope or
+    /// stored from it, with its backup.
+    timings_of: Option<TimingsOf>,
+    timings_of_backup: Option<Option<TimingsOf>>,
+    /// The snapshot the last "In scope" choice was staged for.
+    staged_on: Option<Uuid>,
     /// Phase C: when true, the scope editor automatically replaces its
     /// selections with the dirty tracker's contents on every change.
     pub auto_preselect_modified: bool,
@@ -271,6 +277,9 @@ impl Default for ScopeEditorState {
             window_open: false,
             backup: None,
             timing_backup: None,
+            timings_of: None,
+            timings_of_backup: None,
+            staged_on: None,
             auto_preselect_modified: false,
             last_dirty_generation: 0,
             exclude_console_recalled: false,
@@ -340,6 +349,7 @@ impl ScopeEditorState {
         // leaked into the next capture.
         self.backup = Some(std::mem::take(&mut self.channel_paths));
         self.timing_backup = Some(std::mem::take(&mut self.channel_timings));
+        self.timings_of_backup = Some(self.timings_of.clone());
         // The safe is not seeded from anything, so "Edit Scope…" pressed
         // again on an open window must keep the backup from the first open.
         if self.safe_backup.is_none() {
@@ -373,6 +383,9 @@ impl ScopeEditorState {
         if let Some(backup) = self.timing_backup.take() {
             self.channel_timings = backup;
         }
+        if let Some(backup) = self.timings_of_backup.take() {
+            self.timings_of = backup;
+        }
         let mut safe_reverted = false;
         if let Some(backup) = self.safe_backup.take()
             && backup != self.safe.channel_paths
@@ -385,6 +398,11 @@ impl ScopeEditorState {
         self.close_prompt = false;
         self.clear_timing_selection();
         self.window_open = false;
+        if self.auto_preselect_modified {
+            // The backup is from before the window opened. Bring in what has
+            // changed on the desk since.
+            self.last_dirty_generation = u64::MAX;
+        }
         safe_reverted
     }
 
@@ -397,6 +415,7 @@ impl ScopeEditorState {
     pub fn commit(&mut self) -> Vec<(Uuid, Vec<SnapshotCellEdit>)> {
         self.backup = None;
         self.timing_backup = None;
+        self.timings_of_backup = None;
         self.safe_backup = None;
         self.cell_editor = None;
         self.close_prompt = false;
@@ -529,6 +548,7 @@ impl ScopeEditorState {
             }
         }
         self.channel_paths = channel_paths;
+        self.restage_in_scope();
 
         // Also load timings.
         let mut channel_timings: HashMap<(ChannelId, TimingCategory), CategoryTiming> =
@@ -539,11 +559,13 @@ impl ScopeEditorState {
             }
         }
         self.channel_timings = channel_timings;
+        self.set_timings_own();
     }
 
     /// Clear all selections.
     pub fn clear(&mut self) {
         self.channel_paths.clear();
+        self.restage_in_scope();
     }
 
     /// Zero every pre-wait (`PreWait`) or every fade (`Fade`) in the working
@@ -578,6 +600,52 @@ impl ScopeEditorState {
         // The app's doing, not an edit in the window: closing it must not
         // ask about timings the capture has just taken.
         self.open_timings.clear();
+        self.timings_of = None;
+    }
+
+    /// The working timings are those of `snapshot`: just loaded from it, or
+    /// just `stored` on it.
+    pub fn set_timings_of(&mut self, snapshot: Uuid, stored: bool) {
+        self.timings_of = Some(TimingsOf {
+            snapshot,
+            stored,
+            timings: normalised_timings(&self.channel_timings),
+        });
+        if stored && self.window_open {
+            // Saved from the open window: no longer an edit of it.
+            self.open_timings = normalised_timings(&self.channel_timings);
+            self.timing_backup = Some(self.channel_timings.clone());
+            self.timings_of_backup = Some(self.timings_of.clone());
+        }
+    }
+
+    /// The working timings are what the operator wants for whatever is stored
+    /// next: picked with a template, or taken into the window as they are.
+    pub fn set_timings_own(&mut self) {
+        self.timings_of = None;
+    }
+
+    /// Whether the working timings are untouched since [`Self::set_timings_of`].
+    fn timings_as_loaded(&self) -> Option<&TimingsOf> {
+        self.timings_of
+            .as_ref()
+            .filter(|of| of.timings == normalised_timings(&self.channel_timings))
+    }
+
+    /// Whether the working timings say nothing about `snapshot`: they are
+    /// another one's, or there are none and none were loaded. Otherwise they
+    /// are its own, or the operator's for whatever is stored next.
+    pub fn timings_are_not_for(&self, snapshot: Uuid) -> bool {
+        match self.timings_as_loaded() {
+            Some(of) => of.snapshot != snapshot,
+            None => self.timings_of.is_none() && self.channel_timings.is_empty(),
+        }
+    }
+
+    /// Whether the working timings have been stored on a snapshot and not been
+    /// touched since, so that a new one must not take them along.
+    pub fn timings_are_stored(&self) -> bool {
+        self.timings_as_loaded().is_some_and(|of| of.stored)
     }
 
     /// Whether the auto-selection should take `(ch, path)` — false when the
@@ -602,6 +670,7 @@ impl ScopeEditorState {
                 self.channel_paths.insert(ch.clone(), kept);
             }
         }
+        self.restage_in_scope();
     }
 
     /// Phase C: additive variant — merge the dirty tracker's contents into
@@ -651,6 +720,26 @@ impl ScopeEditorState {
         } else {
             entry.insert(path.clone());
         }
+        self.restage_in_scope();
+    }
+
+    /// What the grid shows also decides the "In scope" choices staged for the
+    /// snapshot in the right-click editor, or OK would write the earlier ones.
+    fn restage_in_scope(&mut self) {
+        if self.edit_mode == ScopeEditMode::Safe {
+            return;
+        }
+        let Some(cells) = self.staged_on.and_then(|id| self.staged.get_mut(&id)) else {
+            return;
+        };
+        for (ch, by_path) in cells {
+            let selected = self.channel_paths.get(ch);
+            for (path, cell) in by_path {
+                if cell.in_scope.is_some() {
+                    cell.in_scope = Some(selected.is_some_and(|set| set.contains(path)));
+                }
+            }
+        }
     }
 
     /// Set a single (channel, path) cell on or off. Cleans up empty entries.
@@ -664,6 +753,7 @@ impl ScopeEditorState {
                 cells.remove(ch);
             }
         }
+        self.restage_in_scope();
     }
 
     pub fn is_cell_selected(&self, ch: &ChannelId, path: &ParameterPath) -> bool {
@@ -859,6 +949,7 @@ impl ScopeEditorState {
                 entry.insert(path.clone());
             }
         }
+        self.restage_in_scope();
     }
 
     pub fn is_row_all_selected(
@@ -919,6 +1010,7 @@ impl ScopeEditorState {
                 cells.remove(ch);
             }
         }
+        self.restage_in_scope();
     }
 
     pub fn is_column_all_selected(
@@ -979,6 +1071,7 @@ impl ScopeEditorState {
         }
         // Clean up emptied channel entries.
         cells.retain(|_, v| !v.is_empty());
+        self.restage_in_scope();
     }
 
     pub fn is_section_all_selected(
@@ -1050,6 +1143,7 @@ impl ScopeEditorState {
                 cells.remove(ch);
             }
         }
+        self.restage_in_scope();
     }
 
     // ─── Whole-group toggle (corner [All] button) ────────────────────
@@ -1077,6 +1171,7 @@ impl ScopeEditorState {
             }
         }
         cells.retain(|_, v| !v.is_empty());
+        self.restage_in_scope();
     }
 
     pub fn is_all_selected(
@@ -1217,6 +1312,14 @@ fn normalised_paths(
         .collect()
 }
 
+/// See [`ScopeEditorState::set_timings_of`].
+#[derive(Clone, Debug)]
+struct TimingsOf {
+    snapshot: Uuid,
+    stored: bool,
+    timings: HashMap<(ChannelId, TimingCategory), CategoryTiming>,
+}
+
 /// Drop timings left at 0/0, which a cleared cell leaves behind and a saved
 /// scope never holds.
 fn normalised_timings(
@@ -1313,6 +1416,15 @@ impl ScopeEditorState {
         self.open_paths = normalised_paths(&paths);
         self.open_timings = normalised_timings(&timings);
         self.backup = Some(paths);
+        if let Some(snapshot) = self.timings_of.as_ref().map(|of| of.snapshot) {
+            let saved = Some(TimingsOf {
+                snapshot,
+                stored: true,
+                timings: normalised_timings(&timings),
+            });
+            self.timings_of_backup = Some(saved.clone());
+            self.timings_of = saved;
+        }
         self.timing_backup = Some(timings);
     }
 
@@ -1587,6 +1699,7 @@ impl ScopeEditorState {
             }
         }
         if let Some(id) = snapshot {
+            self.staged_on = Some(id);
             self.stage_cell(id, &ch, &path, None, Some(in_scope), stored, was);
         }
     }
@@ -3146,5 +3259,115 @@ mod tests {
         assert!(s.cell_editor.is_none());
         assert_eq!(s.channel_timings[&key].fade_time_secs, 4.0);
         assert_eq!(s.channel_timings[&key].pre_wait_secs, 0.0);
+    }
+
+    /// Audit model-persistence-1: a bare number typed over "5 ms" is ms.
+    #[test]
+    fn a_bare_time_is_in_the_unit_shown() {
+        let ch = ChannelId::Input(1);
+        let path = ParameterPath::DelayTime;
+        // Type `text` over a live 5 ms delay and press Enter.
+        let send = |text: &str| {
+            let mut s = ScopeEditorState::default();
+            open_empty(&mut s);
+            s.open_param_editor(
+                &ch,
+                &path,
+                ParamCellInfo {
+                    snapshot: None,
+                    stored: None,
+                    snapshot_in_scope: None,
+                    live: Some(ParameterValue::Float(0.005)),
+                    range: path.value_range(),
+                },
+            );
+            assert_eq!(s.cell_editor.as_ref().unwrap().draft, "5 ms");
+            type_in_editor(&mut s, text);
+            s.apply_cell_draft()
+        };
+        let secs = |r: Result<Option<(ParameterAddress, ParameterValue)>, ()>| match r {
+            Ok(Some((_, ParameterValue::Float(v)))) => Some(v),
+            Err(()) => None, // refused: also acceptable
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(path.entry_hint(ValueKind::Float), "ms, or 1.5 s");
+        // Control: with the unit, 20 ms goes out.
+        let with_unit = secs(send("20 ms")).unwrap();
+        assert!((with_unit - 0.020).abs() < 1e-6);
+
+        if let Some(v) = secs(send("20")) {
+            assert!(
+                (v - 0.020).abs() < 1e-6,
+                "typed 20 over \"5 ms\" (hint \"ms, or 1.5 s\"): {v} s is sent to the desk"
+            );
+        }
+    }
+
+    /// Whose the working timings are, through everything the operator can do
+    /// between two Re-captures.
+    #[test]
+    fn working_timings_know_whose_they_are() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let key = (ChannelId::Input(1), TimingCategory::Fader);
+        let fade = |secs| CategoryTiming {
+            fade_time_secs: secs,
+            ..Default::default()
+        };
+        let mut s = ScopeEditorState::default();
+        assert!(s.timings_are_not_for(a), "none, and none loaded");
+
+        // Loaded from A: they are A's, not B's.
+        s.channel_timings.insert(key.clone(), fade(5.0));
+        s.set_timings_of(a, false);
+        assert!(!s.timings_are_not_for(a));
+        assert!(s.timings_are_not_for(b));
+
+        // B's window opened and cancelled: still A's.
+        open_empty(&mut s);
+        s.set_timings_of(b, false);
+        assert!(!s.timings_are_not_for(b));
+        s.cancel();
+        assert!(s.timings_are_not_for(b));
+
+        // Edited: the operator's, for whatever comes next.
+        s.channel_timings.insert(key.clone(), fade(3.0));
+        assert!(!s.timings_are_not_for(b));
+
+        // Stored: a new snapshot doesn't take them, unless edited since.
+        s.set_timings_of(a, true);
+        assert!(s.timings_are_stored());
+        s.channel_timings.insert(key, fade(8.0));
+        assert!(!s.timings_are_stored());
+    }
+
+    /// The grid has the last word on a cell staged as "In scope", also after
+    /// a click on a header or Clear All, for the snapshot it was staged on.
+    #[test]
+    fn the_grid_restages_in_scope() {
+        let (ch, path) = (ChannelId::Input(1), ParameterPath::Fader);
+        let id = Uuid::new_v4();
+        let mut s = ScopeEditorState::default();
+        open_empty(&mut s);
+        s.open_param_editor(
+            &ch,
+            &path,
+            ParamCellInfo {
+                snapshot: Some(id),
+                stored: Some(ParameterValue::Float(0.0)),
+                snapshot_in_scope: Some(false),
+                live: None,
+                range: None,
+            },
+        );
+        s.set_editor_in_scope(true);
+        let staged = |s: &ScopeEditorState| s.staged_cell(id, &ch, &path).unwrap().in_scope;
+        assert_eq!(staged(&s), Some(true));
+        s.toggle_cell(&ch, &path);
+        assert_eq!(staged(&s), Some(false));
+        let all = HashMap::from([(ch.clone(), HashSet::from([path.clone()]))]);
+        s.toggle_row(&path, std::slice::from_ref(&ch), &all);
+        assert_eq!(staged(&s), Some(true));
+        s.clear();
+        assert_eq!(staged(&s), Some(false));
     }
 }

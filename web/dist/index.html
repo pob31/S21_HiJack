@@ -182,7 +182,7 @@
       // The daemon's "off" level. Anything not received yet shows as off, never
       // unity: faders drag relative to the value shown (audit R0).
       const OFF_DB = -150;
-      const dbText = (v) => (v <= FADER_MIN + 0.05 ? "-∞" : (v > 0 ? "+" : "") + v.toFixed(1));
+      const dbText = (v) => (v <= OFF_DB + 10 ? "-∞" : (v > 0 ? "+" : "") + v.toFixed(1));
       // Pan fill grows from the centre out to the thumb (bidirectional).
       function panGradient(v) {
         const pct = (clamp(v, -1, 1) + 1) / 2 * 100;
@@ -196,7 +196,7 @@
         ws: null, name: "", pin: null, connected: false, consoleConnected: false,
         permittedAuxes: [], visibleInputs: [], inputCount: 48, activeAux: null,
         sends: new Map(), aux: new Map(), inputNames: new Map(), auxNames: new Map(),
-        reconnectDelay: 1000, heartbeatTimer: null, wantOpen: false, lastSent: new Map(),
+        reconnectDelay: 1000, heartbeatTimer: null, wantOpen: false, lastSent: new Map(), trailing: new Map(),
         faders: new Map(), // strip key / "master" -> fader controller
       };
 
@@ -212,9 +212,9 @@
         const db = document.createElement("div"); db.className = "db";
         el.append(fill, vname, thumb, db);
 
-        let value = clamp(initial, FADER_MIN, FADER_MAX);
+        let value = Math.min(initial, FADER_MAX);
         const paint = () => {
-          const pct = (value - FADER_MIN) / (FADER_MAX - FADER_MIN);
+          const pct = (clamp(value, FADER_MIN, FADER_MAX) - FADER_MIN) / (FADER_MAX - FADER_MIN);
           fill.style.height = (pct * 100).toFixed(2) + "%";
           thumb.style.bottom = "calc(" + (pct * 100).toFixed(2) + "% - 1.5px)";
           db.textContent = dbText(value);
@@ -225,7 +225,7 @@
         const span = FADER_MAX - FADER_MIN;
 
         el.addEventListener("pointerdown", (e) => {
-          down = true; mode = null; startX = e.clientX; startY = e.clientY; startVal = value; pid = e.pointerId;
+          down = true; mode = null; startX = e.clientX; startY = e.clientY; startVal = clamp(value, FADER_MIN, FADER_MAX); pid = e.pointerId;
         });
         el.addEventListener("pointermove", (e) => {
           if (!down) return;
@@ -238,7 +238,9 @@
           }
           // Relative: dragging the full fader height == full dB range.
           const h = el.clientHeight || 1;
+          // The bottom of the travel is off, not a very low level.
           value = clamp(startVal + (startY - e.clientY) / h * span, FADER_MIN, FADER_MAX);
+          if (value <= FADER_MIN) value = OFF_DB;
           paint(); onChange(value);
           e.preventDefault();
         });
@@ -250,7 +252,7 @@
         el.addEventListener("pointercancel", end);
 
         paint();
-        return { el, set: (v) => { if (!down || mode !== "v") { value = clamp(v, FADER_MIN, FADER_MAX); paint(); } } };
+        return { el, set: (v) => { if (!down || mode !== "v") { value = Math.min(v, FADER_MAX); paint(); } } };
       }
 
       // ── WebSocket ──────────────────────────────────────────
@@ -311,11 +313,21 @@
       }
 
       // ── Outbound (throttled ~30 Hz per control) ────────────
-      function throttled(key, fn) { const n = Date.now(); if (n - (S.lastSent.get(key) || 0) >= 33) { S.lastSent.set(key, n); fn(); } }
-      const setSend = (i, a, field, v) => throttled("s" + sendKey(i, a) + field, () => send({ type: "set_send", input: i, aux: a, field, value: v }));
-      const setSendOn = (i, a, on) => send({ type: "set_send_on", input: i, aux: a, on });
-      const setAuxFader = (a, v) => throttled("af" + a, () => send({ type: "set_aux_fader", aux: a, value: v }));
-      const setAuxMute = (a, mute) => send({ type: "set_aux_mute", aux: a, mute });
+      // The last value of a quick move is sent late rather than dropped.
+      function throttled(key, fn) {
+        clearTimeout(S.trailing.get(key));
+        const now = () => { S.lastSent.set(key, Date.now()); fn(); };
+        const wait = 33 - (Date.now() - (S.lastSent.get(key) || 0));
+        if (wait <= 0) now(); else S.trailing.set(key, setTimeout(now, wait));
+      }
+      // The daemon doesn't send our own changes back, so they are kept here:
+      // the strips are rebuilt from these maps when the aux tab changes.
+      const keepSend = (i, a, change) => { const k = sendKey(i, a); S.sends.set(k, { level: OFF_DB, pan: 0, on: false, ...S.sends.get(k), ...change }); };
+      const keepAux = (a, change) => S.aux.set(a, { fader: OFF_DB, mute: false, ...S.aux.get(a), ...change });
+      const setSend = (i, a, field, v) => { keepSend(i, a, { [field]: v }); throttled("s" + sendKey(i, a) + field, () => send({ type: "set_send", input: i, aux: a, field, value: v })); };
+      const setSendOn = (i, a, on) => { keepSend(i, a, { on }); send({ type: "set_send_on", input: i, aux: a, on }); };
+      const setAuxFader = (a, v) => { keepAux(a, { fader: v }); throttled("af" + a, () => send({ type: "set_aux_fader", aux: a, value: v })); };
+      const setAuxMute = (a, mute) => { keepAux(a, { mute }); send({ type: "set_aux_mute", aux: a, mute }); };
 
       // ── Rendering ──────────────────────────────────────────
       function inputsForView() {

@@ -489,6 +489,27 @@ impl SnapshotEngine {
         self.automation_override = handle;
     }
 
+    /// Whether Offline mode is on.
+    pub fn is_offline(&self) -> bool {
+        self.tx.is_offline()
+    }
+
+    /// Whether the desk has gone silent and not been read since.
+    pub fn has_lost_desk(&self) -> bool {
+        self.tx
+            .mirror_sync()
+            .is_some_and(crate::console::mirror_sync::MirrorSync::is_out_of_touch)
+    }
+
+    /// Whether the desk's values are being read as a whole, after connecting
+    /// or a break. Not during a sweep that asks for them one at a time (SD and
+    /// Quantum): that takes minutes, too long to do without capturing.
+    pub fn is_reading_desk(&self) -> bool {
+        self.tx
+            .mirror_sync()
+            .is_some_and(crate::console::mirror_sync::MirrorSync::is_unsettled)
+    }
+
     /// Tie recalls to the connection, so that Disconnect ends a running fade.
     /// It used to go on to its end, and a new connection's engine knew nothing
     /// of it (audit 2026-12-25, x-gaps-1).
@@ -5530,5 +5551,111 @@ mod tests {
             assert_eq!(audit_level(&state, ch).await, 0.0, "ch {ch}");
         }
         assert_eq!(audit_level(&state, 4).await, -7.0);
+    }
+
+    /// Audit ganging-macros-7: an operator move on a ganged fader (and a
+    /// linked pan) through the real inbound chain, then a GO with auto-update
+    /// on. The outgoing snapshot must get what the desk was at, the followers
+    /// included.
+    #[tokio::test]
+    async fn auto_update_saves_the_channels_a_gang_moved() {
+        use crate::console::inbound::{InboundSource, apply_inbound_parameter};
+        use crate::console::pan_link_engine::PanLinkEngine;
+        use crate::model::gang::GangGroup;
+
+        let (engine, state, dirty, cue_mgr, _auto) = setup_auto_save().await;
+        let mut daemon =
+            crate::console::connection::test_support::daemon_with_state(state.clone()).await;
+        daemon.dirty_tracker = dirty.clone();
+        daemon.gang_manager.write().await.add_group(GangGroup::new(
+            "pair".into(),
+            vec![ChannelId::Input(1), ChannelId::Input(2)],
+            HashSet::from([ParameterSection::FaderMutePan]),
+        ));
+        let mut bindings = crate::model::pan_link::PanLinkBindings::default();
+        bindings.set_active(3, 1, true);
+        let sender = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        )
+        .await
+        .unwrap()
+        .into_parts()
+        .0;
+        daemon.pan_link_engine = Arc::new(RwLock::new(PanLinkEngine::new(
+            state.clone(),
+            sender,
+            Arc::new(RwLock::new(bindings)),
+            dirty.clone(),
+            daemon.gang_manager.clone(),
+        )));
+
+        let (f1, f2) = (fader_addr(1), fader_addr(2));
+        let pan = input_addr(3, ParameterPath::Pan);
+        let send_pan = input_addr(3, ParameterPath::SendPan(1));
+        let mut data = SnapshotData::new();
+        for (addr, v) in [(&f1, -10.0), (&f2, -10.0), (&pan, 0.0), (&send_pan, 0.0)] {
+            data.values.insert(addr.clone(), ParameterValue::Float(v));
+            state
+                .write()
+                .await
+                .update(addr.clone(), ParameterValue::Float(v));
+        }
+        let scope = ScopeTemplate::new(
+            "all".into(),
+            [1, 2, 3]
+                .map(|n| {
+                    ChannelScope::from_sections(
+                        ChannelId::Input(n),
+                        HashSet::from([ParameterSection::FaderMutePan, ParameterSection::Sends]),
+                    )
+                })
+                .to_vec(),
+        );
+        let scene1 = Snapshot::new("1".into(), scope, data, SnapshotKind::ApplyOnSave);
+        let (scene2, _) = scoped_snap("2");
+        let scene1_id = scene1.id;
+        {
+            let mut mgr = cue_mgr.write().await;
+            mgr.add_snapshot(scene1);
+            mgr.add_snapshot(scene2.clone());
+            mgr.set_last_recalled(scene1_id);
+        }
+
+        for (addr, v) in [(&f1, -4.0), (&pan, 0.5)] {
+            apply_inbound_parameter(
+                &daemon,
+                addr,
+                &ParameterValue::Float(v),
+                InboundSource::GpOsc,
+            )
+            .await;
+        }
+        // Control: the followers did move, on the desk and in the mirror.
+        let live = |a: ParameterAddress| {
+            let state = state.clone();
+            async move { state.read().await.get(&a).cloned() }
+        };
+        assert_eq!(live(f2.clone()).await, Some(ParameterValue::Float(-4.0)));
+        assert_eq!(
+            live(send_pan.clone()).await,
+            Some(ParameterValue::Float(0.5))
+        );
+
+        engine
+            .recall(&scene2, &scene2.scope, &no_palettes(), false)
+            .await;
+
+        let mgr = cue_mgr.read().await;
+        let saved = |a: &ParameterAddress| mgr.snapshots[&scene1_id].data.values[a].clone();
+        // Control: auto-update ran and saved what the operator touched.
+        assert_eq!(saved(&f1), ParameterValue::Float(-4.0), "control");
+        assert_eq!(saved(&pan), ParameterValue::Float(0.5), "control");
+        assert_eq!(
+            (saved(&f2), saved(&send_pan)),
+            (ParameterValue::Float(-4.0), ParameterValue::Float(0.5)),
+            "scene 1 as saved: (In2 fader, ganged to In1; In3 aux 1 send pan, linked to its pan)"
+        );
     }
 }

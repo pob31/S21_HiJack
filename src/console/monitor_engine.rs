@@ -25,6 +25,10 @@ pub enum SendParam {
     On,
 }
 
+/// How long after a client's last refused move its true state is pushed. The
+/// Android app ignores what arrives within 300 ms of a touch.
+const REFUSED_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Processes monitoring client commands: validates permissions, forwards to
 /// the console, and publishes transport-neutral [`MonitorStateEvent`]s for the
 /// client-facing transports (the UDP fan-out today, WebSocket later) to deliver.
@@ -37,6 +41,11 @@ pub struct MonitorEngine {
     /// The last change a client made to each send `(input, aux)`, so the
     /// poll doesn't push it back to that client (audit A5).
     own_changes: std::sync::Mutex<HashMap<(u16, u16), OwnChange>>,
+    /// Sends (input, aux) and aux masters (`None`, aux) a client tried to move
+    /// in Offline mode, and when last. Their true state is pushed once it has
+    /// let go ([`REFUSED_QUIET`]), or it would go on from a level the desk
+    /// never got.
+    refused: std::sync::Mutex<HashMap<(Option<u16>, u16), std::time::Instant>>,
     /// When each client last got a full snapshot, so a heartbeat only brings
     /// one every [`HEARTBEAT_RESYNC`] (audit A5).
     snapshots: std::sync::Mutex<HashMap<ClientEndpoint, std::time::Instant>>,
@@ -79,6 +88,7 @@ impl MonitorEngine {
             tx,
             events,
             own_changes: Default::default(),
+            refused: Default::default(),
             snapshots: Default::default(),
         }
     }
@@ -328,6 +338,7 @@ impl MonitorEngine {
         // console (or another operator action) heals any discrepancy.
         // Not in Offline mode, where the desk won't get it.
         if self.tx.is_offline() {
+            self.note_refused(None, aux_ch);
             return;
         }
         self.state.write().await.update(addr.clone(), value.clone());
@@ -568,6 +579,7 @@ impl MonitorEngine {
 
         // Offline: the desk won't get it, so the mirror must not take it.
         if self.tx.is_offline() {
+            self.note_refused(Some(input_ch), aux_ch);
             return false;
         }
         // Optimistic mirror update — see contract comment above.
@@ -610,6 +622,13 @@ impl MonitorEngine {
         }
     }
 
+    fn note_refused(&self, input: Option<u16>, aux: u16) {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((input, aux), std::time::Instant::now());
+    }
+
     /// PRD 5.7 step 5: Poll ConsoleState for send + aux parameter changes and push updates.
     /// Uses a generation counter to skip scanning when nothing changed.
     /// Per-parameter rate limited to 20Hz via `last_push_times`.
@@ -624,9 +643,34 @@ impl MonitorEngine {
     ) {
         let state = self.state.read().await;
 
+        // Controls a client moved without effect count as changed.
+        let mut corrections = false;
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(input, aux), at| {
+                if at.elapsed() < REFUSED_QUIET {
+                    return true;
+                }
+                // Not to be held back by the rate limit: this push isn't
+                // repeated.
+                match input {
+                    Some(input) => {
+                        last_send_state.remove(&(*input, *aux));
+                        last_push_times.remove(&(*input, *aux));
+                    }
+                    None => {
+                        last_aux_state.remove(aux);
+                        last_aux_push_times.remove(aux);
+                    }
+                }
+                corrections = true;
+                false
+            });
+
         // Skip entirely if nothing changed since the last complete poll.
         let current_gen = state.generation();
-        if current_gen == *last_generation {
+        if current_gen == *last_generation && !corrections {
             return;
         }
 
@@ -1366,6 +1410,65 @@ mod tests {
     /// A send the desk hasn't reported yet reads as off, never 0 dB: clients
     /// drag relative to the value shown, so a false unity would turn a nudge
     /// on a muted send into about −3 dB in someone's ears (audit R0).
+    /// A move made in Offline mode goes nowhere. The client is told so once it
+    /// has let go, although nothing else has changed.
+    #[tokio::test]
+    async fn a_move_refused_offline_is_put_right_at_the_client() {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sender = OscSender::new(socket, "127.0.0.1:1".parse().unwrap());
+        sender.set_offline_flag(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let addr = ParameterAddress {
+            channel: ChannelId::Input(5),
+            parameter: ParameterPath::SendLevel(1),
+        };
+        state
+            .write()
+            .await
+            .update(addr, ParameterValue::Float(-10.0));
+        let (events, mut rx) = broadcast::channel(64);
+        let engine = MonitorEngine::new(state, sender, events);
+        let mut client = MonitorClient::new("A".into(), vec![1], vec![5]);
+        client.endpoint = Some(ClientEndpoint::Udp("127.0.0.1:9".parse().unwrap()));
+        client.last_seen = Some(Instant::now());
+        let mut mgr = MonitorManager::new();
+        mgr.add_client(client);
+
+        let (mut sends, mut auxes) = (HashMap::new(), HashMap::new());
+        let (mut send_times, mut aux_times) = (HashMap::new(), HashMap::new());
+        let mut generation = 0;
+        let mut pushed = Vec::new();
+        for ms in (0..700).step_by(10) {
+            // A drag of 100 ms, once the first state is out.
+            if (100..200).contains(&ms) {
+                let value = ParameterValue::Float(-40.0);
+                assert!(
+                    !engine
+                        .forward_send_change(5, 1, SendParam::Level, &value)
+                        .await
+                );
+            }
+            engine
+                .poll_and_push_state_changes(
+                    &mut sends,
+                    &mut auxes,
+                    &mut generation,
+                    &mut send_times,
+                    &mut aux_times,
+                    &mgr,
+                )
+                .await;
+            while let Ok(event) = rx.try_recv() {
+                if let MonitorStateEvent::SendState { level, .. } = event {
+                    pushed.push((ms, level));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pushed.len(), 2, "{pushed:?}");
+        assert!(pushed[1].0 > 400 && pushed[1].1 == -10.0, "{pushed:?}");
+    }
+
     #[tokio::test]
     async fn unmirrored_sends_read_as_off() {
         let local_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());

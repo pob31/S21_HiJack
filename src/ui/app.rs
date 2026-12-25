@@ -1387,9 +1387,20 @@ impl HiJackApp {
                     self.setup.cue_list_window.set_from_show(cue_list_window);
                     // If this load resolved a recovery, flag it so the dialog
                     // can offer to repair the original path.
-                    if let Some(rd) = &mut self.recovery_dialog {
-                        rd.recovered = true;
+                    // Another show opened meanwhile ends it: it would offer to
+                    // write that one over the damaged file.
+                    match &mut self.recovery_dialog {
+                        Some(rd)
+                            if from != self.setup.show_file_path
+                                && rd.original_path == self.setup.show_file_path =>
+                        {
+                            rd.recovered = true;
+                        }
+                        dialog => *dialog = None,
                     }
+                    super::show_switch::applied();
+                    super::snapshots_tab::forget_show(&mut self.snapshots);
+                    self.macros.forget_show();
                     // The show brought a (possibly different) sidecar
                     // binding table — console wins over the motors.
                     let _ = self
@@ -1536,14 +1547,22 @@ impl HiJackApp {
                     }
                     self.snapshots.trigger_test_result = Some((row_id, result));
                 }
-                UiEvent::ShowFileSaved { path, fingerprint } => {
+                UiEvent::ShowFileSaved {
+                    path,
+                    fingerprint,
+                    show,
+                } => {
                     self.setup.status_message = Some(format!("Saved: {path}").into());
                     self.setup.show_file_toast = Some(super::setup_tab::ShowFileToast::done(
                         format!("Saved {path}"),
                     ));
-                    // Only now does a Save As move the show to its new path.
-                    self.setup.show_file_path = path;
-                    self.saved_fingerprint = Some(fingerprint);
+                    // Only now does a Save As move the show to its new path. Not
+                    // if another show has been opened while this was written:
+                    // that one's next Save would go over this file.
+                    if show == super::show_switch::current_show() {
+                        self.setup.show_file_path = path;
+                        self.saved_fingerprint = Some(fingerprint);
+                    }
                 }
                 // Dropping the guard ends the switch: autosave may run again.
                 UiEvent::ShowSwitchDone(_switch) => {}
@@ -1556,6 +1575,12 @@ impl HiJackApp {
                     self.snapshot_sync_direction
                         .set(defaults.effective_sync_direction());
                     self.setup.cue_list_window.set_from_show(None);
+                    self.recovery_dialog = None;
+                    // A save of the old show may have come in since New.
+                    self.setup.show_file_path.clear();
+                    super::show_switch::applied();
+                    super::snapshots_tab::forget_show(&mut self.snapshots);
+                    self.macros.forget_show();
                     self.snapshots.scope_editor.console_recall = Default::default();
                     self.snapshots
                         .scope_editor
@@ -2590,29 +2615,15 @@ impl HiJackApp {
                 self.recovery_dialog = None;
             }
             Action::Load(path) => {
-                // Saves keep going to the original, not into `.s21backups/`
-                // where rotation would delete them (audit M6).
-                let save_path = self
-                    .recovery_dialog
-                    .as_ref()
-                    .map(|rd| rd.original_path.clone())
-                    .unwrap_or_default();
-                super::setup_tab::load_show_file(
-                    &self.state,
-                    &self.cue_manager,
-                    &self.macro_manager,
-                    &self.monitor_manager,
-                    &self.palette_manager,
-                    &self.gang_manager,
-                    &self.pan_link_bindings,
-                    &self.stream_deck_config,
-                    &self.sidecar_config,
-                    &self.connected,
-                    path,
-                    save_path,
-                    &self.runtime,
-                    &self.ui_tx,
-                );
+                // By the way of any Open, so that unsaved changes are asked
+                // about first.
+                self.setup.pending_show_action =
+                    self.recovery_dialog
+                        .as_ref()
+                        .map(|rd| super::setup_tab::ShowAction::Recover {
+                            path,
+                            save_path: rd.original_path.clone(),
+                        });
             }
             Action::SaveToOriginal => {
                 let orig = self
@@ -2942,8 +2953,30 @@ impl HiJackApp {
     /// When the current state can't be read in time, it says yes: asking is
     /// safer than losing work.
     fn has_unsaved_changes(&self) -> bool {
-        self.saved_fingerprint
-            .is_some_and(|saved| self.current_edit_fingerprint() != Some(saved))
+        self.snapshots.has_cue_edits()
+            || self
+                .saved_fingerprint
+                .is_some_and(|saved| self.current_edit_fingerprint() != Some(saved))
+    }
+
+    /// Load the show in `path`; saves then go to `save_path`.
+    fn open_show(&self, path: std::path::PathBuf, save_path: String) {
+        super::setup_tab::load_show_file(
+            &self.state,
+            &self.cue_manager,
+            &self.macro_manager,
+            &self.monitor_manager,
+            &self.palette_manager,
+            &self.gang_manager,
+            &self.pan_link_bindings,
+            &self.stream_deck_config,
+            &self.sidecar_config,
+            &self.connected,
+            path,
+            save_path,
+            &self.runtime,
+            &self.ui_tx,
+        );
     }
 
     /// Carry out an Open or New from the Setup tab (after the unsaved-changes
@@ -2953,22 +2986,12 @@ impl HiJackApp {
             super::setup_tab::ShowAction::Open(path) => {
                 // The path field changes once the load succeeds (audit M6).
                 let save_path = path.display().to_string();
-                super::setup_tab::load_show_file(
-                    &self.state,
-                    &self.cue_manager,
-                    &self.macro_manager,
-                    &self.monitor_manager,
-                    &self.palette_manager,
-                    &self.gang_manager,
-                    &self.pan_link_bindings,
-                    &self.stream_deck_config,
-                    &self.sidecar_config,
-                    &self.connected,
-                    path,
-                    save_path,
-                    &self.runtime,
-                    &self.ui_tx,
-                );
+                self.open_show(path, save_path);
+            }
+            // Saves keep going to the original, not into `.s21backups/` where
+            // rotation would delete them (audit M6).
+            super::setup_tab::ShowAction::Recover { path, save_path } => {
+                self.open_show(path, save_path);
             }
             super::setup_tab::ShowAction::New => super::setup_tab::new_show(
                 &mut self.setup,
@@ -2991,6 +3014,9 @@ impl HiJackApp {
     /// Asks for a path first if the show has none. `Ok(false)` means the
     /// operator cancelled the file dialog.
     fn save_blocking(&mut self) -> Result<bool, String> {
+        if super::show_switch::replacing() {
+            return Err("Not saved: another show is being opened. Try again".into());
+        }
         // A new path is only adopted once the save succeeds, so a failed one
         // leaves the show where it was.
         let target = if self.setup.show_file_path.is_empty() {
@@ -3082,12 +3108,14 @@ impl HiJackApp {
         }
         let mut choice = Choice::Waiting;
         let untitled = self.setup.show_file_path.is_empty();
+        let cue_edits = self.snapshots.has_cue_edits();
         let connected = self.connected.load(Ordering::Relaxed);
         let (title, discard_label) = match &after {
             AfterUnsavedPrompt::Quit => ("Quit with unsaved changes?", "Quit without saving"),
-            AfterUnsavedPrompt::Show(super::setup_tab::ShowAction::Open(_)) => {
-                ("Open another show?", "Open without saving")
-            }
+            AfterUnsavedPrompt::Show(
+                super::setup_tab::ShowAction::Open(_)
+                | super::setup_tab::ShowAction::Recover { .. },
+            ) => ("Open another show?", "Open without saving"),
             AfterUnsavedPrompt::Show(super::setup_tab::ShowAction::New) => {
                 ("Start a new show?", "Discard changes")
             }
@@ -3108,6 +3136,15 @@ impl HiJackApp {
                 "The show has changes that haven't been saved. Continuing without \
                  saving loses them."
             });
+            if cue_edits {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    super::theme::TEXT_WARNING,
+                    "The Cue Editor holds edits that are not in the cue yet, and saving \
+                     the show does not save them. To keep them, cancel and press Save \
+                     Cue Changes first.",
+                );
+            }
             if matches!(after, AfterUnsavedPrompt::Quit) && connected {
                 ui.label("Quitting also drops the console link.");
             }
@@ -3272,6 +3309,13 @@ impl eframe::App for HiJackApp {
         // each tab having to opt in. Cheap when nothing changed —
         // egui's diff is layout-only.
         ctx.request_repaint_after(std::time::Duration::from_millis(20));
+
+        // A macro step's value still being typed counts, wherever the operator
+        // goes from here.
+        if self.active_tab != Tab::Macros || ctx.input(|i| i.viewport().close_requested()) {
+            self.macros
+                .flush_step_edit(&self.macro_manager, &self.runtime);
+        }
 
         // Drain async events
         self.drain_events();
