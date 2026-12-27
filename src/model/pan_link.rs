@@ -20,6 +20,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::config::ChannelMode;
+
 /// Active pan-link bindings, keyed by `(input_channel, aux_bus_index)`,
 /// both 1-based.
 ///
@@ -91,9 +93,64 @@ impl PanLinkBindings {
     }
 }
 
+/// Whether send pans to this bus mean anything: it is an aux, stereo as far
+/// as is known, and not marked mono by the operator. The one rule for Pan
+/// Link and for pasting an aux mix.
+///
+/// `mix_types` and `mix_modes` are `ConsoleConfig::mix_output_types` and
+/// `mix_output_modes`. A bus they say nothing about counts as a stereo aux.
+/// `assume_all_stereo`: the desk doesn't report bus modes on this connection
+/// (GP OSC only), so what the lists hold is not to be relied on.
+pub fn aux_takes_pan(
+    aux: u16,
+    mix_types: &[bool],
+    mix_modes: &[ChannelMode],
+    mono_overrides: &HashSet<u16>,
+    assume_all_stereo: bool,
+) -> bool {
+    // Operator's manual mono-mark always wins.
+    if mono_overrides.contains(&aux) {
+        return false;
+    }
+    let idx0 = aux.checked_sub(1).map(|i| i as usize);
+    let is_aux_bus = idx0.and_then(|i| mix_types.get(i)).copied().unwrap_or(true);
+    if !is_aux_bus {
+        return false;
+    }
+    assume_all_stereo
+        || idx0
+            .and_then(|i| mix_modes.get(i))
+            .map(|m| *m == ChannelMode::Stereo)
+            .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aux_takes_pan_follows_marks_then_the_desk() {
+        let types = [true, true, false];
+        let modes = [ChannelMode::Stereo, ChannelMode::Mono, ChannelMode::Stereo];
+        let none = HashSet::new();
+        let takes =
+            |aux, marks: &HashSet<u16>, assume| aux_takes_pan(aux, &types, &modes, marks, assume);
+        // Modes known (iPad connection): the desk decides.
+        assert!(takes(1, &none, false));
+        assert!(!takes(2, &none, false));
+        // Not an aux at all.
+        assert!(!takes(3, &none, false));
+        assert!(!takes(3, &none, true));
+        // Modes not reported (GP OSC only): stereo unless marked.
+        assert!(takes(2, &none, true));
+        // Beyond what the desk listed: a stereo aux, as before.
+        assert!(takes(9, &none, false));
+        assert!(aux_takes_pan(1, &[], &[], &none, false));
+        // The operator's mark wins either way.
+        let marked: HashSet<u16> = [1, 2].into();
+        assert!(!takes(1, &marked, false));
+        assert!(!takes(2, &marked, true));
+    }
 
     #[test]
     fn set_and_query() {

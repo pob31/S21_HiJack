@@ -74,6 +74,21 @@ impl DirtyTracker {
         }
     }
 
+    /// Take one cell's mark back: what marked it has been undone. Works under
+    /// suppression, which only stops new marks.
+    pub fn unmark(&mut self, addr: &ParameterAddress) {
+        self.kept.remove(addr);
+        let Some(paths) = self.dirty.get_mut(&addr.channel) else {
+            return;
+        };
+        if paths.remove(&addr.parameter) {
+            if paths.is_empty() {
+                self.dirty.remove(&addr.channel);
+            }
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
     /// An untracked write has replaced `value`: keep it if the cell is dirty.
     pub fn keep_value(&mut self, addr: &ParameterAddress, value: ParameterValue) {
         if self.is_dirty(&addr.channel, &addr.parameter) {

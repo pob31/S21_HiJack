@@ -41,10 +41,9 @@ use super::gang_manager::GangManager;
 use crate::console::console_tx::ConsoleTx;
 use crate::console::mirror_sync::Held;
 use crate::model::channel::ChannelId;
-use crate::model::config::ChannelMode;
 use crate::model::dirty_tracker::DirtyTracker;
 use crate::model::gang::{GangGroup, GangPanMode};
-use crate::model::pan_link::PanLinkBindings;
+use crate::model::pan_link::{PanLinkBindings, aux_takes_pan};
 use crate::model::parameter::{ParameterAddress, ParameterPath, ParameterSection, ParameterValue};
 use crate::model::state::ConsoleState;
 use crate::osc::client::OscSender;
@@ -291,20 +290,13 @@ impl PanLinkEngine {
         for (ch_n, pan_value, auxes) in targets {
             for aux in auxes {
                 // Operator's manual mono-mark always wins.
-                if mono_overrides.contains(&aux) {
-                    continue;
-                }
-                let idx0 = aux.checked_sub(1).map(|i| i as usize);
-                let is_aux_bus = idx0.and_then(|i| mix_types.get(i)).copied().unwrap_or(true);
-                if !is_aux_bus {
-                    continue;
-                }
-                let is_stereo = assume_all_stereo
-                    || idx0
-                        .and_then(|i| mix_modes.get(i))
-                        .map(|m| *m == ChannelMode::Stereo)
-                        .unwrap_or(true);
-                if !is_stereo {
+                if !aux_takes_pan(
+                    aux,
+                    &mix_types,
+                    &mix_modes,
+                    mono_overrides,
+                    assume_all_stereo,
+                ) {
                     continue;
                 }
 
@@ -362,7 +354,7 @@ impl PanLinkEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::config::ConsoleConfig;
+    use crate::model::config::{ChannelMode, ConsoleConfig};
     use std::net::SocketAddr;
 
     fn make_engine() -> PanLinkEngine {

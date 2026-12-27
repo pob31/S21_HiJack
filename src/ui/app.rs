@@ -350,6 +350,8 @@ pub struct HiJackApp {
     pub gangs: GangsTabState,
     pub pan_link: PanLinkTabState,
     pub monitor: MonitorTabState,
+    /// The Copy aux mix window, opened from the Monitor tab, and its clipboard.
+    pub mix_copy: super::mix_copy_window::MixCopyState,
     pub osc_log_tab: OscLogTabState,
     pub inspector: InspectorTabState,
     pub probe: ProbeTabState,
@@ -617,6 +619,7 @@ impl HiJackApp {
             gangs: GangsTabState::default(),
             pan_link: PanLinkTabState::default(),
             monitor: MonitorTabState::default(),
+            mix_copy: Default::default(),
             osc_log_tab: OscLogTabState::default(),
             inspector: InspectorTabState::default(),
             probe: ProbeTabState::default(),
@@ -1347,6 +1350,8 @@ impl HiJackApp {
                         format!("{addr} could not be sent on this connection").into()
                     });
                 }
+                UiEvent::MixPasted(result) => self.mix_copy.pasted(result),
+                UiEvent::MixPasteUndone(restored) => self.mix_copy.undone(restored),
                 UiEvent::CueRecalled { .. } => {
                     // The Live tab used to surface a "Cue X.Y recalled
                     // (N params)" line here; now that the transport
@@ -2125,6 +2130,69 @@ impl HiJackApp {
             let _ = tx.send(UiEvent::LiveValueSent { addr, sent });
         });
         None
+    }
+
+    /// The Copy aux mix window, and what it asks for: a paste goes through
+    /// the recall engine, which queues it among the recalls and offers its
+    /// undo. Results come back as `UiEvent::MixPasted` / `MixPasteUndone`.
+    fn draw_mix_copy(&mut self, ctx: &egui::Context) {
+        use super::mix_copy_window::{MixCopyEnv, draw_mix_copy_window};
+        if !self.mix_copy.open {
+            return;
+        }
+        let engine = self.snapshot_engine.clone();
+        let blocked = match &engine {
+            None => Some("Not connected to the console"),
+            Some(_) => super::snapshots_tab::capture_blocked(&self.state, &engine),
+        };
+        let env = MixCopyEnv {
+            mono_overrides: self
+                .pan_link_bindings
+                .try_read()
+                .ok()
+                .map(|b| b.mono_overrides.clone()),
+            // As the Pan Link engine has it: bus modes come with the iPad
+            // connection only.
+            assume_all_stereo: self.ipad_sender.is_none(),
+            blocked,
+            undo_label: engine
+                .as_ref()
+                .filter(|e| e.undo_is_mix_paste())
+                .and_then(|e| e.undo_label()),
+        };
+        let action = {
+            let console = self.state.try_read().ok();
+            draw_mix_copy_window(ctx, &mut self.mix_copy, console.as_deref(), env)
+        };
+        if let Some(action) = action {
+            self.run_mix_copy_action(action);
+        }
+    }
+
+    /// Carry out what the Copy aux mix window asked for.
+    fn run_mix_copy_action(&mut self, action: super::mix_copy_window::MixCopyAction) {
+        use super::mix_copy_window::MixCopyAction;
+        let Some(engine) = self.snapshot_engine.clone() else {
+            self.mix_copy.refused("Not connected: nothing was sent");
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        match action {
+            MixCopyAction::Paste { writes, label } => {
+                // Its place among the recalls is taken now, on the UI thread.
+                let turn = engine.claim_palette();
+                self.runtime.spawn(async move {
+                    let result = engine.apply_mix_paste(turn, writes, label).await;
+                    let _ = tx.send(UiEvent::MixPasted(result));
+                });
+            }
+            MixCopyAction::Undo => {
+                self.runtime.spawn(async move {
+                    let restored = engine.undo_mix_paste().await.map(|r| r.parameters_sent);
+                    let _ = tx.send(UiEvent::MixPasteUndone(restored));
+                });
+            }
+        }
     }
 
     /// Hand the editor's safe to the recall engine if it changed since the
@@ -4317,6 +4385,7 @@ impl eframe::App for HiJackApp {
                         &self.connected,
                         &self.runtime,
                         self.setup.web_port.parse().unwrap_or(0),
+                        &mut self.mix_copy.open,
                     );
                 }
                 Tab::OscLog => {
@@ -4344,6 +4413,9 @@ impl eframe::App for HiJackApp {
         // the background layer AFTER the CentralPanel so they sit on top of its
         // content but BELOW the floating windows below. No layout reflow.
         self.draw_recall_progress(ctx, progress_area);
+
+        // ── Copy aux mix window (opened from the Monitor tab) ──
+        self.draw_mix_copy(ctx);
 
         // ── Scope editor window (floats above any tab) ──
         // Drawn outside the CentralPanel so it can overlay anything. Borrows
@@ -5136,5 +5208,125 @@ mod macro_step_tests {
         app.drain_events();
         let status = &app.setup.status_message.as_ref().unwrap().text;
         assert!(status.contains("53001"), "{status}");
+    }
+
+    /// What the Copy aux mix window asks for goes to the desk through the
+    /// recall engine, and the window is told how it went (issue #2).
+    #[test]
+    fn a_paste_from_the_mix_window_reaches_the_desk_and_is_undone() {
+        use crate::ui::mix_copy_window::MixCopyAction;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut app = offline_app(&rt);
+        let level = ParameterAddress {
+            channel: ChannelId::Input(1),
+            parameter: ParameterPath::SendLevel(2),
+        };
+        let paste = || MixCopyAction::Paste {
+            writes: vec![(
+                ParameterAddress {
+                    channel: ChannelId::Input(1),
+                    parameter: ParameterPath::SendLevel(2),
+                },
+                ParameterValue::Float(-6.0),
+            )],
+            label: "Undo paste to Aux 2".into(),
+        };
+
+        // Not connected: said so, and the window is not left "sending".
+        app.run_mix_copy_action(paste());
+        assert_eq!(
+            app.mix_copy.status(),
+            Some("Not connected: nothing was sent")
+        );
+
+        let desk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sender = rt.block_on(async {
+            crate::osc::client::OscClient::new(
+                "127.0.0.1:0".parse().unwrap(),
+                desk.local_addr().unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+            .into_parts()
+            .0
+        });
+        let engine = Arc::new(SnapshotEngine::new(
+            app.state.clone(),
+            sender,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ));
+        app.snapshot_engine = Some(engine.clone());
+        app.state
+            .blocking_write()
+            .update(level.clone(), ParameterValue::Float(-40.0));
+        let got = |desk: &std::net::UdpSocket| {
+            let mut buf = [0u8; 512];
+            let (n, _) = desk.recv_from(&mut buf).expect("the desk got a message");
+            match rosc::decoder::decode_udp(&buf[..n]).unwrap().1 {
+                rosc::OscPacket::Message(m) => (m.addr, m.args),
+                other => panic!("{other:?}"),
+            }
+        };
+        // The engine's answer comes back over the UI channel.
+        let settle = |app: &mut HiJackApp, was: Option<String>| {
+            for _ in 0..200 {
+                app.drain_events();
+                if app.mix_copy.status().map(str::to_string) != was {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no answer from the engine");
+        };
+
+        let was = app.mix_copy.status().map(str::to_string);
+        app.run_mix_copy_action(paste());
+        assert_eq!(
+            got(&desk),
+            (
+                "/channel/1/send/2/level".to_string(),
+                vec![rosc::OscType::Float(-6.0)]
+            )
+        );
+        settle(&mut app, was);
+        assert_eq!(app.mix_copy.status(), Some("Pasted 1 value"));
+        assert_eq!(
+            app.state.blocking_read().get(&level),
+            Some(&ParameterValue::Float(-6.0))
+        );
+        assert_eq!(
+            engine.undo_label().as_deref(),
+            Some("Undo paste to Aux 2"),
+            "the cue bar's Undo offers it too"
+        );
+
+        let was = app.mix_copy.status().map(str::to_string);
+        app.run_mix_copy_action(MixCopyAction::Undo);
+        assert_eq!(got(&desk).1, vec![rosc::OscType::Float(-40.0)]);
+        settle(&mut app, was);
+        assert_eq!(
+            app.mix_copy.status(),
+            Some("Paste undone: 1 value put back")
+        );
+        assert_eq!(
+            app.state.blocking_read().get(&level),
+            Some(&ParameterValue::Float(-40.0))
+        );
+
+        // A second Undo has nothing left, and says so.
+        let was = app.mix_copy.status().map(str::to_string);
+        app.run_mix_copy_action(MixCopyAction::Undo);
+        settle(&mut app, was);
+        assert!(
+            app.mix_copy
+                .status()
+                .unwrap()
+                .starts_with("Nothing to undo"),
+            "{:?}",
+            app.mix_copy.status()
+        );
     }
 }

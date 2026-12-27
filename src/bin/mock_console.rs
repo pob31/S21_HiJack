@@ -46,6 +46,12 @@ struct Args {
     /// answer a query. Repeat the flag or separate numbers with commas.
     #[arg(long, value_delimiter = ',')]
     dump_skips: Vec<u8>,
+
+    /// Add every input's aux sends (level, pan, on) to the full dump, as a
+    /// real desk reports them: a mix on aux 1, another on aux 2, and the
+    /// other auxes off. For trying things that read sends, like Copy aux mix.
+    #[arg(long)]
+    sends: bool,
 }
 
 struct MockConsole {
@@ -209,7 +215,44 @@ impl MockConsole {
             self.send_channel_state(dest, i32::from(n), &label).await;
             msg_count += 4;
         }
+        if self.config.sends {
+            msg_count += self.send_aux_sends(dest).await;
+        }
         info!(msg_count, "Full state dump complete");
+    }
+
+    /// The sends of `--sends`. Aux 1: the first twelve inputs on, at stepped
+    /// levels, panned left and right in turn. Aux 2: the first four inputs on
+    /// at -20 dB, centred. The others: off and fully down.
+    async fn send_aux_sends(&self, dest: SocketAddr) -> u32 {
+        let mut msg_count = 0u32;
+        for input in 1..=self.config.inputs {
+            for aux in 1..=self.config.auxes {
+                let (level, pan, on) = match aux {
+                    1 => (
+                        -3.0 - 2.0 * f32::from(input % 8),
+                        if input % 2 == 0 { 0.5 } else { -0.5 },
+                        input <= 12,
+                    ),
+                    2 => (-20.0, 0.0, input <= 4),
+                    _ => (-150.0, 0.0, false),
+                };
+                let prefix = format!("/channel/{input}/send/{aux}");
+                let values = [
+                    ("level", OscType::Float(level)),
+                    ("pan", OscType::Float(pan)),
+                    ("enabled", OscType::Int(on.into())),
+                ];
+                for (param, value) in values {
+                    self.send_osc(dest, &format!("{prefix}/{param}"), vec![value])
+                        .await;
+                    msg_count += 1;
+                }
+            }
+            // Not all at once: a burst this long overruns a UDP buffer.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        msg_count
     }
 
     /// Send fader, mute, solo, name for a single channel.

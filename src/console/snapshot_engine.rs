@@ -250,6 +250,24 @@ pub struct UndoState {
     pub previous_values: HashMap<ParameterAddress, ParameterValue>,
     /// Human-readable label (e.g. "Undo: 'Snapshot Name'").
     pub label: String,
+    /// `Some` when this undoes a pasted aux mix, not a recall: the cells the
+    /// paste marked as changed, which its undo unmarks again.
+    paste_marks: Option<Vec<ParameterAddress>>,
+}
+
+/// What became of a pasted aux mix. See [`SnapshotEngine::apply_mix_paste`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixPasteResult {
+    /// Values the desk got.
+    pub sent: usize,
+    /// Values the show's safe held back.
+    pub safed: usize,
+    /// Values that could not be sent.
+    pub failed: usize,
+    /// Values sent over one the mirror did not know: Undo can't put those back.
+    pub not_undoable: usize,
+    /// Offline mode: nothing was sent at all.
+    pub offline: bool,
 }
 
 /// A recall's place in the order of GOs. Taking it cancels the recall before
@@ -1106,6 +1124,7 @@ impl SnapshotEngine {
             previous_snapshot,
             previous_values: live,
             label: format!("Undo '{}'", snapshot.name),
+            paste_marks: None,
         });
     }
 
@@ -1545,6 +1564,168 @@ impl SnapshotEngine {
             .extend(kinds.into_iter().map(|kind| (channel.clone(), kind)));
         info!(palette = %palette.name, %channel, sent, skipped, "Palette applied");
         (sent, skipped)
+    }
+
+    /// Put a copied aux mix on the desk: `writes` in order, as
+    /// [`plan_paste`](crate::model::mix_clipboard::plan_paste) laid them out.
+    /// Take the turn with [`Self::claim_palette`]: like a palette it waits
+    /// for a running recall's sends and doesn't end the cue.
+    ///
+    /// What the show's safe holds is left alone. The values are the
+    /// operator's, as if set by hand: they take a control over from a running
+    /// fade, count as changed, and are not passed on to gangs. What the
+    /// targets held becomes the Undo, labelled `label`, in place of the last
+    /// recall's.
+    pub async fn apply_mix_paste(
+        &self,
+        turn: PaletteTurn,
+        writes: Vec<(ParameterAddress, ParameterValue)>,
+        label: String,
+    ) -> MixPasteResult {
+        let mut result = MixPasteResult::default();
+        // The mirror would show values the desk never got.
+        if self.tx.is_offline() {
+            result.offline = true;
+            return result;
+        }
+        let _gate = turn.0.wait().await;
+        let safe = self.active_safe();
+        let pace = self.pace_us.load(Ordering::Relaxed);
+        let mut previous_values = HashMap::new();
+        let mut marks = Vec::new();
+        for (addr, value) in &writes {
+            if safe.as_ref().is_some_and(|s| s.blocks(addr)) {
+                result.safed += 1;
+                continue;
+            }
+            self.automation_override.release(addr);
+            if !self.tx.send_parameter(addr, value).await.is_sent() {
+                warn!(%addr, "Failed to send a pasted send");
+                result.failed += 1;
+                continue;
+            }
+            result.sent += 1;
+            {
+                // The desk doesn't echo what it is sent. Held while marking:
+                // whoever reads the state then knows whose the value is.
+                let mut state = self.state.write().await;
+                let old = state.update(addr.clone(), value.clone());
+                if old.as_ref() != Some(value)
+                    && let Some(dirty) = &self.dirty_tracker
+                {
+                    let mut dirty = dirty.write().await;
+                    if !dirty.is_dirty(&addr.channel, &addr.parameter) {
+                        dirty.mark(addr);
+                        if dirty.is_dirty(&addr.channel, &addr.parameter) {
+                            marks.push(addr.clone());
+                        }
+                    }
+                }
+                match old {
+                    // The first value is the one to go back to.
+                    Some(old) => {
+                        previous_values.entry(addr.clone()).or_insert(old);
+                    }
+                    None => result.not_undoable += 1,
+                }
+            }
+            if pace > 0 {
+                tokio::time::sleep(Duration::from_micros(pace)).await;
+            }
+        }
+        // With nothing to put back, the undo of the recall before stands.
+        if !previous_values.is_empty() {
+            let previous_snapshot = match &self.cue_manager {
+                Some(cues) => cues.read().await.last_recalled(),
+                None => None,
+            };
+            *self.undo.write().await = Some(UndoState {
+                previous_snapshot,
+                previous_values,
+                label,
+                paste_marks: Some(marks),
+            });
+        }
+        info!(?result, "Aux mix pasted");
+        result
+    }
+
+    /// Whether Undo would take back a pasted aux mix, not a recall.
+    pub fn undo_is_mix_paste(&self) -> bool {
+        self.undo
+            .try_read()
+            .is_ok_and(|undo| undo.as_ref().is_some_and(|u| u.paste_marks.is_some()))
+    }
+
+    /// Take back the last pasted aux mix: send the targets' values from before
+    /// it, and unmark what it marked as changed. `None` when the undo on offer
+    /// is not a paste's, or nothing can reach the desk.
+    ///
+    /// Unlike the undo of a recall it leaves a running cue alone: a paste did
+    /// not end one either, and a cue fired since has replaced this undo.
+    pub async fn undo_mix_paste(&self) -> Option<RecallResult> {
+        if self.tx.is_offline() || !self.undo_is_mix_paste() {
+            return None;
+        }
+        let _gate = self.join_gate().wait().await;
+        let undo = {
+            let mut slot = self.undo.write().await;
+            // A recall that went through the gate first has replaced it.
+            if slot.as_ref().is_none_or(|u| u.paste_marks.is_none()) {
+                return None;
+            }
+            slot.take()?
+        };
+        let suppressed = match &self.dirty_tracker {
+            Some(dirty) => Some(dirty.write().await.suppress()),
+            None => None,
+        };
+        let safe = self.active_safe();
+        let pace = self.pace_us.load(Ordering::Relaxed);
+        let mut sent = 0usize;
+        let mut skipped = 0usize;
+        // A send goes off before its level moves, and on after: the order of
+        // the paste, which a map doesn't keep.
+        let mut values: Vec<_> = undo.previous_values.iter().collect();
+        values.sort_by_cached_key(|(addr, value)| {
+            let rank = match (&addr.parameter, value) {
+                (ParameterPath::SendEnabled(_), ParameterValue::Bool(false)) => 0,
+                (ParameterPath::SendEnabled(_), _) => 2,
+                _ => 1,
+            };
+            (rank, addr.to_string())
+        });
+        let mut restored = std::collections::HashSet::new();
+        for (addr, value) in values {
+            // Safed since the paste: it stays as it is now.
+            if safe.as_ref().is_some_and(|s| s.blocks(addr)) {
+                skipped += 1;
+                continue;
+            }
+            self.automation_override.release(addr);
+            if self.send_now(addr, value, &mut sent, &mut skipped).await {
+                restored.insert(addr);
+                if pace > 0 {
+                    tokio::time::sleep(Duration::from_micros(pace)).await;
+                }
+            }
+        }
+        if let Some(dirty) = &self.dirty_tracker {
+            let mut dirty = dirty.write().await;
+            drop(suppressed);
+            // What could not be put back is still a change.
+            for addr in undo.paste_marks.iter().flatten() {
+                if restored.contains(addr) {
+                    dirty.unmark(addr);
+                }
+            }
+        }
+        info!(sent, skipped, "Undo of a pasted aux mix complete");
+        Some(RecallResult {
+            parameters_sent: sent,
+            parameters_skipped: skipped,
+            cancelled: false,
+        })
     }
 
     /// Recall a cue — resolves effective scope and delegates to recall().
@@ -2652,6 +2833,10 @@ impl SnapshotEngine {
         // Nor may it end a running cue when there is nothing to undo.
         if self.undo.read().await.is_none() {
             return None;
+        }
+        // A pasted aux mix is taken back without ending the cue.
+        if self.undo_is_mix_paste() {
+            return self.undo_mix_paste().await;
         }
         // Latest-wins, undo included: cancel any in-flight recall (its fades
         // die within a tick) and serialize behind the gate like a recall.
@@ -5852,5 +6037,251 @@ mod tests {
             .map(|m| m.rsplit(' ').next().unwrap().to_string())
             .collect();
         assert_eq!(sent, ["3.000", "-6.000", "3.000"]);
+    }
+
+    // ── Pasting an aux mix (issue #2) ───────────────────────────────────────
+
+    /// Aux 1 as the source, with input 1 on and input 2 off; aux 2 as the
+    /// target, the other way round and without a pan on input 2. Returns what
+    /// pasting aux 1 on aux 2 sends.
+    async fn mix_paste_setup(
+        state: &Arc<RwLock<ConsoleState>>,
+    ) -> Vec<(ParameterAddress, ParameterValue)> {
+        use crate::model::mix_clipboard::{MixClipboard, PasteOptions, plan_paste};
+        let mut st = state.write().await;
+        let mut set = |input, aux, level: f32, pan: Option<f32>, on: bool| {
+            st.update(
+                input_addr(input, ParameterPath::SendLevel(aux)),
+                ParameterValue::Float(level),
+            );
+            if let Some(pan) = pan {
+                st.update(
+                    input_addr(input, ParameterPath::SendPan(aux)),
+                    ParameterValue::Float(pan),
+                );
+            }
+            st.update(
+                input_addr(input, ParameterPath::SendEnabled(aux)),
+                ParameterValue::Bool(on),
+            );
+        };
+        set(1, 1, -6.0, Some(-0.5), true);
+        set(2, 1, -20.0, Some(0.25), false);
+        set(1, 2, -40.0, Some(0.0), false);
+        set(2, 2, -10.0, None, true);
+        let clip = MixClipboard::capture(&st, 1, &[1, 2], true);
+        plan_paste(&clip, &st.config, &[(2, true)], PasteOptions::default()).writes
+    }
+
+    /// The addresses the desk got, without the values.
+    fn logged_paths(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        let log = log.lock().unwrap();
+        log.iter()
+            .map(|m| m.split(' ').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_pasted_mix_reaches_the_desk_in_order_and_undo_puts_the_target_back() {
+        let (engine, state, log) = recorded_engine().await;
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let dirty = Arc::new(RwLock::new(DirtyTracker::new()));
+        engine.set_dirty_tracker(dirty.clone());
+        let writes = mix_paste_setup(&state).await;
+        // A change of the operator's own, made before the paste.
+        dirty.write().await.mark(&fader_addr(9));
+
+        let result = engine
+            .apply_mix_paste(engine.claim_palette(), writes, "Undo paste".into())
+            .await;
+        assert_eq!(
+            result,
+            MixPasteResult {
+                sent: 6,
+                // Input 2 had no pan on aux 2 to go back to.
+                not_undoable: 1,
+                ..Default::default()
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let send = |input, what| format!("/channel/{input}/send/2/{what}");
+        assert_eq!(
+            logged_paths(&log),
+            [
+                // Input 1 goes on: its level and pan first.
+                send(1, "level"),
+                send(1, "pan"),
+                send(1, "enabled"),
+                // Input 2 goes off: switched first.
+                send(2, "enabled"),
+                send(2, "level"),
+                send(2, "pan"),
+            ]
+        );
+        let live = |input, path| {
+            let state = state.clone();
+            async move { state.read().await.get(&input_addr(input, path)).cloned() }
+        };
+        assert_eq!(
+            live(1, ParameterPath::SendLevel(2)).await,
+            Some(ParameterValue::Float(-6.0))
+        );
+        assert_eq!(
+            live(2, ParameterPath::SendEnabled(2)).await,
+            Some(ParameterValue::Bool(false))
+        );
+        // The paste counts as a change made by hand.
+        let is_dirty = |input, path| {
+            let dirty = dirty.clone();
+            async move { dirty.read().await.is_dirty(&ChannelId::Input(input), &path) }
+        };
+        assert!(is_dirty(1, ParameterPath::SendLevel(2)).await);
+        assert!(is_dirty(2, ParameterPath::SendPan(2)).await);
+        assert!(engine.undo_is_mix_paste());
+        assert_eq!(engine.undo_label().as_deref(), Some("Undo paste"));
+
+        // The Undo button of the cue bar takes it back too.
+        log.lock().unwrap().clear();
+        let undone = engine.undo_recall().await.expect("an undo is offered");
+        assert_eq!((undone.parameters_sent, undone.cancelled), (5, false));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let paths = logged_paths(&log);
+        // Input 1 goes off again before anything else moves, and input 2
+        // comes back on last.
+        assert_eq!(paths.first(), Some(&send(1, "enabled")));
+        assert_eq!(paths.last(), Some(&send(2, "enabled")));
+        assert_eq!(paths.len(), 5);
+        assert_eq!(
+            live(1, ParameterPath::SendLevel(2)).await,
+            Some(ParameterValue::Float(-40.0))
+        );
+        assert_eq!(
+            live(1, ParameterPath::SendEnabled(2)).await,
+            Some(ParameterValue::Bool(false))
+        );
+        assert_eq!(
+            live(2, ParameterPath::SendLevel(2)).await,
+            Some(ParameterValue::Float(-10.0))
+        );
+        assert_eq!(
+            live(2, ParameterPath::SendEnabled(2)).await,
+            Some(ParameterValue::Bool(true))
+        );
+        // Not put back, so still there, and still a change.
+        assert_eq!(
+            live(2, ParameterPath::SendPan(2)).await,
+            Some(ParameterValue::Float(0.25))
+        );
+        assert!(is_dirty(2, ParameterPath::SendPan(2)).await);
+        assert!(!is_dirty(1, ParameterPath::SendLevel(2)).await);
+        assert!(!is_dirty(2, ParameterPath::SendEnabled(2)).await);
+        assert!(
+            dirty
+                .read()
+                .await
+                .is_dirty(&ChannelId::Input(9), &ParameterPath::Fader),
+            "the operator's own change is still marked"
+        );
+        assert!(!dirty.read().await.is_suppressed());
+        assert!(!engine.has_undo(), "used up");
+        assert!(engine.undo_mix_paste().await.is_none());
+    }
+
+    /// A paste and its undo wait for a running cue's sends and let it fade on;
+    /// what the safe holds stays as it is.
+    #[tokio::test]
+    async fn a_pasted_mix_heeds_the_safe_and_leaves_a_running_cue_alone() {
+        let (engine, state, _log) = recorded_engine().await;
+        let mut engine = Arc::into_inner(engine).unwrap();
+        let mut safe = ParameterSafe {
+            enabled: true,
+            ..Default::default()
+        };
+        safe.channel_paths.insert(
+            ChannelId::Input(1),
+            HashSet::from([ParameterPath::SendLevel(2)]),
+        );
+        engine.set_parameter_safe(SharedParameterSafe::new(safe));
+        let engine = Arc::new(engine);
+        let writes = mix_paste_setup(&state).await;
+        audit_seed(&state, &[(1, 0.0)]).await;
+
+        let fading = audit_go(&engine, &audit_snap("One", &[(1, -30.0)], &[(1, 0.8)]));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let result = engine
+            .apply_mix_paste(engine.claim_palette(), writes, "Undo paste".into())
+            .await;
+        assert_eq!((result.sent, result.safed), (5, 1));
+        let level = input_addr(1, ParameterPath::SendLevel(2));
+        assert_eq!(
+            state.read().await.get(&level),
+            Some(&ParameterValue::Float(-40.0)),
+            "safed: as it was"
+        );
+        // It is the paste that Undo takes back now, not the cue.
+        let undone = engine.undo_mix_paste().await.expect("the paste's undo");
+        assert_eq!(undone.parameters_sent, 4);
+        assert!(!fading.await.unwrap().cancelled, "the cue went on");
+        assert_eq!(audit_level(&state, 1).await, -30.0);
+    }
+
+    #[tokio::test]
+    async fn a_recall_after_a_paste_takes_the_undo_over() {
+        let (engine, state, _log) = recorded_engine().await;
+        let writes = mix_paste_setup(&state).await;
+        audit_seed(&state, &[(1, 0.0)]).await;
+        engine
+            .apply_mix_paste(engine.claim_palette(), writes, "Undo paste".into())
+            .await;
+        assert!(engine.undo_is_mix_paste());
+        audit_go(&engine, &audit_snap("One", &[(1, -5.0)], &[]))
+            .await
+            .unwrap();
+        assert!(!engine.undo_is_mix_paste());
+        assert!(engine.undo_mix_paste().await.is_none());
+        assert_eq!(engine.undo_label().as_deref(), Some("Undo 'One'"));
+        // The pasted values stay.
+        assert_eq!(
+            state
+                .read()
+                .await
+                .get(&input_addr(1, ParameterPath::SendLevel(2))),
+            Some(&ParameterValue::Float(-6.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_pasted_in_offline_mode() {
+        let client = OscClient::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (mut sender, _rx) = client.into_parts();
+        sender.set_offline_flag(Arc::new(AtomicBool::new(true)));
+        let state = Arc::new(RwLock::new(ConsoleState::new(ConsoleConfig::default())));
+        let engine = SnapshotEngine::new(state.clone(), sender, Arc::new(AtomicU64::new(0)));
+        let writes = mix_paste_setup(&state).await;
+        let result = engine
+            .apply_mix_paste(engine.claim_palette(), writes, "Undo paste".into())
+            .await;
+        assert_eq!(
+            result,
+            MixPasteResult {
+                offline: true,
+                ..Default::default()
+            }
+        );
+        // The mirror doesn't claim what the desk never got.
+        assert_eq!(
+            state
+                .read()
+                .await
+                .get(&input_addr(1, ParameterPath::SendLevel(2))),
+            Some(&ParameterValue::Float(-40.0))
+        );
+        assert!(!engine.has_undo());
     }
 }

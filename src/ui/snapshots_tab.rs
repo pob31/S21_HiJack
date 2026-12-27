@@ -276,7 +276,7 @@ pub fn forget_show(snap_state: &mut SnapshotsTabState) {
 
 /// Why the desk's state can't be captured at the moment, if it can't: a
 /// snapshot would be empty, have gaps, or hold values from before a break.
-fn capture_blocked(
+pub(super) fn capture_blocked(
     console_state: &Arc<RwLock<ConsoleState>>,
     engine: &Option<Arc<SnapshotEngine>>,
 ) -> Option<&'static str> {

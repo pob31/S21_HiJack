@@ -6,6 +6,7 @@ pub mod dirty_tracker;
 pub mod family;
 pub mod gang;
 pub mod macro_def;
+pub mod mix_clipboard;
 pub mod monitor;
 pub mod operating_mode;
 pub mod osc_log;

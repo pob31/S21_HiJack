@@ -166,6 +166,12 @@ pub enum HelpKey {
     MonitorProfilePin,
     MonitorReorder,
     MonitorReorderDone,
+    MixCopyOpen,
+    MixCopyPickInputs,
+    MixCopyCopy,
+    MixCopyPan,
+    MixCopyPaste,
+    MixCopyUndo,
 
     // ── Diagnostics: OSC Log ──
     OscLogFilter,
@@ -975,6 +981,38 @@ fn meta(key: HelpKey) -> HelpMeta {
         MonitorReorderDone => (
             "monitor.reorder_done",
             "Finish reordering and save the new channel order.",
+        ),
+        MixCopyOpen => (
+            "monitor.mix_copy_open",
+            "Copy one aux's mix (the inputs' send level, pan and on/off) and \
+             paste it on other auxes, or on the same aux after the console \
+             has changed snapshot.",
+        ),
+        MixCopyPickInputs => (
+            "monitor.mix_copy_pick_inputs",
+            "Copy the sends of the inputs you pick only. Shift-click takes \
+             every input from the last one clicked.",
+        ),
+        MixCopyCopy => (
+            "monitor.mix_copy_copy",
+            "Take the sends to the chosen aux as they are now. They are kept \
+             until the next copy, also while the console changes snapshot.",
+        ),
+        MixCopyPan => (
+            "monitor.mix_copy_pan",
+            "Pan is pasted only from a stereo aux to a stereo aux. An aux \
+             counts as stereo unless the console reports it mono (iPad \
+             connection) or it is marked mono in the Pan Link tab.",
+        ),
+        MixCopyPaste => (
+            "monitor.mix_copy_paste",
+            "Send the copied mix to the chosen auxes, after a confirmation. \
+             Parameters held by the safe are left alone.",
+        ),
+        MixCopyUndo => (
+            "monitor.mix_copy_undo",
+            "Put back what the last paste overwrote. Available until the \
+             next snapshot or cue recall.",
         ),
 
         // ── Diagnostics: OSC Log ──
@@ -2242,6 +2280,12 @@ pub const ALL_KEYS: &[HelpKey] = &[
     HelpKey::MonitorProfilePin,
     HelpKey::MonitorReorder,
     HelpKey::MonitorReorderDone,
+    HelpKey::MixCopyOpen,
+    HelpKey::MixCopyPickInputs,
+    HelpKey::MixCopyCopy,
+    HelpKey::MixCopyPan,
+    HelpKey::MixCopyPaste,
+    HelpKey::MixCopyUndo,
     HelpKey::OscLogFilter,
     HelpKey::OscLogShowIn,
     HelpKey::OscLogShowOut,

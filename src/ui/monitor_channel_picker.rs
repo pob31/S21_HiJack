@@ -267,7 +267,7 @@ impl ChannelPickerState {
     }
 }
 
-fn collect_input_names(state: &ConsoleState, input_count: u16) -> HashMap<u16, String> {
+pub(super) fn collect_input_names(state: &ConsoleState, input_count: u16) -> HashMap<u16, String> {
     let mut out = HashMap::new();
     for n in 1..=input_count {
         let name = state
@@ -286,7 +286,7 @@ fn collect_input_names(state: &ConsoleState, input_count: u16) -> HashMap<u16, S
     out
 }
 
-fn collect_aux_names(state: &ConsoleState, aux_count: u16) -> HashMap<u16, String> {
+pub(super) fn collect_aux_names(state: &ConsoleState, aux_count: u16) -> HashMap<u16, String> {
     let mut out = HashMap::new();
     for n in 1..=aux_count {
         let name = state

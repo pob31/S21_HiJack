@@ -58,6 +58,8 @@ pub fn draw_monitor_tab(
     connected: &Arc<AtomicBool>,
     runtime: &tokio::runtime::Handle,
     web_port: u16,
+    // Set to open the Copy aux mix window, which the app draws.
+    mix_copy_open: &mut bool,
 ) {
     let is_connected = connected.load(Ordering::Relaxed);
     if let Ok(mgr) = monitor_manager.try_read() {
@@ -336,6 +338,20 @@ pub fn draw_monitor_tab(
                                             ui.end_row();
                                         }
                                     });
+                            }
+
+                            ui.add_space(6.0);
+                            let copy_btn = theme::action_button(
+                                "Copy mix…",
+                                theme::ACCENT_BLUE,
+                                egui::Vec2::new(120.0, 28.0),
+                            );
+                            if ui
+                                .add(copy_btn)
+                                .on_hover_text(help(HelpKey::MixCopyOpen))
+                                .clicked()
+                            {
+                                *mix_copy_open = true;
                             }
                         });
 

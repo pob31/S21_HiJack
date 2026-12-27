@@ -75,6 +75,11 @@ Communicates with the console over **GP OSC** (the documented open protocol) and
 - **Two ways for performers to connect:**
   - **Browser — no install:** open `http://<daemon-ip>:8080` on a phone or tablet, pick your profile (and PIN, if the operator set one), and get a touch fader surface for your permitted sends — wide relative faders, pan, on/off, and an aux-master strip. The desktop UI's Monitor tab shows the per-interface URLs and a **per-profile QR code** that deep-links the name (and PIN), so a musician just scans it to connect. The faders lock, with a notice, while the daemon or the desk can't be reached (or the operator is in offline mode). Served over HTTP + WebSocket with the web UI embedded in the binary — nothing extra to deploy (no Node, no separate web server)
   - **Native app:** a companion **Flutter monitor app** (`monitor_app/`) for Android/iOS performers over OSC/UDP — see its own README for build instructions
+- **Copy an aux mix** (Monitor tab → **Copy mix…**): copy the inputs' send level, pan and on/off to one aux, then paste them on one or more other auxes — a starting point for the next musician's mix. Copy all inputs or only those you pick (shift-click for a range), and untick Level, On / off or Pan to leave that part alone
+  - The copy is **kept while the console changes snapshot**, so a mix can also go to the same aux in another song: copy, recall the other snapshot on the console, paste, then press **Update on the console** — the app can't store the console's own snapshots
+  - Paste asks for confirmation first, and **Undo paste** puts back what it overwrote, until the next snapshot or cue recall. Parameters held by the safe are left alone
+  - **Pan is pasted only from a stereo aux to a stereo aux.** As for Pan Link, an aux counts as stereo unless the console reports it mono (iPad connection, Modes 2 and 3) or you marked it mono in the Pan Link tab; on GP OSC alone every aux counts as stereo
+  - Desktop UI only for now: not on the phone page, and not in headless mode
 - **Optional per-profile PIN** hardens the browser login; the native UDP path stays name-only
 - **LAN use only** (plain HTTP). Optional source-IP CIDR allowlists gate both the UDP (`--monitor-allow-cidr`) and web (`--web-allow-cidr`) servers
 

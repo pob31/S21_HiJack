@@ -11,6 +11,7 @@ pub mod gangs_tab;
 pub mod help;
 pub mod inspector_tab;
 pub mod macros_tab;
+pub mod mix_copy_window;
 pub mod monitor_channel_picker;
 pub mod monitor_tab;
 pub mod net_interfaces;
@@ -229,6 +230,11 @@ pub enum UiEvent {
         addr: crate::model::parameter::ParameterAddress,
         sent: bool,
     },
+    /// A pasted aux mix has gone to the console (the Copy aux mix window).
+    MixPasted(crate::console::snapshot_engine::MixPasteResult),
+    /// The undo of a pasted aux mix is over: how many values it put back, or
+    /// `None` when there was no paste left to undo.
+    MixPasteUndone(Option<usize>),
     CueRecalled {
         cue_number: f32,
         params_sent: usize,
