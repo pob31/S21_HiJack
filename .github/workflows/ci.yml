@@ -124,7 +124,16 @@ jobs:
           # XML at compile time — never attacker-controlled input, so the DoS is
           # unreachable here. The real fix is the winit/eframe 0.35 upgrade
           # (a separate breaking change); drop these ignores once that lands.
-          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195
+          #
+          # RUSTSEC-2026-0724: zbus, a message with an unknown header field can
+          # cut a program off from D-Bus (needs >=6.9.0). Unlike the two above
+          # this one is in the running app, but on Linux only: zbus 5 comes in
+          # through eframe 0.33 (accessibility) and rfd 0.15 (file dialogs).
+          # The sender has to be on the user's own session bus already, and
+          # the loss is those two conveniences until a restart; the console
+          # link doesn't use D-Bus. No fixed 5.x exists: drop this ignore with
+          # the eframe and rfd upgrade.
+          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0724
 
   # The Android monitor app (monitor_android/): unit tests, a debug build and
   # lint. The runner image has the Android SDK; Gradle comes from the wrapper,
